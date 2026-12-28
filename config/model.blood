@@ -84,14 +84,21 @@ pub fn Hosts.any(hosts: Hosts) -> Option<Target> {
     if hosts.other.is_some() { hosts.other } else { hosts.first }
 }
 
+/// What a table has for a name that comes from a visitor, who may send anything.
+priv fn named<T: Copy>(table: Map<str, T>, name: [u8]) -> Option<T> {
+    if table.is_empty() { return .None }
+    let text: Option<str> = try std.bytes.to_str(name)
+    if text is .Some(text) { table.lookup(text) } else { .None }
+}
+
 /// The site for a name in small letters.
-pub fn Hosts.find(hosts: Hosts, engines: [Engine], host: str) -> Option<Target> {
-    if hosts.exact.lookup(host) is .Some(target) { return .Some(target) }
+pub fn Hosts.find(hosts: Hosts, engines: [Engine], host: [u8]) -> Option<Target> {
+    if named(hosts.exact, host) is .Some(target) { return .Some(target) }
     for end in hosts.ends {
-        if host.len() > end.0.len() && host.ends_with(end.0) { return .Some(end.1) }
+        if host.len > end.0.len() && std.bytes.ends_with(host, end.0) { return .Some(end.1) }
     }
     for start in hosts.starts {
-        if host.len() > start.0.len() && host.starts_with(start.0) { return .Some(start.1) }
+        if host.len > start.0.len() && std.bytes.starts_with(host, start.0) { return .Some(start.1) }
     }
     for pattern in hosts.patterns {
         if engines[pattern.0.engine].is_match(host) { return .Some(pattern.1) }
@@ -347,9 +354,9 @@ pub struct ValueMap {
 }
 
 /// The number of the value that belongs to this one. Nothing: it is the one for all others.
-pub fn ValueMap.find(map: ValueMap, engines: [Engine], value: str) -> Option<u64> {
+pub fn ValueMap.find(map: ValueMap, engines: [Engine], value: [u8]) -> Option<u64> {
     if !map.nets.is_empty() {
-        let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(value)
+        let address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(std.bytes.to_str(value) ?? "")
         let .Some(address) = address else { return .None }
         for net in map.nets {
             if net.0.holds(address) { return .Some(net.1) }
@@ -363,13 +370,14 @@ pub fn ValueMap.find(map: ValueMap, engines: [Engine], value: str) -> Option<u64
         }
         return .None
     }
-    let small = value.ascii_lower_str()
-    if map.exact.lookup(small) is .Some(number) { return .Some(number) }
+    let small = value.to_vec()
+    for at in 0..small.len() { if small[at] >= 'A' && small[at] <= 'Z' { small[at] = small[at] + 32 } }
+    if named(map.exact, small) is .Some(number) { return .Some(number) }
     for end in map.ends {
-        if small.ends_with(end.0) { return .Some(end.1) }
+        if std.bytes.ends_with(small, end.0) { return .Some(end.1) }
     }
     for start in map.starts {
-        if small.starts_with(start.0) { return .Some(start.1) }
+        if std.bytes.starts_with(small, start.0) { return .Some(start.1) }
     }
     for pattern in map.patterns {
         if engines[pattern.0.engine].is_match(value) { return .Some(pattern.1) }
@@ -783,18 +791,18 @@ pub fn Settings.ahead(settings: Settings) -> u64 {
 }
 
 /// The innermost block that answers a path, or the site itself.
-pub fn Config.find_area(config: Config, site: u64, path: str) -> u64 {
+pub fn Config.find_area(config: Config, site: u64, path: [u8]) -> u64 {
     let area = config.sites[site].area
     while config.area_below(area, path) is .Some(below) { area = below }
     area
 }
 
 /// The block below this one that answers a path, if there is one.
-pub fn Config.area_below(config: Config, area: u64, path: str) -> Option<u64> {
-    if config.areas[area].exact.lookup(path) is .Some(number) { return .Some(number) }
+pub fn Config.area_below(config: Config, area: u64, path: [u8]) -> Option<u64> {
+    if named(config.areas[area].exact, path) is .Some(number) { return .Some(number) }
     let start: Option<u64> = .None
     for one in config.areas[area].starts {
-        if path.starts_with(one.0) {
+        if std.bytes.starts_with(path, one.0) {
             if one.2 { return .Some(one.1) }
             start = .Some(one.1)
             break

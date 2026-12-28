@@ -30,3 +30,13 @@ test "writes addresses as people do" {
     assert Address.Ip(std.sys.IpAddr.parse("10.0.0.1")?, 80).written() == "10.0.0.1:80"
     assert Address.Unix("/run/app.sock").written() == "unix:/run/app.sock"
 }
+
+test "names that are no text find what holds for all" {
+    let checked = check_text("site.conf", "http://* {\n    /a/* {\n        respond 200 a\n    }\n    respond 200 b\n}\n", Options {})
+    let .Some(config) = checked.config else { assert false; return }
+    let wild: [u8] = b"/a/\xff"
+    let area = config.find_area(0, wild)
+    assert config.areas[area].title == "/a/*"
+    assert config.find_area(0, b"/\xff") == config.sites[0].area
+    assert config.listeners[0].hosts.find(config.engines, b"\xff.example") == config.listeners[0].hosts.other
+}
