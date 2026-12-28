@@ -1,0 +1,7 @@
+/// The `bloodgate` program.
+Package {
+    name: "bloodgate"
+    src: "src"
+    entry: "bloodgate.main"
+    deps: [Dep { name: "config", caps: [.Fs] }]
+}

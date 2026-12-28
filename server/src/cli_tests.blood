@@ -1,0 +1,51 @@
+/// What people see when they type a command.
+namespace bloodgate
+
+test "commands say what they found" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/bloodgate")?
+        std.sys.Fs.make_dir_all("/home/a")?
+        std.sys.write_text("/etc/bloodgate/bloodgate.conf", "http://a.test respond 200\n")?
+        std.sys.write_text("/home/a/wrong.conf", "http://a.test respnd 200\n")?
+        let usual = answer(["check"], "/home/a")
+        assert usual.code == 0 && usual.err == ""
+        assert usual.out == "/etc/bloodgate is valid: 1 site in 1 file.\n\n  a.test  http  answers 200\n\nStart it with: bloodgate /etc/bloodgate\n"
+        let wrong = answer(["check", "wrong.conf"], "/home/a")
+        assert wrong.code == 1 && wrong.out == ""
+        assert wrong.err.starts_with("/home/a/wrong.conf:1:15: there is no line \"respnd\"")
+        assert answer(["check", "./wrong.conf"], "/home/a").err == wrong.err
+        let json = answer(["check", "--json", "wrong.conf"], "/home/a")
+        assert json.code == 1 && json.err == "" && json.out.starts_with("{\"fine\":false,")
+        assert answer(["explain", "http://a.test/x"], "/").out.contains("  answer    answers 200")
+        assert answer(["explain", "http://b.test/x"], "/").code == 1
+        assert answer(["explain", "http://a.test/", "wrong.conf"], "/home/a").err == wrong.err
+    }
+}
+
+test "words and values are shown" {
+    provide { std.sys.MemFs } {
+        assert answer(["words", "listen"], "/").out.contains("    listen 8443 tls\n")
+        assert !answer(["words"], "/").out.contains("jetgate")
+        assert answer(["values", "host"], "/").out == "The name that the visitor asked for, in small letters.\n    {host}\n\n"
+        assert answer(["help"], "/").out == HELP
+    }
+}
+
+test "wrong commands say so" {
+    provide { std.sys.MemFs } {
+        for case in [
+            ("bogus", "There is no command \"bogus\"."),
+            ("check --jsn", "\"check\" has no option --jsn."),
+            ("words --json", "\"words\" has no option --json."),
+            ("check a b", "\"check\" has no use for \"b\"."),
+            ("explain", "\"explain\" needs an address, like https://example.org/shop/."),
+        ] {
+            let args: Vec<str> = []
+            for word in case.0.split(" ") { args.push(word.clone()) }
+            let answered = answer(args, "/")
+            assert answered.code == 2 && answered.out == ""
+            assert answered.err == "${case.1} See all with: bloodgate help\n"
+        }
+        assert answer([], "/").code == 2
+    }
+}

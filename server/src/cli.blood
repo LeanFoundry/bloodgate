@@ -1,0 +1,84 @@
+/// What the program answers to its commands.
+namespace bloodgate
+
+/// Where the configuration is if nobody says it.
+priv const USUAL_PATH: str = "/etc/bloodgate"
+
+priv const HELP: str = "bloodgate, a web server
+
+bloodgate COMMAND
+  check [PATH] [--all] [--json]   Says whether a configuration is right, and what to change if it is not.
+  explain URL [PATH]              Says which site answers an address, and with what.
+  words [NAME]                    Shows the words of a configuration, each with an example.
+  values [NAME]                   Shows what can stand in braces in a configuration, like {host}.
+  help                            Shows this list.
+
+PATH is a file or a folder. Without it, it is /etc/bloodgate.
+"
+
+/// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
+struct Answered {
+    code: u8 = 0
+    out: str = ""
+    err: str = ""
+}
+
+priv fn misused(why: str) -> Answered { Answered { code: 2, err: "$why See all with: bloodgate help\n" } }
+
+/// The whole path, so that people find the file from anywhere.
+priv fn whole(path: str, folder: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    let own = path.clone()
+    while own.starts_with("./") { own = own[2..own.len()].clone() }
+    if own == "." || own == "" { return folder.clone() }
+    if folder.ends_with("/") { "$folder$own" } else { "$folder/$own" }
+}
+
+/// Does what the words after the name of the program say. The folder is where the program was started.
+fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs } {
+    let options = config.Options {}
+    if args.is_empty() { return Answered { code: 2, err: HELP } }
+    let command = args[0].clone()
+    let is_json = false
+    let is_all = false
+    let names: Vec<str> = []
+    for arg in args[1..args.len()] {
+        match arg {
+            "--json" if command == "check" => { is_json = true }
+            "--all" if command == "check" => { is_all = true }
+            _ if arg.starts_with("-") => { return misused("\"$command\" has no option $arg.") }
+            _ => { names.push(arg.clone()) }
+        }
+    }
+    let most: u64 = match command {
+        "check" | "words" | "values" => 1
+        "explain" => 2
+        "help" | "-h" | "--help" => 0
+        _ => { return misused("There is no command \"$command\".") }
+    }
+    if names.len() > most { return misused("\"$command\" has no use for \"${names[most]}\".") }
+    let name: Option<str> = if names.is_empty() { .None } else { .Some(names[0].clone()) }
+    match command {
+        "check" => {
+            let path = whole(name ?? USUAL_PATH, folder)
+            let checked = config.check(path, options)
+            let code: u8 = if checked.is_fine() { 0 } else { 1 }
+            if is_json { return Answered { code, out: "${checked.json()}\n" } }
+            let text = checked.report(path, is_all)
+            if code == 0 { Answered { out: text } } else { Answered { code, err: text } }
+        }
+        "explain" => {
+            let .Some(url) = name else { return misused("\"explain\" needs an address, like https://example.org/shop/.") }
+            let path = whole(if names.len() > 1 { names[1].clone() } else { USUAL_PATH }, folder)
+            let checked = config.check(path, options)
+            if !checked.is_fine() { return Answered { code: 1, err: checked.report(path, false) } }
+            let text = config.explain(checked, url) catch { config.Unexplained { why } => {
+                return Answered { code: 1, err: "$why\n" }
+            } }
+            Answered { out: text }
+        }
+        "words" => Answered { out: config.words(name, options) }
+        "values" => Answered { out: config.values(name, options) }
+        _ => Answered { out: HELP }
+    }
+}

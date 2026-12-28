@@ -1,0 +1,10 @@
+namespace bloodgate
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let folder: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
+    let answered = answer(std.os.args(), folder ?? "/")
+    // Somebody who closes the other end, like `head`, has read enough.
+    let _: Option<()> = try std.sys.Stdio.write_out(answered.out)
+    let _: Option<()> = try std.sys.Stdio.write_err_bytes(answered.err)
+    answered.code
+}
