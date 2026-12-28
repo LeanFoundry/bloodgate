@@ -16,6 +16,7 @@
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -303,13 +304,23 @@ int32_t bloodgate_unnamed(const uint8_t *folder, uint64_t length) {
     if (name_of(folder, length, text) < 0)
         return -1;
     int file = open(text, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-    if (file >= 0 || (errno != EOPNOTSUPP && errno != EISDIR && errno != ENOENT))
-        return file;
-    /* Not every file system has such files. */
-    memcpy(text + length, "/.held-XXXXXX", 14);
-    file = mkostemp(text, O_CLOEXEC);
-    if (file >= 0)
+    if (file < 0) {
+        if (errno != EOPNOTSUPP && errno != EISDIR && errno != ENOENT)
+            return -1;
+        /* Not every file system has such files. */
+        memcpy(text + length, "/.held-XXXXXX", 14);
+        file = mkostemp(text, O_CLOEXEC);
+        if (file < 0)
+            return -1;
         unlink(text);
+    }
+    /* The last tenth of a disk belongs to others. */
+    struct statvfs about;
+    if (fstatvfs(file, &about) == 0 && about.f_bavail <= about.f_blocks / 10) {
+        close(file);
+        errno = ENOSPC;
+        return -1;
+    }
     return file;
 }
 
