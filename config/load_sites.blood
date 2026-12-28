@@ -1,0 +1,413 @@
+// Translated from jetgate (Apache-2.0).
+/// Sites: their names, ports and certificates.
+namespace config
+
+/// A site while its lines are read.
+struct Draft {
+    listens: Vec<Listen> = []
+    tls: Tls = Tls {}
+    has_certificate: bool = false
+    named: Map<str, u64> = Map.new()
+}
+
+/// What a line with `listen` says about one address.
+struct Listen {
+    address: Address
+    tls: bool
+    proxy: bool
+    /// It takes the names that no site has.
+    default: bool
+}
+
+/// One name before the block of a site.
+struct Host {
+    at: At
+    /// Empty for every name.
+    name: str = ""
+    pattern: Option<Pattern> = .None
+    /// What was written with it.
+    port: Option<u16> = .None
+    tls: Option<bool> = .None
+}
+
+/// A port that a name is reached on.
+priv struct Port {
+    address: Address
+    tls: bool
+    proxy: bool
+    to_https: bool
+    default: bool
+    /// The place of the name.
+    host: u64
+}
+
+/// A port on all addresses of this machine.
+priv fn everywhere(port: u16) -> [Address; 2] {
+    [.Ip(.V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])), port), .Ip(.V6(std.sys.Ipv6Addr.from_octets([0; 16])), port)]
+}
+
+priv fn Loader.host(mut loader: Loader, word: Word) -> Option<Host> {
+    let host = Host { at: word.at }
+    if without_start(word.text, "~") is .Some(pattern) {
+        host.pattern = .Some(loader.pattern(Word { text: pattern, at: word.at }, true)?)
+        host.name = word.text.clone()
+        return .Some(host)
+    }
+    let rest = std.text.lower(word.text)
+    if without_start(rest, "https://") is .Some(bare) {
+        host.tls = .Some(true)
+        rest = bare
+    } else if without_start(rest, "http://") is .Some(bare) {
+        host.tls = .Some(false)
+        rest = bare
+    }
+    let name = trim_end_of(rest, '/')
+    if split_at_last(name, ":") is .Some(halves) {
+        if !halves.0.contains(":") || halves.0.ends_with("]") {
+            name = halves.0.clone()
+            host.port = u16_in(halves.1)
+            if host.port.is_none() {
+                let right = ""
+                for i in 0u64..halves.1.len() {
+                    if std.text.is_ascii_digit(halves.1.byte(i)) && right.len() < 4 { right.push(halves.1[i..i + 1]) }
+                }
+                let start = if split_at_last(trim_end_of(word.text, '/'), ":") is .Some(own) { own.0.clone() } else { "" }
+                let fix: Fix = .Here("$start:${if right.is_empty() { "8080" } else { right }}")
+                loader.wrong(word.at, "\"${halves.1}\" is not a port, which is a number up to 65535", fix)
+                return .None
+            }
+        }
+    }
+    let inner = name.clone()
+    while inner.starts_with("*.") { inner = inner[2..inner.len()].clone() }
+    while inner.ends_with(".*") { inner = inner[0..inner.len() - 2].clone() }
+    if !is_host(name) || inner.contains("*") && name != "*" {
+        if word.text.starts_with("/") {
+            let fix: Fix = .Whole("example.com {\n    ${word.text} {\n        ...\n    }\n}")
+            loader.wrong(word.at, "\"${word.text}\" is a path, and belongs into the block of a site", fix)
+        } else {
+            let fix: Fix = .Do("Write a name like example.com, *.example.com, localhost:8080, or * for all names.")
+            loader.wrong(word.at, "\"${word.text}\" is not the name of a site", fix)
+        }
+        return .None
+    }
+    host.name = if name == "*" || name == "_" { "" } else { name }
+    .Some(host)
+}
+
+/// Whether a name has only signs that names, addresses and stars are made of.
+priv fn is_host(name: str) -> bool {
+    for i in 0u64..name.len() {
+        match name.byte(i) {
+            '-' | '.' | '_' | '*' | '[' | ']' | ':' => {}
+            byte => { if byte < 128 && !std.text.is_ascii_alnum(byte) { return false } }
+        }
+    }
+    true
+}
+
+fn Loader.site(mut loader: Loader, line: Line, around: Around) {
+    let hosts: Vec<Host> = []
+    for word in line.words {
+        if loader.host(word) is .Some(host) { hosts.push(host) }
+    }
+    loader.alone = false
+    let draft = Draft {}
+    // What belongs to the site as a whole.
+    let own: Vec<Line> = []
+    for line in line.block ?? [] {
+        if !loader.of_site(line, mut draft) { own.push(line.clone()) }
+    }
+    let names: Vec<str> = []
+    for word in line.words { names.push(word.text.clone()) }
+    loader.called.clear()
+    let area = loader.area(own, around, line, .None, mut draft).0
+    loader.check_called(draft)
+    let number = loader.config.sites.len()
+    loader.open_ports(line, hosts, mut draft, number)
+    let steps = std.mem.take(mut loader.config.areas[area].steps)
+    let patterns: Vec<Pattern> = []
+    for host in hosts {
+        let .Some(pattern) = host.pattern else { continue }
+        if loader.config.areas[area].keeps_parts || !pattern.names.is_empty() { patterns.push(pattern.clone()) }
+    }
+    loader.config.sites.push(Site { at: line.at(), names, tls: draft.tls, steps, area, named: draft.named, patterns })
+}
+
+/// Reads a line that belongs to a site as a whole. Returns whether it is one.
+priv fn Loader.of_site(mut loader: Loader, line: Line, mut draft: Draft) -> bool {
+    let words = line.rest()
+    match line.name() {
+        "listen" => loader.listen(line, mut draft)
+        "match" => {
+            loader.alone = joined_words(words, " ") == "like nginx"
+            if !loader.alone { loader.needs(line, .None, "\"like nginx\"") }
+        }
+        "certificate" => loader.certificate(line, mut draft)
+        "tls" => loader.tls(line, mut draft)
+        "tls-ciphers" => {
+            let ciphers: Vec<str> = []
+            for word in words {
+                if !is_cipher(word.text) {
+                    loader.needs(line, .Some(word.clone()), "names like TLS_AES_128_GCM_SHA256")
+                    return true
+                }
+                ciphers.push(word.text.clone())
+            }
+            draft.tls.ciphers = ciphers
+        }
+        "client-certificates" => {
+            if words.len() == 1 || words.len() == 2 && words[1].text == "optional" {
+                draft.tls.clients = .Some((loader.file(words[0]), words.len() == 1))
+            } else {
+                loader.needs(line, word_at(words, 1), "a file, and perhaps the word optional")
+            }
+        }
+        name => {
+            if place_of(name) != .Some(.Top) { return false }
+            let fix: Fix = .Do("Move this line out of the block, to the beginning of the file.")
+            loader.wrong(line.at(), "\"$name\" holds for the whole server, so it does not belong to one site", fix)
+        }
+    }
+    true
+}
+
+/// The ciphers that are safe today, by both of their names.
+priv fn is_cipher(name: str) -> bool {
+    match name {
+        "TLS_AES_128_GCM_SHA256" | "TLS_AES_256_GCM_SHA384" | "TLS_CHACHA20_POLY1305_SHA256" => true
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" | "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => true
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" | "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" => true
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" | "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" => true
+        "ECDHE-ECDSA-AES128-GCM-SHA256" | "ECDHE-ECDSA-AES256-GCM-SHA384" | "ECDHE-ECDSA-CHACHA20-POLY1305" => true
+        "ECDHE-RSA-AES128-GCM-SHA256" | "ECDHE-RSA-AES256-GCM-SHA384" | "ECDHE-RSA-CHACHA20-POLY1305" => true
+        _ => false
+    }
+}
+
+/// Finds names of blocks that no block has.
+priv fn Loader.check_called(mut loader: Loader, draft: Draft) {
+    let called = std.mem.take(mut loader.called)
+    called.sort()
+    called.dedup()
+    for one in called {
+        if draft.named.contains(one.1) { continue }
+        let known = draft.named.keys()
+        known.sort()
+        let new: Fix = .Add("to the site", "${one.1} app 127.0.0.1:3000")
+        loader.wrong(one.0, "there is no block ${one.1} in this site", near_or(nearest(one.1, known), new))
+    }
+}
+
+priv fn Loader.listen(mut loader: Loader, line: Line, mut draft: Draft) {
+    let words = line.rest()
+    let tls = words.any({ word => word.text == "tls" })
+    let proxy = words.any({ word => word.text == "proxy" })
+    let default = words.any({ word => word.text == "default" })
+    let found = false
+    for word in words {
+        if word.text == "tls" || word.text == "proxy" || word.text == "default" { continue }
+        found = true
+        if u16_in(trim_start_of(word.text, ':')) is .Some(port) {
+            for address in everywhere(port) { draft.listens.push(Listen { address: address.clone(), tls, proxy, default }) }
+            continue
+        }
+        let address = address(word.text, .Some(if tls { 443 } else { 80 }))
+        if address is .Some(address) && !(address is .Name(_, _)) {
+            draft.listens.push(Listen { address: address.clone(), tls, proxy, default })
+            continue
+        }
+        if lost(word.text) is .Some(said) { loader.wrong(word.at, said.0, said.1) }
+        else { loader.needs(line, .Some(word.clone()), "a port or an address") }
+        return
+    }
+    if !found { loader.needs(line, .None, "a port or an address") }
+}
+
+priv fn Loader.tls(mut loader: Loader, line: Line, mut draft: Draft) {
+    let safe: Option<At> = .None
+    let versions: Vec<Version> = []
+    for word in line.rest() {
+        match word.text {
+            "quantum-safe" => { if safe.is_none() { safe = .Some(word.at) } }
+            "1.2" | "TLSv1.2" => versions.push(.V12)
+            "1.3" | "TLSv1.3" => versions.push(.V13)
+            _ => {
+                loader.needs(line, .None, "1.2 or 1.3 or both")
+                return
+            }
+        }
+    }
+    let is_old = versions.contains(.V12)
+    if safe is .Some(at) {
+        if is_old {
+            loader.wrong(at, "TLS 1.2 has no key exchange that is safe from quantum computers", .Whole("tls quantum-safe"))
+            return
+        }
+        draft.tls.quantum_safe = true
+    } else if versions.is_empty() {
+        loader.needs(line, .None, "1.2 or 1.3 or both")
+        return
+    }
+    draft.tls.oldest = if is_old { .V12 } else { .V13 }
+    draft.tls.newest = if is_old && !versions.contains(.V13) { .V12 } else { .V13 }
+}
+
+priv fn Loader.certificate(mut loader: Loader, line: Line, mut draft: Draft) {
+    draft.has_certificate = true
+    draft.tls.at = line.at()
+    let words = line.rest()
+    if words.len() > 1 && words[words.len() - 1].text == "renew" && !words[words.len() - 1].quoted {
+        let own = line.words.clone()
+        own.truncate(own.len() - 1)
+        let text = "${loader.options.product} has no part for ACME, which orders certificates, so it cannot renew this one"
+        loader.wrong(words[words.len() - 1].at, text, .Whole(as_written(own, false)))
+        return
+    }
+    if words.len() == 1 && words[0].text == "off" {
+        draft.tls.certificates.clear()
+    } else if words.len() == 1 {
+        // Many tools write both into one file.
+        draft.tls.certificates = [(loader.file(words[0]), words[0].text.clone())]
+    } else if words.len() == 2 {
+        let chain = loader.file(words[0])
+        draft.tls.certificates.push((chain, loader.file(words[1])))
+    } else {
+        loader.needs(line, .None, "the file of the certificate and that of its key")
+    }
+}
+
+/// Finds out where a site listens, and tells each port about its names.
+priv fn Loader.open_ports(mut loader: Loader, line: Line, hosts: Vec<Host>, mut draft: Draft, site: u64) {
+    let ports: Vec<Port> = []
+    for i in 0u64..hosts.len() {
+        let host = hosts[i].clone()
+        if !draft.listens.is_empty() {
+            for own in draft.listens {
+                if !loader.chosen.contains(own.address) { loader.chosen.push(own.address.clone()) }
+                ports.push(Port { address: own.address.clone(), tls: own.tls, proxy: own.proxy, to_https: false, default: own.default, host: i })
+            }
+            continue
+        }
+        let with_tls = host.tls ?? if host.port is .Some(port) {
+            port == 443 || draft.has_certificate && port != 80
+        } else {
+            is_public(host.name) || !draft.tls.certificates.is_empty()
+        }
+        let port = host.port ?? if with_tls { 443 } else { 80 }
+        for address in everywhere(port) {
+            ports.push(Port { address: address.clone(), tls: with_tls, proxy: false, to_https: false, default: false, host: i })
+        }
+        if !with_tls || port != 443 { continue }
+        for address in everywhere(80) {
+            ports.push(Port { address: address.clone(), tls: false, proxy: false, to_https: true, default: false, host: i })
+        }
+    }
+    // Whoever has written a line for it that is wrong has heard of it already.
+    let is_said = draft.has_certificate && !loader.problems.is_empty()
+    if ports.any({ port => port.tls }) && draft.tls.certificates.is_empty() && !is_said { loader.miss_certificate(line, hosts, ports) }
+    for port in ports {
+        if !loader.open_port(line, hosts[port.host], port, site) { return }
+    }
+}
+
+/// Tells a port about a name. Returns whether the others can follow.
+priv fn Loader.open_port(mut loader: Loader, line: Line, host: Host, port: Port, site: u64) -> bool {
+    let number = loader.config.listeners.len()
+    if loader.ports.lookup(port.address) is .Some(known) {
+        number = known
+    } else {
+        loader.ports.insert(port.address.clone(), number)
+        loader.config.listeners.push(Listener { address: port.address.clone(), tls: port.tls, proxy: port.proxy })
+    }
+    let listener = loader.config.listeners[number].clone()
+    if listener.tls != port.tls || listener.proxy != port.proxy {
+        // A site that only sends people to HTTPS must not take a port away.
+        if port.to_https { return true }
+        let text = if listener.tls == port.tls { "another site uses this port without the PROXY protocol" }
+            else if listener.tls { "another site uses this port with TLS" }
+            else { "another site uses this port without TLS" }
+        let fix: Fix = .Do("Give one of them another port, or write the same words behind \"listen\" in both.")
+        let other = line.at()
+        if listener.hosts.any() is .Some(target) && target.site < loader.config.sites.len() { other = loader.config.sites[target.site].at }
+        loader.wrong_too(host.at, text, fix, other)
+        return false
+    }
+    let target = Target { site, to_https: port.to_https }
+    // The first site of a port takes names that nobody has, unless another one says that it does.
+    let is_catch_all = host.name.is_empty()
+    let is_free = if listener.hosts.other is .Some(other) { other.to_https || !loader.catches(other.site) } else { true }
+    if listener.hosts.first.is_none() { loader.config.listeners[number].hosts.first = .Some(target) }
+    if port.default || is_catch_all && is_free { loader.config.listeners[number].hosts.other = .Some(target) }
+    if host.pattern is .Some(pattern) {
+        loader.config.listeners[number].hosts.patterns.push((pattern.clone(), target))
+    } else if without_start(host.name, "*") is .Some(end) {
+        loader.config.listeners[number].hosts.ends.push((end, target))
+        loader.config.listeners[number].hosts.ends.sort_by({ a, b => b.0.len().cmp(a.0.len()) })
+    } else if without_end(host.name, "*") is .Some(start) {
+        loader.config.listeners[number].hosts.starts.push((start, target))
+        loader.config.listeners[number].hosts.starts.sort_by({ a, b => b.0.len().cmp(a.0.len()) })
+    } else if !is_catch_all {
+        if listener.hosts.exact.lookup(host.name) is .Some(other) && !other.to_https {
+            if !port.to_https && other.site != site { loader.note_same_name(host, other.site) }
+        } else {
+            loader.config.listeners[number].hosts.exact.insert(host.name.clone(), target)
+        }
+    }
+    true
+}
+
+priv fn Loader.note_same_name(mut loader: Loader, host: Host, other: u64) {
+    let text = "\"${host.name}\" has a site on this port already. That one answers, and this one never does"
+    if loader.notes.any({ note => note.text == text }) { return }
+    let fix: Fix = .Do("Put the lines of both into one block, or give this one another name.")
+    loader.notes.push(Problem { at: host.at, text, fix, see: .Some(loader.config.sites[other].at) })
+}
+
+/// Whether a site takes all names. The one that is being read is not in the list yet.
+priv fn Loader.catches(loader: Loader, site: u64) -> bool {
+    if site >= loader.config.sites.len() { return true }
+    loader.config.sites[site].names.any({ name => name == "*" || name == "_" || name.starts_with(":") })
+}
+
+/// Says what a site with HTTPS needs that names no certificate.
+priv fn Loader.miss_certificate(mut loader: Loader, line: Line, hosts: Vec<Host>, ports: Vec<Port>) {
+    let star: Option<str> = .None
+    for port in ports {
+        if port.tls && hosts[port.host].name.starts_with("*.") && star.is_none() { star = .Some(hosts[port.host].name.clone()) }
+    }
+    let program = loader.options.product.clone()
+    let is_any_public = hosts.any({ host => is_public(host.name) })
+    let name = ""
+    if !hosts.is_empty() { name = hosts[0].name.clone() }
+    if star is .Some(star) && is_any_public { name = star.clone() }
+    while name.starts_with("*.") { name = name[2..name.len()].clone() }
+    if name.is_empty() || name.starts_with("~") { name = "example.com" }
+    let own = "    certificate /etc/ssl/$name.pem /etc/ssl/$name.key"
+    if !is_any_public {
+        let text = "this site needs a certificate of its own. Nobody gives one for names that are not public"
+        loader.wrong(line.at(), text, .Add("to the site, or write http://$name to do without", own))
+    } else if !loader.options.gets_certificates {
+        let text = "this site needs a certificate, and $program orders none by itself"
+        loader.wrong(line.at(), text, .Add("to the site, or write http://$name to do without", own))
+    } else if star is .Some(star) {
+        let text = "$program cannot get a certificate for $star by itself. A name with a star takes a change in the DNS"
+        loader.wrong(line.at(), text, .Add("to the site, or write each name in place of the star, such as www.$name", own))
+    }
+}
+
+/// A port whose sites have names that only this machine can mean is not opened for others.
+fn Loader.stay_inside(mut loader: Loader) {
+    for i in 0u64..loader.config.listeners.len() {
+        let .Ip(ip, port) = loader.config.listeners[i].address else { continue }
+        let hosts = loader.config.listeners[i].hosts.clone()
+        if hosts.other.is_some() || !hosts.starts.is_empty() || !hosts.patterns.is_empty() { continue }
+        if ip.text() != "0.0.0.0" && ip.text() != "::" { continue }
+        let are_ours = hosts.ends.all({ end => is_this_machine(end.0) }) && hosts.exact.keys().all({ host => is_this_machine(host) })
+        let inside: Address = if ip is .V4(_) { .Ip(LOOPBACK, port) } else { .Ip(LOOPBACK_6, port) }
+        let is_chosen = loader.chosen.contains(loader.config.listeners[i].address)
+        if are_ours && !is_chosen && !loader.ports.contains(inside) { loader.config.listeners[i].address = inside }
+    }
+}
+
+const LOOPBACK_6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))

@@ -1,0 +1,287 @@
+// Translated from jetgate (Apache-2.0).
+/// Sizes, times, rates, addresses and other words that stand for a number.
+namespace config
+
+/// How many digits a text begins with.
+fn digits(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() && std.text.is_ascii_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+/// Reads the size of something: `512KB`, `50m`, `1GB` or bytes.
+pub fn size(text: str) -> Option<u64> {
+    let end = digits(text)
+    let unit: u64 = match text[end..text.len()].clone().ascii_lower_str() {
+        "" | "b" => 1
+        "k" | "kb" | "kib" => 1024
+        "m" | "mb" | "mib" => 1048576
+        "g" | "gb" | "gib" => 1073741824
+        "t" | "tb" | "tib" => 1099511627776
+        _ => return .None
+    }
+    let number: Option<u64> = try std.num.parse_u64(text[0..end])
+    let number = number?
+    if number > std.u64.MAX / unit { .None } else { .Some(number * unit) }
+}
+
+/// The longest time that can be counted in nanoseconds, in milliseconds.
+const LONGEST: u64 = 9223372036854
+
+/// Reads a time: `500ms`, `10m`, `1h30m`, `1y` or seconds.
+pub fn time(text: str) -> Option<std.time.Duration> {
+    if text.is_empty() { return .None }
+    let rest = text.clone()
+    let sum: u64 = 0
+    while !rest.is_empty() {
+        let end = digits(rest)
+        let number: Option<u64> = try std.num.parse_u64(rest[0..end])
+        let number = number?
+        rest = rest[end..rest.len()].trim_start()
+        let letters: u64 = 0
+        while letters < rest.len() && std.text.is_ascii_alpha(rest.byte(letters)) { letters += 1 }
+        let unit: u64 = match rest[0..letters].clone() {
+            "ms" => 1
+            "" | "s" => 1000
+            "m" | "min" => 60000
+            "h" => 3600000
+            "d" => 86400000
+            "w" => 604800000
+            "M" => 2592000000
+            "y" => 31536000000
+            _ => return .None
+        }
+        if number > LONGEST / unit { return .None }
+        sum += number * unit
+        if sum > LONGEST { return .None }
+        rest = rest[letters..rest.len()].trim_start()
+    }
+    .Some(std.time.millis(sum.to_i64()))
+}
+
+fn is_zero(time: std.time.Duration) -> bool { time.ns == 0 }
+
+/// Reads how often something may happen, in thousandths for a second: `20/s`, `5/m`. Also how many that are in its own time.
+pub fn rate(text: str) -> Option<(u64, u32)> {
+    let halves = split_at_first(text, "/")?
+    let number = u32_in(trim_end_of(halves.0, 'r'))?
+    if number == 0 { return .None }
+    let seconds: u64 = match halves.1 {
+        "s" | "second" => 1
+        "m" | "min" | "minute" => 60
+        "h" | "hour" => 3600
+        "d" | "day" => 86400
+        _ => return .None
+    }
+    .Some(((number.to_u64() * 1000 + seconds - 1) / seconds, number))
+}
+
+pub fn net(text: str) -> Option<Net> {
+    let address = text.clone()
+    let bits: Option<str> = .None
+    if split_at_first(text, "/") is .Some(halves) {
+        address = halves.0.clone()
+        bits = .Some(halves.1.clone())
+    }
+    let address = ip(address)?
+    let all: u64 = if address is .V4(_) { 32 } else { 128 }
+    if bits is .Some(bits) {
+        let number: Option<u64> = try std.num.parse_u64(bits)
+        all = number?
+    }
+    Net.new(address, all)
+}
+
+/// An address, perhaps in brackets.
+fn ip(text: str) -> Option<std.sys.IpAddr> {
+    let found: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(trim_end_of(trim_start_of(text, '['), ']'))
+    found
+}
+
+/// Addresses that only exist inside a network.
+const PRIVATE: [str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"]
+
+/// These, and all others that nobody can reach from outside.
+const INSIDE: [str; 18] = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+    "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3", "::/16", "2001:db8::/32", "fc00::/7",
+    "fe80::/10", "ff00::/8",
+]
+
+/// Reads `host:port`, `:port`, `[::1]:port` or `unix:/path`.
+pub fn address(text: str, port: Option<u16>) -> Option<Address> {
+    if after_unix(text) is .Some(path) { return if path.starts_with("/") { .Some(.Unix(path)) } else { .None } }
+    if text.starts_with("/") { return .Some(.Unix(text.clone())) }
+    if u16_in(trim_start_of(text, ':')) is .Some(port) { return .Some(.Ip(LOOPBACK, port)) }
+    let host = text.clone()
+    let port = port
+    if split_at_last(text, ":") is .Some(halves) {
+        if !halves.0.contains(":") || halves.0.starts_with("[") {
+            host = halves.0.clone()
+            port = .Some(u16_in(halves.1)?)
+        }
+    }
+    if ip(host) is .Some(address) { return .Some(.Ip(address, port?)) }
+    if host.is_empty() { return .None }
+    for i in 0u64..host.len() {
+        let byte = host.byte(i)
+        if !std.text.is_ascii_alnum(byte) && byte != '-' && byte != '.' && byte != '_' { return .None }
+    }
+    .Some(.Name(host, port?))
+}
+
+const LOOPBACK: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+
+priv fn after_unix(text: str) -> Option<str> {
+    if text.starts_with("unix:") { .Some(text[5..text.len()].clone()) }
+    else if text.starts_with("unix//") { .Some(text[6..text.len()].clone()) }
+    else { .None }
+}
+
+/// What to say about a local socket whose path starts nowhere.
+fn lost(text: str) -> Option<(str, Fix)> {
+    let path = after_unix(text)?
+    while path.starts_with("./") { path = path[2..path.len()].clone() }
+    while path.starts_with("run/") { path = path[4..path.len()].clone() }
+    if path.is_empty() { path = "app.sock" }
+    .Some(("the path in \"$text\" has to begin with /", .Here("unix:/run/$path")))
+}
+
+/// Whether anybody could get a certificate for this name or address.
+fn is_public(name: str) -> bool {
+    if ip(name) is .Some(address) {
+        for text in INSIDE {
+            if net(text) is .Some(net) && net.holds(address) { return false }
+        }
+        return true
+    }
+    let name = without_start(name, "*.") ?? name.clone()
+    let last = if split_at_last(name, ".") is .Some(halves) { halves.1.clone() } else { return false }
+    if name.contains("*") || name.contains("~") || name.contains("_") { return false }
+    for inside in ["localhost", "local", "internal", "test", "example", "invalid", "lan", "home", "corp", "arpa", "onion"] {
+        if last == inside { return false }
+    }
+    true
+}
+
+/// Whether only this machine itself can mean this name.
+fn is_this_machine(name: str) -> bool {
+    if name == "localhost" || name.ends_with(".localhost") { return true }
+    let .Some(address) = ip(name) else { return false }
+    match address {
+        .V4(four) => four.octets()[0] == 127
+        .V6(_) => address.text() == "::1"
+    }
+}
+
+fn status(text: str) -> Option<u16> {
+    let number = u16_in(text)?
+    if text.len() == 3 && number >= 100 && number < 600 { .Some(number) } else { .None }
+}
+
+/// `200`, or all from one to another: `200-299`.
+fn statuses(text: str) -> Option<(u16, u16)> {
+    let halves = split_at_first(text, "-") ?? (text.clone(), text.clone())
+    let first = status(halves.0)?
+    let last = status(halves.1)?
+    if first <= last { .Some((first, last)) } else { .None }
+}
+
+/// Reads a status of gRPC that is not 0, or some in a row.
+fn statuses_of_grpc(text: str) -> Option<(u16, u16)> {
+    let halves = split_at_first(text, "-") ?? (text.clone(), text.clone())
+    let first = u16_in(halves.0)?
+    let last = u16_in(halves.1)?
+    if first >= 1 && first <= last && last <= 16 { .Some((first, last)) } else { .None }
+}
+
+fn u16_in(text: str) -> Option<u16> {
+    let number: Option<u16> = try std.num.parse_u16(text)
+    number
+}
+
+fn u32_in(text: str) -> Option<u32> {
+    let number: Option<u32> = try std.num.parse_u32(text)
+    number
+}
+
+fn f64_in(text: str) -> Option<f64> {
+    let number: Option<f64> = try std.num.parse_f64(text)
+    number
+}
+
+/// Whether this can be the name of a header.
+fn is_token(name: str) -> bool { has_only(name, "!#$$%&'*+-.^_`|~") }
+
+/// Whether a text is not empty and has only letters, digits and these signs.
+fn has_only(text: str, signs: str) -> bool {
+    for i in 0u64..text.len() {
+        let byte = text.byte(i)
+        if std.text.is_ascii_alnum(byte) { continue }
+        let is_sign = false
+        for n in 0u64..signs.len() {
+            if signs.byte(n) == byte { is_sign = true }
+        }
+        if !is_sign { return false }
+    }
+    !text.is_empty()
+}
+
+// Parts of texts.
+
+fn split_at_first(text: str, sign: str) -> Option<(str, str)> {
+    let at: Option<u64> = try text.find(sign)
+    let at = at?
+    .Some((text[0..at].clone(), text[at + sign.len()..text.len()].clone()))
+}
+
+fn split_at_last(text: str, sign: str) -> Option<(str, str)> {
+    let at: Option<u64> = try text.rfind(sign)
+    let at = at?
+    .Some((text[0..at].clone(), text[at + sign.len()..text.len()].clone()))
+}
+
+/// What comes after this start, if the text has it.
+fn without_start(text: str, start: str) -> Option<str> {
+    if text.starts_with(start) { .Some(text[start.len()..text.len()].clone()) } else { .None }
+}
+
+fn without_end(text: str, end: str) -> Option<str> {
+    if text.ends_with(end) { .Some(text[0..text.len() - end.len()].clone()) } else { .None }
+}
+
+/// The text without any of these signs at its start.
+fn trim_start_of(text: str, sign: u8) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == sign { at += 1 }
+    text[at..text.len()].clone()
+}
+
+fn trim_end_of(text: str, sign: u8) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == sign { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The name in braces, or without them.
+fn unbraced(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && (text.byte(start) == '{' || text.byte(start) == '}') { start += 1 }
+    while end > start && (text.byte(end - 1) == '{' || text.byte(end - 1) == '}') { end -= 1 }
+    text[start..end].clone()
+}
+
+/// The text with another one in the place of the first that is equal to `from`.
+fn replace_first(text: str, from: str, to: str) -> str {
+    let .Some(halves) = split_at_first(text, from) else { return text.clone() }
+    "${halves.0}$to${halves.1}"
+}
+
+/// Its first letter, whatever its length in bytes.
+fn first_letter(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let end: u64 = 1
+    while !text.is_char_boundary(end) { end += 1 }
+    .Some(text[0..end].clone())
+}

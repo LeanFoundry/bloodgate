@@ -1,0 +1,565 @@
+// Translated from jetgate (Apache-2.0), with cases of our own.
+/// What configurations mean.
+namespace config
+
+/// What is said about a configuration that is wrong.
+priv struct Refused { why: str }
+
+priv fn meant(text: str, options: Options) -> Config fails { Refused } {
+    let found = check_text("test.conf", text, options)
+    let .Some(config) = found.config else { fail Refused { why: found.report("test.conf", true) } }
+    config.clone()
+}
+
+priv fn good(text: str) -> Config fails { Refused } { meant(text, as_jetgate())? }
+
+/// What people hear about this. Nothing if it is right.
+priv fn refusal(text: str) -> str {
+    let _ = meant(text, Options {}) catch { Refused { why } => { return why } }
+    ""
+}
+
+/// The settings of the block that answers a path.
+priv fn settings_at(config: Config, site: u64, path: str) -> Settings {
+    config.settings[config.areas[config.find_area(site, path)].settings].clone()
+}
+
+priv fn answer_at(config: Config, site: u64, path: str) -> Answer { config.areas[config.find_area(site, path)].answer.clone() }
+
+priv fn title_at(config: Config, path: str) -> str { config.areas[config.find_area(0, path)].title.clone() }
+
+priv fn addresses(config: Config) -> Vec<str> {
+    let all: Vec<str> = []
+    for listener in config.listeners { all.push(listener.address.written()) }
+    all.sort()
+    all
+}
+
+/// Where a name leads on a port of all addresses.
+priv fn found_on(config: Config, port: u16, name: str) -> Option<Target> {
+    for listener in config.listeners {
+        if listener.address.written() == "0.0.0.0:$port" { return listener.hosts.find(config.engines, name) }
+    }
+    .None
+}
+
+/// A configuration around one line, at the place where it may stand.
+priv fn around(line: str, place: Place) -> str {
+    if place == .Top { return "$line\nhttp://example.com files /var/www" }
+    if line.starts_with("files") || line.starts_with("app grpc") { return "http://example.com {\n$line\n}" }
+    if line.starts_with("else") { return "http://example.com {\nfiles /var/www\nif {method} is GET { header X-Get 1 }\n$line\n}" }
+    "http://example.com {\nfiles /var/www\n$line\n}"
+}
+
+test "every example is right, with both names of the program" {
+    let wrong = ""
+    for options in [Options { gets_certificates: true }, as_jetgate()] {
+        for known in LINES {
+            if known.name == "include" { continue }
+            for line in for_product(known.example, options.product).lines() {
+                let _ = meant(around(line, known.place), options) catch { Refused { why } => {
+                    wrong.push("$line\n$why\n")
+                    continue
+                } }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "nobody ignores a word" {
+    // These take a text with spaces, or as many words as people like.
+    let free: Vec<str> = ["index", "type", "header", "set", "hide", "app-header", "respond", "user", "login"]
+    let accepted = ""
+    for known in LINES {
+        if known.name == "include" { continue }
+        for line in known.example.lines() {
+            let first = if split_at_first(line, " ") is .Some(halves) { halves.0 } else { line.clone() }
+            if free.contains(first) { continue }
+            let _ = meant(around("$line nonsense", known.place), Options {}) catch { Refused { .. } => { continue } }
+            accepted.push("$line\n")
+        }
+    }
+    assert accepted == ""
+}
+
+test "everybody waits for as much as is said" {
+    let all = std.u64.MAX
+    let mega: u64 = 1048576
+    let cases: Vec<(str, [u64; 3])> = [
+        ("", [mega, 0, mega]),
+        ("buffer off", [0, 0, 0]),
+        ("buffer requests off", [0, 0, mega]),
+        ("buffer requests 10MB\nbuffer answers 1GB", [10 * mega, 10 * mega, 1024 * mega]),
+        ("buffer requests unlimited\nbuffer answers off", [all, all, 0]),
+        ("match like nginx", [all, all, 1024 * mega]),
+    ]
+    for case in cases {
+        let settings = settings_at(good("example.com {\napp :1\n${case.0}\n}")?, 0, "/")
+        assert settings.held_request(true) == case.1[0]
+        assert settings.held_request(false) == case.1[1]
+        assert settings.ahead() == case.1[2]
+    }
+}
+
+test "a public name is enough for HTTPS" {
+    let config = good("example.com { files /var/www }")?
+    assert addresses(config) == ["0.0.0.0:443", "0.0.0.0:80", "[::]:443", "[::]:80"]
+    for listener in config.listeners { assert listener.tls == listener.address.written().ends_with(":443") }
+    assert found_on(config, 80, "example.com") == .Some(Target { site: 0, to_https: true })
+    assert found_on(config, 443, "example.com") == .Some(Target { site: 0, to_https: false })
+    assert answer_at(config, 0, "/") == .Files
+}
+
+test "names of this machine have no certificate" {
+    for name in ["localhost", "192.0.2.1", "app.internal", "http://example.com", ":8080", "*"] {
+        assert good("$name { respond 200 ok }")?.listeners.all({ listener => !listener.tls })
+    }
+    let config = good("http://localhost:3000, http://127.0.0.1:3001 { respond 200 }")?
+    let own = addresses(config)
+    for address in ["127.0.0.1:3000", "[::1]:3000", "127.0.0.1:3001"] { assert own.contains(address) }
+}
+
+test "only names of this machine keep others out" {
+    let inside: Vec<str> = ["127.0.0.1:81", "[::1]:81"]
+    let everybody: Vec<str> = ["0.0.0.0:81", "[::]:81"]
+    for text in ["localhost:81 { respond 200 }", "a.localhost:81, *.localhost:81 { respond 200 }", "[::1]:81, 127.0.0.1:81 { respond 200 }"] {
+        assert addresses(good(text)?) == inside
+    }
+    for text in [
+        // Others may come for one of the names.
+        "localhost:81, 10.0.0.1:81 { respond 200 }",
+        "localhost:81 { respond 200 }\n:81 { respond 200 }",
+        "localhost.example:81 { respond 200 }",
+        // Somebody has said so.
+        "localhost { listen 0.0.0.0:81; listen [::]:81; respond 200 }",
+    ] {
+        assert addresses(good(text)?) == everybody
+    }
+}
+
+test "the first site speaks for a port" {
+    let sites = ""
+    for name in ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] { sites.push("$name.test:81 { respond 200 }\n") }
+    let config = good(sites)?
+    assert config.listeners[0].hosts.any() == .Some(Target { site: 0, to_https: false })
+    let config = good("$sites* { listen :81; respond 200 }")?
+    assert config.listeners[0].hosts.any() == .Some(Target { site: 10, to_https: false })
+}
+
+test "the first site has a name that two want" {
+    let found = check_text("test.conf", "http://a.test { respond 200 }\nhttp://a.test, http://b.test { respond 201 }", Options {})
+    // Our own language does not start with a site that never answers.
+    assert found.problems.len() == 1
+    assert found.problems[0].text.contains("\"a.test\" has a site on this port already")
+}
+
+test "blocks have what is around them and what shorter paths have" {
+    let config = good("localhost {
+        header X-Site yes
+        app 127.0.0.1:3000
+        /admin/* { allow 10.0.0.0/8 }
+        /admin/export/* { timeout answer 10m; timeout half-closed 5s }
+        /login limit 5/m per client
+        *.png, *.jpg expires 30d
+        /api/* app 127.0.0.1:4000
+    }")?
+    let export = settings_at(config, 0, "/admin/export/all")
+    // The shorter path protects the longer one.
+    assert export.access.len() == 2
+    assert export.times.answer == std.time.seconds(600)
+    assert export.times.half_closed == std.time.seconds(5)
+    assert settings_at(config, 0, "/admin/").times == Times {}
+    assert settings_at(config, 0, "/").access.is_empty()
+    for path in ["/", "/admin/x", "/admin/export/x", "/login", "/a.png", "/api/x"] {
+        assert answer_at(config, 0, path) is .App(_)
+        assert settings_at(config, 0, path).headers.len() == 1
+    }
+    assert settings_at(config, 0, "/login").limits.len() == 1
+    assert settings_at(config, 0, "/login/x").limits.is_empty()
+    assert settings_at(config, 0, "/a/b.JPG").expires == .Some(.In(2592000))
+    // The longest beginning is taken before a pattern.
+    assert settings_at(config, 0, "/api/a.png").expires.is_none()
+}
+
+test "blocks that only say who answers share the settings around them" {
+    let config = good("localhost { header X-Site yes; app :1; /a/* app :2; /b/* app :3 }")?
+    assert config.areas.len() == 3
+    assert config.settings.len() == 1
+}
+
+test "like nginx, patterns come first and blocks stand alone" {
+    let config = good("localhost {
+        match like nginx
+        app 127.0.0.1:3000
+        /admin/* { allow 10.0.0.0/8; app 127.0.0.1:3000 }
+        /admin/export/* { app 127.0.0.1:3000 }
+        ^~ /static/* { files /var/static }
+        ~ \\.png$$ { files /var/pictures }
+        = /admin/a.png { respond 204 }
+    }")?
+    assert settings_at(config, 0, "/admin/export/x").access.is_empty()
+    assert title_at(config, "/admin/b.png") == "~ \\.png$$"
+    assert title_at(config, "/admin/a.png") == "= /admin/a.png"
+    assert title_at(config, "/static/a.png") == "^~ /static/*"
+}
+
+test "files come before the application" {
+    for text in ["localhost { files /var/www; app :3000 }", "localhost { app :3000; files /var/www }"] {
+        let config = good(text)?
+        assert answer_at(config, 0, "/") == .Files
+        let tries = settings_at(config, 0, "/").tries
+        assert if tries is .Some(tries) { tries.1 is .Answer(.App(_)) } else { false }
+    }
+    let config = good("localhost { files /var/www; app :3000; /api/* app :4000 }")?
+    assert answer_at(config, 0, "/api/x") is .App(_)
+    assert settings_at(config, 0, "/api/x").tries.is_none()
+}
+
+test "files are only tried where they are" {
+    let config = good("localhost {
+        files /var/www
+        try {path} /index.html
+        /api/* app 127.0.0.1:3000
+        /own/* { try {path} @last; app 127.0.0.1:3000 }
+        /deep/* index a.html
+        @last respond 404
+    }")?
+    for path in ["/", "/deep/x", "/own/x"] { assert settings_at(config, 0, path).tries.is_some() }
+    assert settings_at(config, 0, "/api/x").tries.is_none()
+}
+
+test "a group finds out who is well" {
+    let two = std.time.seconds(2)
+    let ten = std.time.seconds(10)
+    let cases: Vec<(str, Check)> = [
+        ("check", Check { within: two }),
+        ("check /health", Check { path: .Some("/health"), within: two }),
+        ("check /health every 10s", Check { path: .Some("/health"), every: ten, within: ten }),
+        ("check /health status 200 301-399 host shop.test passes 1 within 1s fails 3 every 10s", Check {
+            path: .Some("/health"), every: ten, within: std.time.seconds(1), statuses: [(200, 200), (301, 399)], host: .Some("shop.test"), fails: 3,
+            passes: 1,
+        }),
+        ("check grpc", Check { grpc: .Some(""), within: two }),
+        ("check grpc status 12", Check { grpc: .Some(""), within: two, statuses: [(12, 12)] }),
+        ("check grpc shop.v1.Cart host shop.test fails 3", Check {
+            grpc: .Some("shop.v1.Cart"), within: two, host: .Some("shop.test"), fails: 3,
+        }),
+    ]
+    for case in cases {
+        let config = good("group shop {\n10.0.0.5:8080\n${case.0}\n}\nexample.com app shop")?
+        assert config.groups[0].check == .Some(case.1.clone())
+    }
+    assert good("group shop { 10.0.0.5:8080 }\nexample.com app shop")?.groups[0].check.is_none()
+}
+
+test "headers of an answer replace those of the visitor" {
+    let config = good("example.com {
+        app-header Remote-User nobody
+        ask 127.0.0.1:9/verify { pass Remote-User X-Role }
+        app 127.0.0.1:1
+        /open/* { ask off }
+    }")?
+    for path in ["/", "/open/x"] {
+        let headers = settings_at(config, 0, path).app_headers
+        for name in ["Remote-User", "X-Role"] {
+            let slot = config.slots.find_index({ slot => slot == "ask.${name.ascii_lower_str()}" }) ?? 99
+            let own: Vec<AppHeader> = []
+            for header in headers { if header.name == name { own.push(header.clone()) } }
+            assert own == [AppHeader { name: name.clone(), change: .Set(Text { pieces: [.Value(.Slot(slot))] }) }]
+        }
+    }
+    let .Some(ask) = settings_at(config, 0, "/").ask else { fail Refused { why: "nobody is asked" } }
+    let .App(asked) = ask.who else { fail Refused { why: "no application is asked" } }
+    let headers = config.settings[config.areas[asked].settings].app_headers
+    assert headers.any({ header => header.name == "Remote-User" && header.change == .Remove })
+    assert ask.sets.len() == 2
+    assert ask.sets[1].1 == Text { pieces: [.Value(.AppHeader("x-role"))] }
+}
+
+/// Who is asked beside the application, in a few words.
+priv fn whom(config: Config, who: Beside) -> str {
+    match who {
+        .Path(path) => path.written()
+        .App(area) => {
+            let .App(app) = config.areas[area].answer else { return "nobody" }
+            let settings = config.settings[config.areas[area].settings]
+            if settings.ask.is_some() || !settings.app_headers.any({ header => header.name == "X-Who" }) { return "another way" }
+            let .Group(group) = app.to else { return "no group" }
+            let path = if app.path is .Some(.Whole(path)) { path.written() } else { "" }
+            "${config.groups[group].name}$path"
+        }
+    }
+}
+
+test "a second one is asked like the application" {
+    let config = good("example.com {
+        ask 127.0.0.1:9/verify { set {who} {app.header.x-user} }
+        copy 127.0.0.1:4000 without body
+        app 127.0.0.1:1
+        app-header X-Who {who}
+        /open/* { ask off; copy /second }
+        /none/* { ask /check; copy off }
+    }")?
+    for case in [
+        ("/", "127.0.0.1:9/verify", "127.0.0.1:4000 false "),
+        ("/open/x", "", "127.0.0.1:4000 false /second true "),
+        ("/none/x", "/check", ""),
+    ] {
+        let settings = settings_at(config, 0, case.0)
+        let asked = if settings.ask is .Some(ask) { whom(config, ask.who) } else { "" }
+        assert asked == case.1
+        let copies = ""
+        for copy in settings.copies { copies.push("${whom(config, copy.who)} ${copy.with_body} ") }
+        assert copies == case.2
+    }
+}
+
+test "a block leaves its path out" {
+    let config = good("localhost {
+        /old/* files /var/old
+        /data* files /var/data/
+        /api/* app 10.0.0.1:80/v1/
+        /same/* app 10.0.0.1:80
+    }")?
+    let root = Text { pieces: [.Fixed("/var/data")] }
+    assert settings_at(config, 0, "/data1").root == .Some(Folder { root, skip: 5, is_file: false })
+    assert if settings_at(config, 0, "/old/a").root is .Some(root) { root.skip == 4 } else { false }
+    assert if answer_at(config, 0, "/api/a") is .App(app) { app.path == .Some(.Start(5, "/v1/")) } else { false }
+    assert if answer_at(config, 0, "/same/a") is .App(app) { app.path.is_none() } else { false }
+}
+
+/// What a map makes of a value.
+priv fn mapped(config: Config, map: u64, value: str) -> str {
+    let own = config.maps[map]
+    if own.find(config.engines, value) is .Some(number) { own.values[number].written() } else { own.other.written() }
+}
+
+test "values get names" {
+    let config = good("map {app-of} from {host} { shop.test 10.0.0.1:80; *.shop.test 10.0.0.2:80; ~^x(?<n>\\d+) 10.0.0.3:80; else 10.0.0.4:80 }
+        map {side} from {client} by share { 10% a; else b }
+        map {inside} from {client} by address { 10.0.0.0/8 1; 10.1.0.0/16 2; else 0 }
+        * {
+            set {brand} {header.x-brand}
+            if {brand} is \"\" { set {brand} none }
+            if {inside} = 0 { respond 403 }
+            app-header X-Brand {brand}
+            app {app-of}
+        }")?
+    assert config.maps.len() == 3
+    assert config.slots.contains("brand") && config.slots.contains("n")
+    // The narrowest comes first.
+    assert config.maps[2].nets[0].0.bits == 16
+    assert config.maps[1].shares[0].0 == 429496729
+    for case in [("Shop.test", "1"), ("a.shop.test", "2"), ("x12", "3"), ("other.test", "4")] {
+        assert mapped(config, 0, case.0) == "10.0.0.${case.1}:80"
+    }
+    for case in [("10.1.2.3", "2"), ("10.2.2.3", "1"), ("11.0.0.1", "0"), ("no address", "0")] { assert mapped(config, 2, case.0) == case.1 }
+    let many: u64 = 0
+    for i in 0u64..1000 { if mapped(config, 1, "10.0.${i / 256}.${i % 256}") == "a" { many += 1 } }
+    assert many > 60 && many < 140
+    assert config.sites[0].steps.len() == 3
+    assert if answer_at(config, 0, "/") is .App(app) { app.to is .Text(_) } else { false }
+}
+
+test "conditions make cases" {
+    let config = good("localhost {
+        app :1
+        if {method} is POST { limit 5/s; header X-Post 1 } else { header X-Other 1 }
+        if {query.debug} { header X-Debug 1 }
+    }")?
+    let area = config.sites[0].area
+    // Two of the first condition and none of it, each with and without the second.
+    assert config.areas[area].cases.len() == 5
+    let names: Vec<str> = []
+    for case in 0u64..6 {
+        let own = ""
+        for header in config.settings[config.areas[config.in_case(area, case)].settings].headers { own.push("${header.name} ") }
+        names.push(own)
+    }
+    assert names == ["", "X-Post ", "X-Other ", "X-Debug ", "X-Post X-Debug ", "X-Other X-Debug "]
+}
+
+test "limits are shared by name" {
+    let config = good("limit 100/s per client as all
+        a.test { /x limit 5/m per {header.x-key} burst 10 wait 5; respond 200 }
+        b.test { app :1; limit 3 connections per client }")?
+    let rates: Vec<u64> = []
+    for counter in config.counters { rates.push(counter.rate) }
+    assert rates == [100000, 84, 0]
+    let own = ""
+    for limit in settings_at(config, 0, "/x").limits { own.push("${limit.burst} ${limit.waiting}, ") }
+    assert own == "100 0, 10 5, "
+}
+
+test "an application can speak gRPC" {
+    for case in [("grpc://10.0.0.1", false, "10.0.0.1:80"), ("grpcs://10.0.0.1", true, "10.0.0.1:443"), ("grpc://10.0.0.1:50051", false, "10.0.0.1:50051")] {
+        let config = good("http://a.test {\n  app ${case.0}\n}\n")?
+        assert if answer_at(config, 0, "/") is .App(app) { app.is_grpc && app.tls == case.1 } else { false }
+        assert config.groups[0].members[0].address.written() == case.2
+    }
+}
+
+// What is different here.
+
+test "a site with HTTPS needs a certificate of its own" {
+    let said = refusal("example.com files /var/www")
+    assert said.contains("this site needs a certificate, and bloodgate orders none by itself")
+    assert said.contains("certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key")
+    assert refusal("example.com, *.example.com { files /var/www }").contains("orders none by itself")
+    assert refusal("example.com { certificate off; files /var/www }").contains("orders none by itself")
+    assert refusal("example.com { certificate a.pem a.key; files /var/www }") == ""
+    assert refusal("http://example.com files /var/www") == ""
+    let said = refusal("example.com { certificate a.pem a.key renew; files /var/www }")
+    assert said.contains("bloodgate has no part for ACME") && said.contains("1 mistake ")
+}
+
+test "advice for a line does not ask for a certificate" {
+    assert refusal("http://a.test { listen 8443 tlss; files /a }").contains("{ listen 8443 tls;")
+}
+
+test "what is left out says so" {
+    for case in [
+        ("http://a.test { files /a; rules on }", "\"rules\""),
+        ("http://a.test { files /a; cache 1m }", "\"cache\""),
+        ("http://a.test { files /a; php /run/php.sock }", "\"php\""),
+        ("http://a.test { app :1; login with https://b.test { client c } }", "\"login with\""),
+        ("cluster 10.0.0.1 10.0.0.2 { key a }\nhttp://a.test files /a", "\"cluster\""),
+        ("tcp://a.test { app :1 }", "tcp://"),
+        ("tls://a.test { app :1 }", "tls://"),
+    ] {
+        let said = refusal(case.0)
+        assert said.contains("bloodgate ") && said.contains(case.1) && said.contains("Take this ")
+        assert !said.contains("there is no line")
+    }
+    for one in LEFT_OUT_VALUES {
+        let name = if one.0.ends_with(".") { "${one.0}x" } else { one.0.clone() }
+        assert refusal("http://a.test respond 200 {$name}").contains("so it has no value")
+    }
+}
+
+test "a header can stand beside another one" {
+    let config = good("localhost { app-header X-A 1; app-header +X-A 2; app :1; /b/* app-header X-A 3 }")?
+    let own = settings_at(config, 0, "/").app_headers
+    own.retain({ header => header.name == "X-A" })
+    assert own == [AppHeader { name: "X-A", change: .Set(Text.fixed("1")) }, AppHeader { name: "X-A", change: .Add(Text.fixed("2")) }]
+    let own = settings_at(config, 0, "/b/x").app_headers
+    own.retain({ header => header.name == "X-A" })
+    assert own.len() == 1
+}
+
+test "one site cannot speak two ways on one port" {
+    // jetgate looks for the site that is not in its list yet.
+    let said = refusal("http://a.test:80, https://a.test:80 {\n certificate a.pem a.key\n respond 200\n}")
+    assert said.contains("another site uses this port without TLS")
+}
+
+test "a word at the wrong place is not called unknown" {
+    let said = refusal("http://a.test {\n files /a\n /x {\n  listen 80\n }\n}")
+    assert said.starts_with("test.conf:4:3: \"listen\" holds for the whole site, so it does not belong to one path\n")
+    assert said.contains("  Move this line out of this block, into the block of the site.\n")
+    let said = refusal("http://a.test {\n files /a\n /x {\n  user a\n }\n}")
+    assert said.starts_with("test.conf:4:3: \"user\" holds for the whole server, so it does not belong to one path\n")
+    assert said.contains("  Move this line out of the block, to the beginning of the file.\n")
+}
+
+test "a typing mistake behind the name of a site is found" {
+    let said = refusal("http://a.test respnd 200")
+    assert said.starts_with("test.conf:1:15: there is no line \"respnd\"\n")
+    assert said.contains("    | http://a.test respond 200\n")
+}
+
+test "patterns keep their sign when a space is missing" {
+    assert refusal("http://a.test { files /a; ~*\\.png$$ expires 1d }").contains("~* \\.png$$ expires 1d")
+    assert refusal("http://a.test { files /a; ~\\.png$$ expires 1d }").contains("~ \\.png$$ expires 1d")
+}
+
+test "only an application is asked with gRPC" {
+    for word in ["ask", "copy"] {
+        let said = refusal("http://a.test {\n app :1\n $word grpc://127.0.0.1:50051\n}")
+        assert said.contains("\"$word\" needs an address with http:// or https://")
+    }
+}
+
+test "a group takes several addresses in one line" {
+    let config = good("group a { 10.0.0.1:80 weight 2, 10.0.0.2:80; 10.0.0.3:80 }\nhttp://a.test app a")?
+    let own = ""
+    for member in config.groups[0].members { own.push("${member.address.written()} ${member.weight}, ") }
+    assert own == "10.0.0.1:80 2, 10.0.0.2:80 1, 10.0.0.3:80 1, "
+    assert refusal("group a { 10.0.0.1:80 10.0.0.2:80 }\nhttp://a.test app a").contains("    | group a { 10.0.0.1:80, 10.0.0.2:80 }\n")
+}
+
+test "a mistake in a group is told once" {
+    let said = refusal("group a { nobody }\nhttp://a.test app a")
+    assert said.contains("\"nobody\" has no port") && said.contains("\n1 mistake in 1 file.")
+}
+
+test "no advice takes a protection away" {
+    for line in ["signed {query.md5},{query.expires} fo \"{qeury.expires}{path} my-secret\" md5", "ask", "ask ftp://a/b", "login", "login a b c d", "signed x"] {
+        let said = refusal("http://a.test {\n files /a\n $line\n}")
+        assert !said.is_empty() && !said.contains(" off\n")
+    }
+    // It stays where somebody has written it.
+    assert refusal("http://a.test {\n files /a\n signed off now\n}").contains(" signed off\n")
+}
+
+test "nobody breaks a share of all requests" {
+    for share in ["-5%", "nan%", "101%", "x"] {
+        assert refusal("map {side} from {client} by share { $share a; else b }\nhttp://a.test respond 200 {side}").contains("not a share")
+    }
+}
+
+test "files of others stand in the place of the line" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/web/sites")?
+        std.sys.write_text("/etc/web/bloodgate.conf", "include sites/*.conf\n")?
+        std.sys.write_text("/etc/web/sites/b.conf", "http://b.test respond 200\n")?
+        std.sys.write_text("/etc/web/sites/a.conf", "http://a.test respond 200\n")?
+        std.sys.write_text("/etc/web/round.conf", "include round.conf\n")?
+        std.sys.write_text("/etc/web/typo.conf", "include sites/a.cnf\n")?
+        let found = check("/etc/web", Options {})
+        assert found.is_fine()
+        assert found.files() == ["/etc/web/bloodgate.conf", "/etc/web/sites/a.conf", "/etc/web/sites/b.conf"]
+        assert found.report("/etc/web", false) == "/etc/web is valid: 2 sites in 3 files.\n\n  a.test  http  answers 200\n  b.test  http  answers 200\n\nStart it with: bloodgate /etc/web\n"
+        assert check("/etc/web/round.conf", Options {}).problems[0].text == "these files include each other without end"
+        let typo = check("/etc/web/typo.conf", Options {}).problems[0].clone()
+        assert typo.text == "there is no file /etc/web/sites/a.cnf"
+        assert typo.fix == .Here("sites/a.conf")
+        // Without a main file, all of a folder count.
+        assert check("/etc/web/sites", Options {}).files().len() == 2
+        assert check("/etc/none", Options {}).problems[0].text.contains("cannot read /etc/none")
+    }
+}
+
+test "programs can read what is wrong" {
+    let found = check_text("a.conf", "http://a.test {\n  fils \"/a\\\\b\"\n}\n", Options {})
+    assert found.json() == "{\"fine\":false,\"problems\":[{\"file\":\"a.conf\",\"line\":2,\"column\":3,\"length\":4,\"text\":\"there is no line \\\"fils\\\"\",\"todo\":\"Write this instead:\",\"right\":\"files \\\"/a\\\\\\\\b\\\"\"}],\"notes\":[]}"
+    assert quoted("a\tb\u{e9}") == "\"a\\u0009b\u{e9}\""
+}
+
+test "says what happens to a request" {
+    let found = check_text("a.conf", "http://a.test {
+  files /var/www
+  set {a} 1
+  /api/* {
+    app 10.0.0.1:80
+    limit 5/m per client burst 3
+    if {method} is POST { header X-Post 1 }
+  }
+}", Options {})
+    assert explain(found, "http://a.test/api/x?y=1")? == "a.test/api/x on port 80
+
+  site      http://a.test  (a.conf:1)
+  block     /api/*  (a.conf:4)
+  steps     1 step before that
+  answer    app 10.0.0.1:80
+  if        {method} is POST { header X-Post 1 }  (a.conf:7)
+  limit     5 in a minute per {client.network}, and 3 more at once
+"
+    let why = ""
+    let _ = explain(found, "http://b.test/") catch { Unexplained { why: own } => {
+        why = own
+        ""
+    } }
+    assert why == "No site has the name b.test. Visitors get 421."
+}

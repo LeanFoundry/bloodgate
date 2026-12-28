@@ -1,0 +1,27 @@
+// Translated from jetgate (Apache-2.0).
+/// The types of files by their endings.
+namespace config
+
+/// The type of each ending.
+pub fn known_types() -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for one in TYPES { all.insert(one.0.clone(), one.1.clone()) }
+    all
+}
+
+/// Whether answers of this type become smaller when they are compressed. Not for a stream of events: it stays open for hours, and each
+/// of them would keep the memory of a compressor.
+pub fn is_text(kind: str) -> bool {
+    let kind = bare(kind).ascii_lower_str()
+    if kind.starts_with("text/") { return kind != "text/event-stream" }
+    for text in TEXTS {
+        if kind == text { return true }
+    }
+    kind.ends_with("+json") || kind.ends_with("+xml") || kind.ends_with("+text") || kind.ends_with("+yaml")
+}
+
+/// A type without what follows it, such as its charset.
+pub fn bare(kind: str) -> str {
+    let end = kind.find(";") ?? kind.len()
+    kind[0..end].trim()
+}

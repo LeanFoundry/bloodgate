@@ -1,0 +1,6 @@
+/// The configuration language: reads files, finds mistakes and builds the route model.
+Package {
+    name: "config"
+    caps: [.Fs]
+    deps: [Dep { name: "regex", source: .Blood }]
+}

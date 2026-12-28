@@ -1,0 +1,52 @@
+/// No text may stop the program, whatever stands in it.
+namespace config
+
+priv const LETTERS: str = "abcxyzABZ0189 {}();:/.*~^$$|+?[]\\\"#=-_%@!<>,"
+
+priv const PIECES: [str; 40] = [
+    " ", "\n", "\t", ";", "{", "}", "\"", "'", "#", "\\", ",", "$$", "~", "~*", "^~", "=", "@a", "*", "/a/*", "/", "é", "\u{1f600}", "\r", "\0", "{host}",
+    "{", "if", "else", "map", "group", "from", "http://a.test", "https://", "*.b.test:81", "[::1]", "99999999999999999999", "10MB", "-1", "(?<n>", "include x",
+]
+
+/// A text of examples, pieces and single letters, in any order.
+priv fn seed_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0u64..t.pick(40) {
+        match t.pick(4) {
+            0 => {
+                let example = LINES[t.pick(LINES.len())].example
+                let end = t.pick(example.len() + 1)
+                while !example.is_char_boundary(end) { end -= 1 }
+                out.push(if t.bool() { example.clone() } else { example[0..end].clone() })
+                if t.bool() { out.push("\n") }
+            }
+            1 => {
+                let at = t.pick(LETTERS.len())
+                out.push(LETTERS[at..at + 1])
+            }
+            _ => {
+                out.push(PIECES[t.pick(PIECES.len())])
+                if t.bool() { out.push(" ") }
+            }
+        }
+    }
+    out
+}
+
+test "every text has an answer" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    for _ in 0..20 {
+        let text = seed_text(mut t)
+        // Alone, and as the lines of a site.
+        for whole in [text.clone(), "http://a.test {\nfiles /a\n$text\n}\n"] {
+            let checked = check_text("a.conf", whole, Options {})
+            assert checked.is_fine() == checked.config.is_some()
+            assert !checked.report("a.conf", true).is_empty()
+            assert checked.json().starts_with("{\"fine\":")
+            if checked.is_fine() {
+                let said = explain(checked, "http://a.test/a/b.png?c=d") catch { Unexplained { why } => why }
+                assert !said.is_empty()
+            }
+        }
+    }
+}

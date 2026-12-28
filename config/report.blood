@@ -1,0 +1,471 @@
+// Translated from jetgate (Apache-2.0).
+/// Reads the configuration that somebody has, and tells them how it is.
+namespace config
+
+/// A configuration that was read, and everything there is to say about it.
+pub struct Checked {
+    pub options: Options
+    pub sources: Sources = Sources {}
+    pub lines: Vec<Line> = []
+    pub problems: Vec<Problem> = []
+    pub notes: Vec<Problem> = []
+    pub config: Option<Config> = .None
+}
+
+/// How many different problems and sites fit on a screen.
+const SHOWN: u64 = 12
+
+/// How deep files may include each other.
+const MOST_INCLUDES: u64 = 8
+
+/// Reads a file, or a folder of them.
+pub fn check(path: str, options: Options) -> Checked needs { std.sys.Fs } {
+    let new = Checked { options: options.clone() }
+    let files: Vec<str> = [path.clone()]
+    if is_folder(path) {
+        let main = std.path.join(path, "${options.product}.conf")
+        files = if is_file(main) { [main] } else { find_files(path, "*.conf") }
+    }
+    if files.is_empty() {
+        let text = "there is no file with the ending .conf in $path"
+        new.problems.push(Problem { at: At {}, text, fix: .Do("Write the path of a file or of another folder.") })
+    }
+    for file in files {
+        let number = new.sources.read(file) catch { Unreadable { why } => {
+            new.problems.push(cannot_read(At {}, file, why))
+            continue
+        } }
+        let base = folder_of(file)
+        let lines = lines_of(mut new.sources, number, base, 0) catch { Broken { problem } => {
+            new.problems.push(problem)
+            continue
+        } }
+        new.lines.append_move(move lines)
+    }
+    new.load()
+    new
+}
+
+/// Reads a configuration that lies in no file. It includes none either.
+pub fn check_text(name: str, text: str, options: Options) -> Checked {
+    let new = Checked { options: options.clone() }
+    let number = new.sources.add(name, text.clone())
+    let lines = parse(new.sources, number) catch { Broken { problem } => {
+        new.problems.push(problem)
+        return new
+    } }
+    new.lines = lines
+    new.load()
+    new
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if there is .Some(there) { there.kind == .Dir } else { false }
+}
+
+priv fn folder_of(file: str) -> str {
+    let .Some(halves) = split_at_last(file, "/") else { return "." }
+    if halves.0.is_empty() { "/" } else { halves.0 }
+}
+
+/// The lines of a file, with those of other files in the place of each `include`.
+priv fn lines_of(mut sources: Sources, file: u64, base: str, depth: u64) -> Vec<Line> needs { std.sys.Fs } fails { Broken } {
+    let all: Vec<Line> = []
+    for line in parse(sources, file)? {
+        if line.name() != "include" {
+            all.push(line.clone())
+            continue
+        }
+        if depth > MOST_INCLUDES {
+            let text = "these files include each other without end"
+            fail Broken { problem: Problem { at: line.at(), text, fix: .Do("Delete one of these \"include\" lines.") } }
+        }
+        for word in line.rest() {
+            let found = find_files(base, word.text)
+            if found.is_empty() && !word.text.contains("*") { fail Broken { problem: no_file(base, word) } }
+            for path in found {
+                let number = sources.read(path) catch { Unreadable { why } => fail Broken { problem: cannot_read(word.at, path, why) } }
+                let inner = lines_of(mut sources, number, folder_of(path), depth + 1)?
+                all.append_move(move inner)
+            }
+        }
+    }
+    all
+}
+
+/// Somebody names a file that is not there. Perhaps another one has almost this name.
+priv fn no_file(base: str, word: Word) -> Problem needs { std.sys.Fs } {
+    let path = if word.text.starts_with("/") { word.text.clone() } else { std.path.join(base, word.text) }
+    let name = path.clone()
+    if split_at_last(path, "/") is .Some(halves) { name = halves.1 }
+    let files: Vec<str> = []
+    let entries = std.sys.Fs.list(folder_of(path)) ?? []
+    for entry in entries { files.push(entry.name.clone()) }
+    let fix: Fix = .Do("Create it, or delete this line.")
+    if nearest(name, files) is .Some(near) { fix = .Here(replace_first(word.text, name, near)) }
+    Problem { at: word.at, text: "there is no file $path", fix }
+}
+
+priv fn cannot_read(at: At, path: str, why: str) -> Problem needs { std.sys.Fs } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let fix: Fix = if there.is_some() { .Do("Let the server read it: sudo chmod a+r $path") } else { .Do("Write the path of a file that is there.") }
+    Problem { at, text: why.clone(), fix }
+}
+
+/// `1 site`, `2 sites`
+priv fn count(number: u64, one: str) -> str { if number == 1 { "1 $one" } else { "$number ${one}s" } }
+
+/// A text as JSON has it.
+fn quoted(text: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = "\""
+    let done: u64 = 0
+    for i in 0u64..text.len() {
+        let byte = text.byte(i)
+        if byte != '"' && byte != '\\' && byte >= 32 { continue }
+        out.push(text[done..i])
+        done = i + 1
+        if byte >= 32 {
+            out.push("\\")
+            out.push(text[i..i + 1])
+        } else {
+            let high = (byte >> 4).to_u64()
+            let low = (byte & 15).to_u64()
+            out.push("\\u00${digits[high..high + 1]}${digits[low..low + 1]}")
+        }
+    }
+    out.push(text[done..text.len()])
+    out.push("\"")
+    out
+}
+
+priv fn Checked.load(mut checked: Checked) {
+    // What was not read is not missed here: one mistake should not look like many.
+    if !checked.problems.is_empty() { return }
+    let loaded = load(checked.lines, checked.options) catch { Mistaken { problems } => {
+        checked.problems = problems
+        return
+    } }
+    // A note with a cure is a mistake. One without a cure is only good to know.
+    for note in loaded.notes {
+        if note.fix != .Nothing { checked.problems.push(note.clone()) }
+    }
+    if !checked.problems.is_empty() { return }
+    checked.notes = loaded.notes
+    checked.config = .Some(loaded.config)
+}
+
+pub fn Checked.is_fine(checked: Checked) -> bool { checked.problems.is_empty() }
+
+/// Everything on one page. With `all`, nothing is shortened.
+pub fn Checked.report(checked: Checked, path: str, all: bool) -> str {
+    let shown = if all { std.u64.MAX } else { SHOWN }
+    let out = ""
+    if !checked.is_fine() {
+        checked.mistakes(path, shown, mut out)
+        return out
+    }
+    checked.sites(path, shown, mut out)
+    checked.not_needed(shown, mut out)
+    out.push("\nStart it with: ${checked.options.product} $path\n")
+    out
+}
+
+priv fn Checked.mistakes(checked: Checked, path: str, shown: u64, mut out: str) {
+    let sorted = checked.problems.clone()
+    sorted.sort_by({ a, b => a.at.cmp(b.at) })
+    // The same mistake in many files is one thing to think about. These are the places of each.
+    let places: Vec<Vec<u64>> = []
+    let kinds: Map<str, u64> = Map.new()
+    for i in 0u64..sorted.len() {
+        if kinds.lookup(sorted[i].text) is .Some(kind) { places[kind].push(i) } else {
+            kinds.insert(sorted[i].text.clone(), places.len())
+            places.push([i])
+        }
+    }
+    for kind in 0u64..std.num.min(places.len(), shown) {
+        let own = places[kind].clone()
+        out.push(checked.sources.show(sorted[own[0]]))
+        out.push("\n")
+        let others = own.len() - 1
+        if others > 0 {
+            let most = if shown == std.u64.MAX { others } else { std.num.min(others, 3) }
+            let texts: Vec<str> = []
+            for i in 0u64..most { texts.push(checked.sources.place(sorted[own[i + 1]].at)) }
+            let more = if others > most { " and others" } else { "" }
+            out.push("  $others more like this: ${joined_texts(texts, ", ")}$more\n")
+        }
+        out.push("\n")
+    }
+    if places.len() > shown { out.push("${count(places.len() - shown, "kind")} more. See them all with --all\n\n") }
+    let files: Vec<u64> = []
+    for problem in sorted {
+        if problem.at.line > 0 && !files.contains(problem.at.file) { files.push(problem.at.file) }
+    }
+    let program = checked.options.product.clone()
+    out.push(count(sorted.len(), "mistake"))
+    if !files.is_empty() { out.push(" in ${count(files.len(), "file")}") }
+    out.push(". $program does not start like this. If it is running, it goes on as before.\n")
+    out.push("Change the lines above, then look again with: $program check $path\n")
+}
+
+/// The files that were read, each once.
+pub fn Checked.files(checked: Checked) -> Vec<str> {
+    let all: Vec<str> = []
+    for file in checked.sources.files {
+        if !all.contains(file.path) { all.push(file.path.clone()) }
+    }
+    all
+}
+
+priv fn Checked.sites(checked: Checked, path: str, shown: u64, mut out: str) {
+    let .Some(config) = checked.config else { return }
+    out.push("$path is valid: ${count(config.sites.len(), "site")} in ${count(checked.files().len(), "file")}.\n\n")
+    let rows: Vec<[str; 3]> = []
+    let widths: [u64; 2] = [0, 0]
+    for i in 0u64..std.num.min(config.sites.len(), shown) {
+        let row = [short_names(config.sites[i].names), config.ports_of(i), config.describe(config.sites[i].area)]
+        for n in 0u64..2 { widths[n] = std.num.max(widths[n], std.text.char_count(row[n])) }
+        rows.push(row)
+    }
+    for row in rows { out.push("  ${padded(row[0], widths[0])}  ${padded(row[1], widths[1])}  ${row[2]}\n") }
+    if config.sites.len() > shown { out.push("  ${count(config.sites.len() - shown, "site")} more. See them all with --all\n") }
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in std.text.char_count(text)..std.num.max(width, std.text.char_count(text)) { out.push(" ") }
+    out
+}
+
+/// Notes, each text once.
+priv fn Checked.not_needed(checked: Checked, shown: u64, mut out: str) {
+    let said: Vec<str> = []
+    for note in checked.notes {
+        if said.contains(note.text) || said.len() >= shown { continue }
+        if said.is_empty() { out.push("\nNotes:\n") }
+        out.push("  ${checked.sources.place(note.at)}: ${note.text}\n")
+        said.push(note.text.clone())
+    }
+}
+
+/// For editors and scripts.
+pub fn Checked.json(checked: Checked) -> str {
+    let problems: Vec<str> = []
+    for problem in checked.problems { problems.push(checked.one_as_json(problem)) }
+    let notes: Vec<str> = []
+    for note in checked.notes { notes.push(checked.one_as_json(note)) }
+    let start = "{\"fine\":${checked.is_fine()},\"problems\":["
+    "$start${joined_texts(problems, ",")}],\"notes\":[${joined_texts(notes, ",")}]}"
+}
+
+priv fn Checked.one_as_json(checked: Checked, problem: Problem) -> str {
+    let at = problem.at
+    let advice = checked.sources.advice(problem)
+    let file = quoted(checked.sources.path(at.file))
+    let place = "{\"file\":$file,\"line\":${at.line},\"column\":${at.column + 1},\"length\":${at.length}"
+    "$place,\"text\":${quoted(problem.text)},\"todo\":${quoted(advice.todo)},\"right\":${quoted(advice.right)}}"
+}
+
+/// The ports of a site for one line.
+priv fn Config.ports_of(config: Config, site: u64) -> str {
+    let ports: Vec<str> = []
+    for listener in config.listeners {
+        let hosts = listener.hosts
+        let is_found = hosts.exact.values().any({ target => is_here(target, site) })
+            || hosts.ends.any({ end => is_here(end.1, site) })
+            || hosts.starts.any({ start => is_here(start.1, site) })
+            || hosts.patterns.any({ pattern => is_here(pattern.1, site) })
+        if hosts.other is .Some(other) && is_here(other, site) { is_found = true }
+        let port = "socket"
+        if listener.address is .Ip(_, number) {
+            port = if listener.tls { "https" } else { "http" }
+            if number != (if listener.tls { 443u16 } else { 80u16 }) { port = "$port:$number" }
+        }
+        if is_found && !ports.contains(port) { ports.push(port) }
+    }
+    joined_texts(ports, " ")
+}
+
+priv fn is_here(target: Target, site: u64) -> bool { target.site == site && !target.to_https }
+
+/// The names of a site for one line. The scheme stands in the next column.
+priv fn short_names(names: Vec<str>) -> str {
+    let all: Vec<str> = []
+    for name in names {
+        let bare = without_start(name, "https://") ?? without_start(name, "http://") ?? name.clone()
+        if !all.contains(bare) { all.push(bare) }
+    }
+    let text = joined_texts(all, ", ")
+    if std.text.char_count(text) <= 44 { return text }
+    "${first_letters(text, 41).trim_end()}..."
+}
+
+priv fn first_letters(text: str, most: u64) -> str {
+    let out = ""
+    let rest = text.clone()
+    for _ in 0u64..most {
+        let .Some(letter) = first_letter(rest) else { break }
+        rest = rest[letter.len()..rest.len()].clone()
+        out.push(letter)
+    }
+    out
+}
+
+priv fn Config.target(config: Config, to: To) -> str {
+    match to {
+        .Group(number) => config.groups[number].name.clone()
+        .Text(text) => text.written()
+    }
+}
+
+/// Who answers in a block, in a few words.
+priv fn Config.describe(config: Config, number: u64) -> str {
+    let area = config.areas[number]
+    // The block for everything says more than the site around it.
+    for start in area.starts {
+        if start.0 == "/" && config.areas[start.1].answer != .Nobody { return config.describe(start.1) }
+    }
+    let settings = config.settings[area.settings]
+    let folder = if settings.root is .Some(folder) { folder.root.written() } else { "" }
+    match area.answer {
+        .Nobody => "answers 404"
+        .Files => {
+            if settings.tries is .Some(tries) && tries.1 is .Answer(.App(app)) { "files $folder, then app ${config.target(app.to)}" }
+            else { "files $folder" }
+        }
+        .App(app) => "${if app.is_grpc { "grpc" } else { "app" }} ${config.target(app.to)}"
+        .Respond(respond) => {
+            if respond.text is .Some(to) && respond.status >= 300 && respond.status < 400 { "sends to ${to.written()}" }
+            else { "answers ${respond.status}" }
+        }
+        .Metrics(_) => "metrics"
+    }
+}
+
+/// Why nobody can say what happens to a request.
+pub struct Unexplained { why: str }
+
+/// What happens to a request for this address, as far as that is known without one.
+pub fn explain(checked: Checked, url: str) -> str fails { Unexplained } {
+    let .Some(config) = checked.config else {
+        fail Unexplained { why: "The configuration has mistakes. See them with: ${checked.options.product} check" }
+    }
+    let tls = true
+    let rest = url.clone()
+    if split_at_first(url, "://") is .Some(halves) {
+        if halves.0 != "http" && halves.0 != "https" { fail Unexplained { why: "The address has to begin with http:// or https://" } }
+        tls = halves.0 == "https"
+        rest = halves.1
+    }
+    let host = rest.clone()
+    let path = "/"
+    if split_at_first(rest, "/") is .Some(halves) {
+        host = halves.0
+        path = "/${halves.1}"
+    }
+    for sign in ["?", "#"] {
+        if split_at_first(path, sign) is .Some(halves) { path = halves.0 }
+    }
+    let name = host.clone()
+    let port: u16 = if tls { 443 } else { 80 }
+    if split_at_last(host, ":") is .Some(halves) {
+        if u16_in(halves.1) is .Some(own) {
+            name = halves.0
+            port = own
+        }
+    }
+    let place = config.listeners.find_index({ listener => if listener.address is .Ip(_, own) { own == port } else { false } })
+    let .Some(place) = place else { fail Unexplained { why: "No site listens on port $port." } }
+    let .Some(found) = config.listeners[place].hosts.find(config.engines, std.text.lower(name)) else {
+        fail Unexplained { why: "No site has the name $name. Visitors get 421." }
+    }
+    let out = "$name$path on port $port\n\n"
+    let site = config.sites[found.site]
+    say(mut out, "site", "${joined_texts(site.names, ", ")}  (${checked.sources.place(site.at)})")
+    if found.to_https {
+        say(mut out, "answer", "301 to https://$name$path")
+        return out
+    }
+    let number = config.find_area(found.site, path)
+    let area = config.areas[number]
+    if number != site.area { say(mut out, "block", "${area.title}  (${checked.sources.place(area.at)})") }
+    let steps = site.steps.clone()
+    for step in area.steps { steps.push(step.clone()) }
+    let always: u64 = 0
+    for step in steps {
+        if !(step is .If(_)) { always += 1 }
+    }
+    if always > 0 { say(mut out, "steps", "${count(always, "step")} before that") }
+    say(mut out, "answer", config.describe(number))
+    // Whoever meets one of these may get something else.
+    for step in steps { checked.say_conditions(step, mut out) }
+    let settings = config.settings[area.settings]
+    if !settings.access.is_empty() { say(mut out, "access", "${count(settings.access.len(), "rule")} for addresses") }
+    if settings.login is .Some(login) {
+        let only = if login.names.is_empty() { "" } else { ", and lets in only ${joined_texts(login.names, ", ")}" }
+        say(mut out, "login", "asks for a name and a password$only")
+    }
+    for limit in settings.limits { say(mut out, "limit", limit_text(config.counters[limit.counter], limit)) }
+    out
+}
+
+priv fn say(mut out: str, what: str, text: str) { out.push("  ${padded(what, 10)}$text\n") }
+
+/// Says where the conditions of a step stand, also those in others.
+priv fn Checked.say_conditions(checked: Checked, step: Step, mut out: str) {
+    let .If(branches) = step else { return }
+    for branch in branches {
+        let lines: Vec<str> = []
+        for line in checked.sources.files[branch.at.file].text.lines() { lines.push(line.clone()) }
+        let text = if branch.at.line > 0 && branch.at.line <= lines.len() { lines[branch.at.line - 1].clone() } else { "" }
+        while text.starts_with("}") || text.starts_with(" ") || text.starts_with("\t") { text = text[1..text.len()].clone() }
+        while text.ends_with("{") || text.ends_with(" ") { text = text[0..text.len() - 1].clone() }
+        let word = if text.starts_with("else") { "else" } else { "if" }
+        let rest = (without_start(text, word) ?? text).trim()
+        let sep = if rest.is_empty() { "" } else { "  " }
+        say(mut out, word, "${first_letters(rest, 100)}$sep(${checked.sources.place(branch.at)})")
+        for inner in branch.steps { checked.say_conditions(inner, mut out) }
+    }
+}
+
+/// `20 in a second per {client.network}, and 40 more at once`
+priv fn limit_text(counter: Counter, limit: Limit) -> str {
+    let key = counter.key.written()
+    if counter.rate == 0 { return "${limit.burst} connections per $key" }
+    // Rates in a minute were rounded up to thousandths of a second.
+    let is_slow = counter.rate % 1000 != 0
+    let often = if is_slow { (counter.rate * 60 + 500) / 1000 } else { counter.rate / 1000 }
+    let more = if limit.burst == 0 { "" } else { ", and ${limit.burst} more at once" }
+    "$often in a ${if is_slow { "minute" } else { "second" }} per $key$more"
+}
+
+/// Every word of the language with an example, for those who look for one.
+pub fn words(wanted: Option<str>, options: Options) -> str {
+    let out = ""
+    for line in LINES { offer(mut out, line.name, for_product(line.example, options.product), for_product(line.about, options.product), wanted) }
+    or_nothing(out, "words", wanted, options)
+}
+
+/// Every value that can stand in braces, laid out in the same way.
+pub fn values(wanted: Option<str>, options: Options) -> str {
+    let out = ""
+    let bare: Option<str> = .None
+    if wanted is .Some(wanted) { bare = .Some(unbraced(wanted)) }
+    for one in VALUES { offer(mut out, one.0, "{${one.0}}", one.2, bare) }
+    for one in NAMED_VALUES { offer(mut out, one.0, "{${one.0}}", one.1, bare) }
+    or_nothing(out, "values", bare, options)
+}
+
+priv fn offer(mut out: str, name: str, example: str, about: str, wanted: Option<str>) {
+    if wanted is .Some(wanted) {
+        if !name.contains(wanted) && !std.text.lower(about).contains(std.text.lower(wanted)) { return }
+    }
+    out.push("$about\n    ${example.replace("\n", "\n    ")}\n\n")
+}
+
+priv fn or_nothing(out: str, what: str, wanted: Option<str>, options: Options) -> str {
+    if !out.is_empty() { return out.clone() }
+    "Nothing here has to do with \"${wanted ?? ""}\". All $what: ${options.product} $what\n"
+}

@@ -1,0 +1,32 @@
+namespace config
+
+priv fn net_holds(net: str, bits: u64, address: str) -> bool fails { std.Malformed } {
+    let .Some(net) = Net.new(std.sys.IpAddr.parse(net)?, bits) else { return false }
+    net.holds(std.sys.IpAddr.parse(address)?)
+}
+
+test "a network holds its addresses" {
+    assert net_holds("10.0.0.0", 8, "10.255.0.1")?
+    assert !net_holds("10.0.0.0", 8, "11.0.0.1")?
+    assert net_holds("192.168.4.0", 22, "192.168.7.9")?
+    assert !net_holds("192.168.4.0", 22, "192.168.8.0")?
+    assert net_holds("0.0.0.0", 0, "8.8.8.8")?
+    assert net_holds("127.0.0.1", 32, "::ffff:127.0.0.1")?
+    assert net_holds("fc00::", 7, "fd12::1")?
+    assert !net_holds("fc00::", 7, "fe80::1")?
+    assert !net_holds("::", 0, "10.0.0.1")?
+    assert Net.new(std.sys.IpAddr.parse("10.0.0.0")?, 33).is_none()
+}
+
+test "spreads values as nginx does" {
+    // MurmurHash2 with seed 0, as ngx_murmur_hash2 has it.
+    assert share("") == 0
+    assert share("a") == 0x92685f5e
+    assert share("abcd") == 0x26873021
+}
+
+test "writes addresses as people do" {
+    assert Address.Ip(std.sys.IpAddr.parse("::1")?, 80).written() == "[::1]:80"
+    assert Address.Ip(std.sys.IpAddr.parse("10.0.0.1")?, 80).written() == "10.0.0.1:80"
+    assert Address.Unix("/run/app.sock").written() == "unix:/run/app.sock"
+}

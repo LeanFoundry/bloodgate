@@ -1,0 +1,54 @@
+namespace config
+
+test "reads sizes" {
+    assert size("512KB") == .Some(524288)
+    assert size("50m") == .Some(52428800)
+    assert size("17") == .Some(17)
+    assert size("1XB").is_none()
+    assert size("").is_none()
+    assert size("18446744073709551615").is_some()
+    assert size("18014398509481984k").is_none()
+}
+
+test "reads times" {
+    assert time("500ms") == .Some(std.time.millis(500))
+    assert time("1h30m") == .Some(std.time.seconds(5400))
+    assert time("10") == .Some(std.time.seconds(10))
+    assert time("1y") == .Some(std.time.seconds(31536000))
+    assert time("5x").is_none()
+    assert time("").is_none()
+    assert time("99999999999999999999").is_none()
+    assert time("9223372036854775807y").is_none()
+}
+
+test "reads rates" {
+    assert rate("20/s") == .Some((20000, 20))
+    assert rate("5/m") == .Some((84, 5))
+    assert rate("10r/s") == .Some((10000, 10))
+    assert rate("0/s").is_none()
+    assert rate("20").is_none()
+}
+
+priv fn shown(text: str, port: Option<u16>) -> str { if address(text, port) is .Some(one) { one.written() } else { "none" } }
+
+test "reads addresses" {
+    assert shown("3000", .None) == "127.0.0.1:3000"
+    assert shown(":3000", .None) == "127.0.0.1:3000"
+    assert shown("app:80", .None) == "app:80"
+    assert shown("app", .None) == "none"
+    assert shown("app", .Some(80)) == "app:80"
+    assert shown("[::1]:80", .None) == "[::1]:80"
+    assert shown("unix:/run/a.sock", .None) == "unix:/run/a.sock"
+    assert shown("unix:run/a.sock", .None) == "none"
+    assert shown("a b:80", .None) == "none"
+    assert shown("app:99999", .None) == "none"
+}
+
+test "knows what lies inside" {
+    assert is_public("example.com")
+    assert is_public("*.example.com")
+    assert is_public("8.8.8.8")
+    for name in ["localhost", "app.local", "10.0.0.1", "nas", "a_b.com", "[::1]"] { assert !is_public(name) }
+    for name in ["localhost", "a.localhost", "127.0.0.2", "[::1]"] { assert is_this_machine(name) }
+    assert !is_this_machine("example.com")
+}

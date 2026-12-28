@@ -1,0 +1,729 @@
+// Translated from jetgate (Apache-2.0).
+/// The lines that settle something for a site or a block.
+namespace config
+
+fn Loader.switch(mut loader: Loader, line: Line) -> bool {
+    match text_at(line.words, 1) {
+        "" if line.words.len() == 1 => true
+        "on" => true
+        "off" | "none" => false
+        _ => {
+            loader.needs(line, word_at(line.words, 1), "on or off")
+            false
+        }
+    }
+}
+
+fn Loader.time_of(mut loader: Loader, line: Line, word: Option<Word>) -> std.time.Duration {
+    if word is .Some(word) && time(word.text) is .Some(time) { return time }
+    loader.needs(line, word, "a time")
+    std.time.seconds(0)
+}
+
+/// Reads a line that settles something. Returns whether it is one.
+fn Loader.setting(mut loader: Loader, line: Line, mut settings: Settings) -> bool {
+    let words = line.rest()
+    let first = word_at(words, 0)
+    let text = text_at(words, 0)
+    let is_quoted = !words.is_empty() && words[0].quoted
+    let is_none = text == "none" && !is_quoted
+    let is_off = is_none || text == "off" && !is_quoted
+    match line.name() {
+        // Files.
+        "index" => {
+            if words.is_empty() { loader.needs(line, .None, "names of files") }
+            else if is_none { settings.index.clear() }
+            else { settings.index = loader.texts(words) }
+        }
+        "try" => if is_off { settings.tries = .None } else { loader.tries(line, mut settings) }
+        "list" => match text {
+            "" | "on" => { settings.list = .Page }
+            "json" => { settings.list = .Json }
+            "off" | "none" => { settings.list = .No }
+            _ => loader.needs(line, first, "on, off or json")
+        }
+        "links" => loader.links(line, mut settings)
+        "type" => {
+            if words.len() == 1 && text == "none" {
+                settings.types.clear()
+                settings.usual_types = false
+            } else if words.len() > 1 {
+                for i in 1u64..words.len() { settings.types.push((std.text.lower(trim_start_of(words[i].text, '.')), text.clone())) }
+            } else {
+                loader.needs(line, .None, "a type and endings")
+            }
+        }
+        "default-type" => if words.is_empty() { loader.needs(line, .None, "a type") } else { settings.type_of_others = text }
+        "charset" => { settings.charset = if is_off || words.is_empty() { .None } else { .Some(text) } }
+        // What visitors get.
+        "header" => if is_none { settings.headers.clear() } else { loader.header(line, mut settings) }
+        "errors" => if is_none { settings.errors.clear() } else { loader.errors(line, mut settings) }
+        "errors-from-app" => { settings.errors_of_app = loader.switch(line) }
+        "app-underscore" => { settings.underscores = loader.switch(line) }
+        "replace" => if words.len() == 1 && is_none { settings.replace.clear() } else { loader.replace(line, mut settings) }
+        "expires" => loader.expires(line, mut settings)
+        "compress" => loader.compress(line, mut settings)
+        "ready-made" => { settings.compress.ready_made = loader.switch(line) }
+        "speed" => {
+            let speed: Option<u64> = if is_off { .Some(0u64) } else { size(text) }
+            let after: Option<u64> = .None
+            if words.len() == 1 { after = .Some(0) }
+            if words.len() == 3 && words[1].text == "after" && !is_off { after = size(words[2].text) }
+            if speed.is_none() || words.is_empty() { loader.needs(line, first, "a size, or the word off") }
+            else if after.is_none() { loader.needs(line, word_at(words, words.len() - 1), "a second size as in \"after 10MB\"") }
+            else {
+                settings.speed = speed ?? 0
+                settings.speed_after = after ?? 0
+            }
+        }
+        // Who may do what.
+        "allow" | "deny" => loader.access(line, mut settings.access)
+        "login" => if is_off { settings.login = .None } else { loader.login(line, mut settings) }
+        "need" => {
+            if text == "any" || text == "all" { settings.any = text == "any" } else { loader.needs(line, first, "any or all") }
+        }
+        "except" => {
+            let rules: Vec<(bool, Option<Net>)> = []
+            for line in line.block ?? [] {
+                if line.name() == "allow" || line.name() == "deny" { loader.access(line, mut rules) }
+                else { loader.wrong(line.at(), "only allow and deny may stand in this block", .Whole("deny all")) }
+            }
+            close(mut rules)
+            let methods: Vec<str> = []
+            for word in words { methods.push(word.text.ascii_upper_str()) }
+            settings.other_methods = .Some((methods, rules))
+        }
+        "signed" => if is_off { settings.signed = .None } else { loader.signed(line, mut settings) }
+        "internal" => { settings.internal = loader.switch(line) }
+        "limit" => if is_none { settings.limits.clear() } else { loader.limit(line, mut settings) }
+        "limit-status" => if status(text) is .Some(status) { settings.limit_status = status } else { loader.needs(line, first, "a number like 429") }
+        "upload" => {
+            let most: Option<u64> = if text == "unlimited" { .Some(0u64) } else if words.is_empty() { .None } else { size(text) }
+            if most is .Some(most) {
+                settings.upload = most
+                settings.is_upload_chosen = true
+            } else {
+                loader.needs(line, first, "a size, or the word unlimited")
+            }
+        }
+        "trust" => loader.trust(line, mut settings)
+        // The application.
+        "app-header" => loader.app_header(line, mut settings)
+        "hide" => {
+            if is_none { settings.hidden = usually_hidden() } else {
+                for word in words {
+                    let name = std.text.lower(word.text)
+                    let bare = trim_start_of(name, '-')
+                    settings.hidden.retain({ known => known != bare })
+                    if !name.starts_with("-") { settings.hidden.push(name) }
+                }
+            }
+        }
+        "app-redirect" => {
+            if is_off {
+                settings.redirects.clear()
+                settings.redirects_as_usual = is_none
+            } else if words.len() > 1 {
+                let from = loader.text(words[0])
+                settings.redirects.push((from, loader.text(words[1])))
+            } else {
+                loader.needs(line, .None, "what is there, and what comes instead")
+            }
+        }
+        "app-certificate" => loader.app_certificate(line, mut settings)
+        "app-client-certificate" => {
+            if is_off {
+                settings.app_identity = .None
+            } else if words.len() == 1 {
+                // One file may hold both.
+                settings.app_identity = .Some((loader.file(words[0]), text))
+            } else if words.len() == 2 {
+                let chain = loader.file(words[0])
+                settings.app_identity = .Some((chain, loader.file(words[1])))
+            } else {
+                loader.needs(line, word_at(words, 2), "a file with the certificate, and one with its key")
+            }
+        }
+        "retry" => loader.retry(line, mut settings)
+        "app-finishes" => { settings.app_finishes = loader.switch(line) }
+        "early-hints" => { settings.early_hints = loader.switch(line) }
+        "buffer" => {
+            if is_off {
+                settings.hold_requests = .Some(0)
+                settings.hold_answers = .Some(0)
+            } else if text != "requests" && text != "answers" {
+                loader.needs(line, first, "requests or answers, and a size")
+            } else {
+                let most: Option<u64> = match text_at(words, 1) {
+                    "" => .None
+                    "off" => .Some(0u64)
+                    "unlimited" => .Some(std.u64.MAX)
+                    other => size(other)
+                }
+                if most.is_none() { loader.needs(line, word_at(words, 1), "a size, unlimited, or off") }
+                if text == "requests" { settings.hold_requests = most } else { settings.hold_answers = most }
+            }
+        }
+        "timeout" => loader.timeout(line, mut settings.times)
+        "log" => if is_off { settings.logs.clear() } else { loader.log(line, mut settings) }
+        _ => return false
+    }
+    true
+}
+
+/// `try {path} {path}/ @app`
+priv fn Loader.tries(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    if words.len() < 2 {
+        loader.needs(line, .None, "what to look for, and at the end what to do otherwise")
+        return
+    }
+    let last = words[words.len() - 1].clone()
+    let otherwise: Otherwise = if last.text.starts_with("@") {
+        loader.called.push((last.at, last.text.clone()))
+        .Named(last.text.clone())
+    } else if status(trim_start_of(last.text, '=')) is .Some(status) {
+        .Status(status)
+    } else if !last.text.starts_with("/") && !last.text.starts_with("{") && !last.text.starts_with("=") {
+        loader.needs(line, .Some(last), "at its end a path that begins with /, a number like 404, or an @block")
+        return
+    } else {
+        .Path(loader.text(last))
+    }
+    words.truncate(words.len() - 1)
+    settings.tries = .Some((loader.texts(words), otherwise))
+}
+
+/// `links off from /var/www`
+priv fn Loader.links(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    match text_at(words, 0) {
+        "on" => { settings.links = .Followed }
+        "off" => { settings.links = .Refused }
+        "same-owner" => { settings.links = .OfOneOwner }
+        _ => {
+            loader.needs(line, word_at(words, 0), "on, off or same-owner")
+            return
+        }
+    }
+    if words.len() == 1 { settings.links_from = .None }
+    else if words.len() == 3 && words[1].text == "from" { settings.links_from = .Some(loader.text(words[2])) }
+    else { loader.needs(line, word_at(words, 1), "nothing more, or from and a folder") }
+}
+
+priv fn Loader.expires(mut loader: Loader, line: Line, mut settings: Settings) {
+    let text = text_at(line.words, 1)
+    settings.expires = match text {
+        "off" => .None
+        "never" => .Some(Expires.Never)
+        "always" => .Some(Expires.Always)
+        _ => {
+            let is_past = text.starts_with("-")
+            if time(if is_past { text[1..text.len()].clone() } else { text.clone() }) is .Some(time) {
+                let seconds = time.ns / 1000000000
+                .Some(Expires.In(if is_past { -seconds } else { seconds }))
+            } else {
+                loader.needs(line, word_at(line.words, 1), "a time, or never, always or off")
+                .None
+            }
+        }
+    }
+}
+
+/// `login FILE "Members only" for alice bob`
+priv fn Loader.login(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    if words.is_empty() {
+        loader.needs(line, .None, "a file with names and passwords")
+        return
+    }
+    let title = Text.fixed("Login")
+    // Where the names begin.
+    let from = words.len() + 1
+    if text_at(words, 1) == "for" { from = 2 } else if text_at(words, 2) == "for" { from = 3 }
+    if words.len() > 1 && from != 2 { title = loader.text(words[1]) }
+    let names: Vec<str> = []
+    for word in words_from(words, from) { names.push(word.text.clone()) }
+    // Without a name it would be everybody.
+    if from <= words.len() && names.is_empty() {
+        let fix: Fix = .Do("Write the names of those who may come in after \"for\", as in: for alice bob. Without \"for\", everybody in the file may.")
+        loader.wrong(words[words.len() - 1].at, "\"login\" needs a name after \"for\"", fix)
+    }
+    settings.login = .Some(Login { realm: title, file: loader.file(words[0]), names })
+}
+
+/// `trust private from X-Forwarded-For`
+priv fn Loader.trust(mut loader: Loader, line: Line, mut settings: Settings) {
+    // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
+    let nets: Vec<Net> = []
+    let header: Option<str> = .None
+    let is_name = false
+    let words = line.rest()
+    for i in 0u64..words.len() {
+        if is_name {
+            header = .Some(std.text.lower(words[i].text))
+            is_name = false
+        } else if words[i].text == "from" {
+            is_name = true
+            if i + 1 == words.len() { loader.needs(line, .Some(words[i].clone()), "the name of a header") }
+        } else {
+            for net in loader.nets(line, words[i]) {
+                if net is .Some(net) { nets.push(net) }
+            }
+        }
+    }
+    if header is .Some("proxy") {
+        settings.trust_front = nets
+    } else {
+        settings.trust = nets
+        settings.trust_header = header
+    }
+}
+
+/// `app-header NAME VALUE`, `app-header +NAME VALUE`, `app-header -NAME`
+priv fn Loader.app_header(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    let first = text_at(words, 0)
+    if first == "none" && !words[0].quoted {
+        settings.app_headers.clear()
+        return
+    }
+    if words.len() == 1 && first == "default" {
+        settings.app_headers = usual_app_headers()
+        return
+    }
+    let is_out = first.starts_with("-")
+    let is_more = first.starts_with("+")
+    let name = if is_out || is_more { first[1..first.len()].clone() } else { first }
+    if !is_token(name) || is_out != (words.len() == 1) {
+        loader.needs(line, word_at(words, 0), "a name and a value")
+        return
+    }
+    let change: Change = if is_out { .Remove } else {
+        let text = loader.joined(words_from(words, 1))
+        if is_more { .Add(text) } else { .Set(text) }
+    }
+    if !is_more { leave_out_header(mut settings.app_headers, name) }
+    settings.app_headers.push(AppHeader { name, change })
+}
+
+fn leave_out_header(mut headers: Vec<AppHeader>, name: str) {
+    let small = name.ascii_lower_str()
+    headers.retain({ known => known.name.ascii_lower_str() != small })
+}
+
+/// `app-certificate FILE as NAME`
+priv fn Loader.app_certificate(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    if words.is_empty() {
+        loader.needs(line, .None, "checked, any, or a file with the authority")
+        return
+    }
+    settings.app_certificate = match words[0].text.clone() {
+        "any" => AppCheck.No
+        "checked" => AppCheck.ByKnown
+        _ => AppCheck.ByFile(loader.file(words[0]))
+    }
+    if words.len() == 1 { settings.app_name = .None }
+    else if words.len() == 3 && words[1].text == "as" { settings.app_name = .Some(loader.text(words[2])) }
+    else { loader.needs(line, word_at(words, 1), "nothing more, or as and the name in the certificate") }
+}
+
+priv fn Loader.timeout(mut loader: Loader, line: Line, mut times: Times) {
+    let time = loader.time_of(line, word_at(line.words, 2))
+    match text_at(line.words, 1) {
+        "head" => { times.head = time }
+        "body" => { times.body = time }
+        "idle" => { times.idle = time }
+        "send" => { times.send = time }
+        "connect" => { times.connect = time }
+        "app-send" => { times.app_send = time }
+        "answer" => {
+            times.is_answer_chosen = true
+            times.answer = time
+        }
+        "websocket" => { times.websocket = .Some(time) }
+        "half-closed" => { times.half_closed = time }
+        _ => loader.needs(line, word_at(line.words, 1), "one of head, body, idle, send, connect, app-send, answer, websocket and half-closed")
+    }
+}
+
+/// `log FILE FORMAT if VALUE`
+priv fn Loader.log(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    if words.is_empty() {
+        loader.needs(line, .None, "a file")
+        return
+    }
+    let has_format = words.len() > 1 && words[1].text != "if"
+    let name = if has_format { words[1].text.clone() } else { "combined" }
+    if has_format && name.contains("{") && loader.format(name).is_none() {
+        // It is the format itself, and not its name.
+        let format = loader.text(words[1])
+        loader.config.formats.push((name.clone(), format))
+    }
+    let .Some(format) = loader.format(name) else {
+        let known: Vec<str> = []
+        for format in loader.config.formats { known.push(format.0.clone()) }
+        let new: Fix = .Add("above the sites", "log-format $name \"{client} {request} {status}\"")
+        loader.wrong(words[1].at, "there is no log-format \"$name\"", near_or(nearest(name, known), new))
+        return
+    }
+    let log = LogFile { path: loader.file(words[0]), format }
+    let number = loader.config.logs.len()
+    if loader.config.logs.find_index({ known => known == log }) is .Some(known) { number = known } else { loader.config.logs.push(log) }
+    let rest = words_from(words, if has_format { 2 } else { 1 })
+    let condition: Option<Text> = .None
+    if rest.len() == 2 && rest[0].text == "if" {
+        condition = .Some(loader.text(rest[1]))
+    } else if !rest.is_empty() {
+        loader.needs(line, .Some(rest[0].clone()), "nothing more, or \"if\" and a value")
+        return
+    }
+    settings.logs.push((number, condition))
+}
+
+/// `replace OLD NEW [once] [in TYPE...]`
+priv fn Loader.replace(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    if words.len() < 2 {
+        loader.needs(line, .None, "the text that is there, and the one that comes in its place")
+        return
+    }
+    if words[0].text.is_empty() {
+        loader.needs(line, .Some(words[0].clone()), "a text to look for")
+        return
+    }
+    let is_once = text_at(words, 2) == "once"
+    let rest = words_from(words, if is_once { 3 } else { 2 })
+    let types: Vec<str> = []
+    if rest.is_empty() {
+        types.push("text/html")
+    } else if rest.len() == 1 || rest[0].text != "in" {
+        loader.needs(line, .Some(rest[0].clone()), "nothing more, the word once, or in and types like text/css")
+        return
+    }
+    for word in words_from(rest, 1) {
+        if word.text != "*" && !word.text.contains("/") {
+            loader.needs(line, .Some(word.clone()), "types like text/css after in, or * for all")
+            return
+        }
+        types.push(std.text.lower(word.text))
+    }
+    let from = loader.text(words[0])
+    settings.replace.push(Replace { from, to: loader.text(words[1]), is_once, types })
+}
+
+/// `signed SIGNATURE [until TIME] of TEXT [md5]`
+priv fn Loader.signed(mut loader: Loader, line: Line, mut settings: Settings) {
+    let what = "the signature in the link, the word of, and the text that is signed"
+    let words = line.rest()
+    if words.is_empty() {
+        loader.needs(line, .None, what)
+        return
+    }
+    let signature = loader.text(words[0])
+    let at: u64 = 1
+    let is_until = text_at(words, 1) == "until" && !words[1].quoted
+    if is_until { at = 2 }
+    // The time may also stand behind a comma, as nginx writes it.
+    if is_until || words[0].comma {
+        if at >= words.len() {
+            loader.needs(line, .None, "a time after until")
+            return
+        }
+        signature.pieces.push(.Fixed(","))
+        let until = loader.text(words[at])
+        signature.pieces.append_move(move until.pieces)
+        at += 1
+    }
+    if text_at(words, at) != "of" || words[at].quoted {
+        loader.needs(line, word_at(words, at), what)
+        return
+    }
+    if at + 1 >= words.len() {
+        loader.needs(line, .None, what)
+        return
+    }
+    let signed = Signed { signature, of: loader.text(words[at + 1]), is_md5: false }
+    for word in words_from(words, at + 2) {
+        match word.text {
+            "md5" => { signed.is_md5 = true }
+            "sha256" => { signed.is_md5 = false }
+            _ => {
+                loader.needs(line, .Some(word.clone()), "nothing more, or one of sha256 and md5")
+                return
+            }
+        }
+    }
+    settings.signed = .Some(signed)
+}
+
+priv fn Loader.header(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    let first = text_at(words, 0)
+    let is_out = first.starts_with("-")
+    let is_more = first.starts_with("+")
+    let name = if is_out || is_more { first[1..first.len()].clone() } else { first }
+    if !is_token(name) {
+        loader.needs(line, word_at(words, 0), "a name and a value")
+        return
+    }
+    // `ok` at the end: not with errors.
+    let is_ok_only = words.len() > 2 && words[words.len() - 1].text == "ok" && !words[words.len() - 1].quoted
+    let values = words_from(words, 1)
+    if is_ok_only { values.truncate(values.len() - 1) }
+    if is_out != values.is_empty() {
+        loader.needs(line, word_at(words, 0), "a name and a value, or - and a name")
+        return
+    }
+    let change: Change = if is_out { .Remove } else {
+        let text = loader.joined(values)
+        if is_more { .Add(text) } else { .Set(text) }
+    }
+    if !is_more {
+        let small = name.ascii_lower_str()
+        settings.headers.retain({ known => known.name.ascii_lower_str() != small })
+    }
+    settings.headers.push(HeaderLine { name, change, always: !is_ok_only })
+}
+
+/// `errors 404 500 as 200 /error.html`
+priv fn Loader.errors(mut loader: Loader, line: Line, mut settings: Settings) {
+    let page = ErrorPage { statuses: [], status: .None, to: Text {} }
+    let words = line.rest()
+    let is_new_status = false
+    for i in 0u64..words.len() {
+        let word = words[i].clone()
+        if is_new_status {
+            is_new_status = false
+            if word.text == "page" { page.status = .Some(.OfThePage) }
+            else if status(word.text) is .Some(status) { page.status = .Some(.Is(status)) }
+            else {
+                loader.needs(line, .Some(words[i - 1].clone()), "a number after \"as\", or the word page")
+                return
+            }
+        } else if status(word.text) is .Some(status) {
+            page.statuses.push(status)
+        } else if word.text == "as" {
+            is_new_status = true
+            if i + 1 == words.len() {
+                loader.needs(line, .Some(word), "a number after \"as\", or the word page")
+                return
+            }
+        } else if !page.to.is_empty() {
+            loader.needs(line, .Some(word), "one page, as its last word")
+            return
+        } else {
+            if word.text.starts_with("@") { loader.called.push((word.at, word.text.clone())) }
+            page.to = loader.text(word)
+        }
+    }
+    if page.statuses.is_empty() || page.to.is_empty() {
+        loader.needs(line, .None, "numbers and a page")
+        return
+    }
+    // The last word on a number counts.
+    let before: Vec<ErrorPage> = []
+    for known in settings.errors {
+        let old = known.clone()
+        old.statuses.retain({ status => !page.statuses.contains(status) })
+        if !old.statuses.is_empty() { before.push(old) }
+    }
+    before.push(page)
+    settings.errors = before
+}
+
+/// `compress gzip 6 brotli over 1KB types text/x-own`
+priv fn Loader.compress(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    let usual = Compress {}
+    let compress = Compress { gzip: .None, brotli: .None, zstd: .None, ready_made: settings.compress.ready_made }
+    if words.len() == 1 && words[0].text == "off" {
+        settings.compress = compress
+        return
+    }
+    let at: u64 = 0
+    while at < words.len() {
+        let word = words[at].clone()
+        at += 1
+        let level = u32_in(text_at(words, at))
+        match word.text {
+            "on" if words.len() == 1 => {}
+            "gzip" => { compress.gzip = .Some(std.num.min(std.num.max(level ?? 5, 1), 9).to_u8()) }
+            "brotli" => { compress.brotli = .Some(std.num.min(level ?? 5, 11).to_u8()) }
+            "zstd" => { compress.zstd = .Some(std.num.min(std.num.max(level ?? 3, 1), 19).to_u8()) }
+            "over" => {
+                let .Some(least) = size(text_at(words, at)) else {
+                    loader.needs(line, .Some(word), "a size after \"over\"")
+                    return
+                }
+                compress.least = least
+                at += 1
+                continue
+            }
+            "types" => {
+                for word in words_from(words, at) { compress.types.push(std.text.lower(word.text)) }
+                break
+            }
+            _ => {
+                loader.needs(line, .Some(word), "gzip, brotli, zstd, over, types, on or off")
+                return
+            }
+        }
+        if level.is_some() { at += 1 }
+    }
+    if compress.gzip.is_none() && compress.brotli.is_none() && compress.zstd.is_none() {
+        compress.gzip = usual.gzip
+        compress.brotli = usual.brotli
+        compress.zstd = usual.zstd
+    }
+    settings.compress = compress
+}
+
+/// The networks that a word stands for. Nothing in one of them: all addresses.
+fn Loader.nets(mut loader: Loader, line: Line, word: Word) -> Vec<Option<Net>> {
+    let all: Vec<Option<Net>> = []
+    match word.text {
+        "all" => all.push(.None)
+        "private" => {
+            for text in PRIVATE { all.push(net(text)) }
+        }
+        // Whoever comes over a socket of this machine.
+        "unix:" => all.push(net("127.0.0.0/8"))
+        text => {
+            if net(text) is .Some(net) { all.push(.Some(net)) }
+            else { loader.needs(line, .Some(word.clone()), "addresses like 10.0.0.0/8, or all, or private") }
+        }
+    }
+    all
+}
+
+priv fn Loader.access(mut loader: Loader, line: Line, mut rules: Vec<(bool, Option<Net>)>) {
+    if line.words.len() < 2 { loader.needs(line, .None, "addresses like 10.0.0.0/8, or all, or private") }
+    for word in line.rest() {
+        for net in loader.nets(line, word) { rules.push((line.name() == "allow", net)) }
+    }
+}
+
+/// `limit 20/s per client burst 40 wait 10 as api`, `limit 10 connections per client`, `limit 5/m per client for 401 403`
+priv fn Loader.limit(mut loader: Loader, line: Line, mut settings: Settings) {
+    let words = line.rest()
+    let limit = Limit { counter: 0, burst: 0, waiting: 0, statuses: [] }
+    // With IPv6 a visitor has a whole network of addresses, and could come from another one each time.
+    let counter = Counter { name: "", key: Text.of(.ClientNetwork), rate: 0 }
+    let at: u64 = 1
+    let is_connections = text_at(words, 1) == "connections" || text_at(words, 1) == "connection"
+    if rate(text_at(words, 0)) is .Some(often) {
+        counter.rate = often.0
+        limit.burst = often.1
+    } else if is_connections && u32_in(words[0].text) is .Some(many) {
+        limit.burst = many
+        at = 2
+    } else {
+        loader.needs(line, word_at(words, 0), "how often, like 20/s, or how many connections")
+        return
+    }
+    // Where it says how many wait.
+    let waits: Option<u64> = .None
+    while at < words.len() {
+        let word = words[at].clone()
+        let next = word_at(words, at + 1)
+        let number = u32_in(text_at(words, at + 1))
+        let is_rate = counter.rate > 0
+        at += 2
+        match word.text {
+            "per" if next.is_some() => { if words[at - 1].text != "client" { counter.key = loader.text(words[at - 1]) } }
+            "as" if next.is_some() => { counter.name = words[at - 1].text.clone() }
+            "burst" if is_rate && number.is_some() => { limit.burst = number ?? 0 }
+            "wait" if is_rate && number.is_some() => {
+                limit.waiting = number ?? 0
+                waits = .Some(at - 2)
+            }
+            "for" if is_rate => {
+                at -= 1
+                let before = limit.statuses.len()
+                while at < words.len() {
+                    let .Some(range) = statuses(words[at].text) else { break }
+                    limit.statuses.push(range)
+                    at += 1
+                }
+                if limit.statuses.len() == before {
+                    loader.needs(line, .Some(next ?? word), "the numbers of the answers that count behind \"for\", like 401 403")
+                    return
+                }
+            }
+            _ => {
+                let what = if is_rate { "per, for, burst, wait or as" } else { "per or as, because it counts connections" }
+                loader.needs(line, .Some(word), what)
+                return
+            }
+        }
+    }
+    if waits is .Some(place) && !limit.statuses.is_empty() {
+        let word = words[place].clone()
+        let right = with(line.words, place + 1, [], 2)
+        let text = "\"wait\" does not go with \"for\". Nobody knows before the answer whether a request counts, so none can wait for its turn"
+        loader.wrong(word.at, text, .Whole(as_written(right, false)))
+        return
+    }
+    limit.waiting = std.num.min(limit.waiting, limit.burst)
+    let at = line.at()
+    if counter.name.is_empty() { counter.name = "line ${at.file}:${at.line}:${at.column}" }
+    limit.counter = loader.config.counters.len()
+    if loader.config.counters.find_index({ known => known.name == counter.name }) is .Some(known) {
+        limit.counter = known
+        if loader.config.counters[known] != counter {
+            let right = line.words.clone()
+            right[right.len() - 1].text.push("-2")
+            let text = "another limit is called \"${counter.name}\" and counts something else"
+            loader.wrong(at, text, .Whole(as_written(right, false)))
+            return
+        }
+    } else {
+        loader.config.counters.push(counter)
+    }
+    settings.limits.push(limit)
+}
+
+/// `retry failure timeout 502 503 tries 2 within 10s`
+priv fn Loader.retry(mut loader: Loader, line: Line, mut settings: Settings) {
+    let retry = Retry { on_failure: false, on_timeout: false }
+    let words = line.rest()
+    let at: u64 = 0
+    while at < words.len() {
+        let word = words[at].clone()
+        let next = text_at(words, at + 1)
+        at += 1
+        match word.text {
+            "off" => {}
+            "failure" => { retry.on_failure = true }
+            "timeout" => { retry.on_timeout = true }
+            "unsafe" => { retry.unsafe_too = true }
+            "tries" => {
+                let .Some(tries) = u32_in(next) else {
+                    loader.needs(line, .Some(word), "a number after \"tries\"")
+                    return
+                }
+                retry.tries = tries
+                at += 1
+            }
+            "within" => {
+                let .Some(time) = time(next) else {
+                    loader.needs(line, .Some(word), "a time after \"within\"")
+                    return
+                }
+                retry.time = time
+                at += 1
+            }
+            text => {
+                let .Some(status) = status(text) else {
+                    loader.needs(line, .Some(word), "off, or some of failure, timeout, unsafe, tries 2, within 10s and numbers like 502")
+                    return
+                }
+                retry.statuses.push(status)
+            }
+        }
+    }
+    settings.retry = retry
+}

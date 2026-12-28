@@ -1,0 +1,41 @@
+namespace config
+
+priv fn mine(name: str) -> Option<Value> { if name == "mine" { .Some(.Slot(3)) } else { .None } }
+
+test "examples are values" {
+    for one in NAMED_VALUES { assert value(one.0, mine).is_some() }
+}
+
+test "reads what is to be filled in" {
+    assert Text.parse("https://{host}{uri}?{1}{mine}", mine)?.pieces == [
+        .Fixed("https://"), .Value(.Plain(.Host)), .Value(.Plain(.Uri)), .Fixed("?"), .Value(.Group(1)), .Value(.Slot(3)),
+    ]
+    assert Text.parse("{header.X-A}{cookie.Sid}", mine)?.pieces == [.Value(.Header("x-a")), .Value(.Cookie("Sid"))]
+    // Braces that begin nothing are themselves.
+    let same: Vec<str> = ["{\"a\": {}}", "{ host }", "a\\d{2,3}", "{", "{host", "\\", "", "é{ü}"]
+    for text in same { assert Text.parse(text, mine)?.as_fixed() == .Some(text.clone()) }
+    assert Text.parse("\\{host}", mine)?.as_fixed() == .Some("{host}")
+    let wrong = Text.parse("a{hosst}", mine) catch { UnknownValue { at, name } => {
+        assert at == 2
+        assert name == "hosst"
+        Text {}
+    } }
+    assert wrong.is_empty()
+    let kept: Vec<str> = ["{host}", "a {b} \\ {c", "{\"x\":\"{method}\"}"]
+    for text in kept { assert Text.parse(plain(text), mine)?.as_fixed() == .Some(text.clone()) }
+}
+
+test "names of values are unique and written as they are read" {
+    for at in 0..VALUES.len() {
+        for before in 0..at { assert VALUES[before].0 != VALUES[at].0 }
+        assert Value.Plain(VALUES[at].1).written() == "{${VALUES[at].0}}"
+    }
+}
+
+test "knows the lines that are left out" {
+    assert left_out("php") == .Some("FastCGI")
+    assert left_out("files") == .None
+    for line in LEFT_OUT { assert place_of(line.0).is_none() }
+    assert left_out_value("token.sub") == .Some("JSON Web Tokens")
+    assert left_out_value("tokens") == .None
+}

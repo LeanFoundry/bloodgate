@@ -1,0 +1,25 @@
+namespace config
+
+test "matches what nginx would" {
+    assert Engine.new("^/a/(.+)$$")?.is_match("/a/b/c")
+    // Looks ahead, which the fast engine does not do.
+    assert Engine.new("^/(?!api/)(.+)/$$")?.is_match("/shop/")
+    assert !Engine.new("^/(?!api/)(.+)/$$")?.is_match("/api/x/")
+    assert Engine.new("(?i)\\.PNG$$")?.is_match("/a.png")
+    assert Engine.new("^(.)\\1$$")?.is_match("aa")
+}
+
+test "says why a pattern cannot be read" {
+    let why = ""
+    let _ = Engine.new("(") catch { BadPattern { why: reason } => {
+        why = reason
+        Engine.new("a")?
+    } }
+    assert why == "unclosed group"
+}
+
+test "finds the names of groups" {
+    let found = group_names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)")
+    assert found.0 == [(2, "host"), (3, "b")]
+    assert found.1 == 3
+}

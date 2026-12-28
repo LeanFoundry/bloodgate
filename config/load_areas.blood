@@ -1,0 +1,469 @@
+// Translated from jetgate (Apache-2.0).
+/// Blocks for paths, and the conditions and steps in them.
+namespace config
+
+/// The lines of a block, by what they are.
+struct Level {
+    /// What holds there, and who answers.
+    rest: Vec<Line> = []
+    moves: Vec<Move> = []
+    blocks: Vec<Block> = []
+}
+
+/// What is done before anybody answers.
+enum Move {
+    Step(Line),
+    /// `if`, and each `else` that belongs to it.
+    Choice(Vec<Line>),
+}
+
+struct Block {
+    head: Head
+    line: Line
+    inner: Vec<Line>
+}
+
+/// A block has at most so many cases. Every condition that can be met together with the others makes twice as many.
+const MOST_CASES: u64 = 256
+
+/// Whether a line begins with a path or with a pattern.
+priv fn has_head(line: Line) -> bool {
+    let first = line.name()
+    first == "^~" || first == "=" || first.starts_with("/") || first.starts_with("~") || first.starts_with("@") || first.starts_with("*")
+}
+
+/// Splits a line that begins with paths into these and what they get.
+priv fn Loader.heads(mut loader: Loader, line: Line) -> Option<(Vec<Head>, Vec<Line>)> {
+    if !has_head(line) { return .None }
+    let heads: Vec<Head> = []
+    let at: u64 = 0
+    loop {
+        let word = line.words[at].clone()
+        let sign = word.text.clone()
+        let next = word_at(line.words, at + 1)
+        at += 1
+        if sign == "~" || sign == "~*" || sign == "^~" || sign == "=" {
+            at += 1
+            let is_pattern = sign.starts_with("~")
+            let .Some(next) = next else {
+                if is_pattern { loader.wrong(word.at, "a pattern has to follow here", .Here("~ ^/images/.+\\.png$$")) }
+                else { loader.wrong(word.at, "a path has to follow here", .Here("$sign /images/*")) }
+                break
+            }
+            if is_pattern {
+                if loader.pattern(next, sign == "~*") is .Some(pattern) { heads.push(.Pattern(pattern)) }
+            } else {
+                heads.push(if sign == "=" { .Exact(next.text.clone()) } else { .Start(trim_end_of(next.text, '*'), true) })
+            }
+        } else if loader.head(word) is .Some(head) {
+            heads.push(head)
+        }
+        if !line.words[at - 1].comma || at >= line.words.len() { break }
+    }
+    let inner: Vec<Line> = []
+    if at < line.words.len() {
+        inner.push(Line { words: words_from(line.words, at), block: line.block.clone() })
+    } else if line.block is .Some(block) {
+        inner = block.clone()
+    } else {
+        let fix: Fix = .Whole("${as_written(line.words, false)} app 127.0.0.1:3000")
+        loader.wrong(line.at(), "nothing says what is to be done with this path", fix)
+    }
+    .Some((heads, inner))
+}
+
+/// Reads one word that stands for paths.
+priv fn Loader.head(mut loader: Loader, word: Word) -> Option<Head> {
+    let text = word.text.clone()
+    if text.starts_with("@") { return .Some(.Named(text)) }
+    if text.starts_with("*") {
+        let pattern = Word { text: "${pattern_of_end(text[1..text.len()].clone())}$$", at: word.at, quoted: word.quoted }
+        return .Some(.Pattern(loader.pattern(pattern, true)?))
+    }
+    if text.starts_with("~") {
+        let sign = if text.starts_with("~*") { "~*" } else { "~" }
+        loader.wrong(word.at, "a space is missing behind the \"$sign\"", .Here("$sign ${text[sign.len()..text.len()]}"))
+        return .None
+    }
+    let is_open = text.ends_with("*")
+    let path = if is_open { text[0..text.len() - 1].clone() } else { text.clone() }
+    if path.contains("*") {
+        let inner = trim_end_of(text, '*').replace(".", "\\.").replace("*", "[^/]+")
+        let fix: Fix = .Here("~ ^$inner${if is_open { "" } else { "$$" }}")
+        loader.wrong(word.at, "a star may only stand at the end of a path. Anything else is a pattern", fix)
+        return .None
+    }
+    .Some(if is_open { .Start(path, !loader.alone) } else { .Exact(path) })
+}
+
+/// The pattern for the end of a path after a star, as in `*.{png,jpg}`.
+priv fn pattern_of_end(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            '{' => out.push("(?:")
+            '}' => out.push(")")
+            ',' => out.push("|")
+            '*' => out.push(".*")
+            _ => {
+                if byte < 128 && !std.text.is_ascii_alnum(byte) { out.push("\\") }
+                if text.is_char_boundary(i) { out.push(first_letter(text[i..text.len()]) ?? "") }
+            }
+        }
+    }
+    out
+}
+
+/// Reads the lines of a site or of a block. Returns its number, and what others have from it.
+fn Loader.area(mut loader: Loader, lines: Vec<Line>, around: Around, title: Line, head: Option<Head>, mut draft: Draft) -> (u64, Around) {
+    let own = around.clone()
+    let parts = loader.parts
+    if loader.alone && head.is_some() { own.steps.clear() }
+    let level = loader.level(lines, title, false)
+    for i in 0u64..own.cases.len() { loader.settle_once(i, level.rest, mut own.cases[i], head, false) }
+    let steps = loader.steps(level.moves, mut own.cases, 0, head)
+    own.steps.append_move(move steps)
+    let words: Vec<Word> = []
+    for word in title.words {
+        if word.text == "{" { break }
+        words.push(word.clone())
+    }
+    let name = joined_words(words, " ")
+    let numbers: Vec<u64> = []
+    for i in 0u64..own.cases.len() {
+        let number = loader.finish(own.cases[i], title.at(), name)
+        own.cases[i].made = .Some(loader.config.areas[number].settings)
+        numbers.push(number)
+    }
+    let area = numbers[0]
+    for number in numbers { loader.config.areas[number].block = area }
+    loader.config.areas[area].steps = own.steps.clone()
+    let others: Vec<u64> = []
+    for i in 1u64..numbers.len() { others.push(numbers[i]) }
+    loader.config.areas[area].cases = others
+    // Those of a site come before anybody looks for a block.
+    if head.is_none() { own.steps.clear() }
+    if loader.parts > parts { own.keeps_parts = true }
+    // Only longer paths have this too, and no block inside.
+    let internal: Vec<bool> = []
+    for i in 0u64..own.cases.len() {
+        internal.push(own.cases[i].settings.internal)
+        own.cases[i].settings.internal = false
+    }
+    loader.blocks(level.blocks, own, head, area, mut draft)
+    for i in 0u64..own.cases.len() { own.cases[i].settings.internal = internal[i] }
+    loader.config.areas[area].keeps_parts = own.keeps_parts || loader.parts > parts
+    (area, own)
+}
+
+/// Settles one case. What is wrong with a line has been said for the first one.
+priv fn Loader.settle_once(mut loader: Loader, case: u64, lines: Vec<Line>, mut own: Base, head: Option<Head>, is_condition: bool) {
+    let problems = loader.problems.len()
+    let notes = loader.notes.len()
+    loader.settle(lines, mut own, head, is_condition)
+    if case == 0 { return }
+    keep_new(mut loader.problems, problems)
+    keep_new(mut loader.notes, notes)
+}
+
+/// Leaves out what was said before.
+priv fn keep_new(mut all: Vec<Problem>, before: u64) {
+    if all.len() == before { return }
+    let new: Vec<Problem> = []
+    for i in before..all.len() { new.push(all[i].clone()) }
+    all.truncate(before)
+    for one in new {
+        if !all.any({ known => known.at == one.at && known.text == one.text }) { all.push(one.clone()) }
+    }
+}
+
+/// Sorts the lines of a block, or of a condition.
+priv fn Loader.level(mut loader: Loader, lines: Vec<Line>, title: Line, is_condition: bool) -> Level {
+    let level = Level {}
+    let goes_on = false
+    for line in lines {
+        let is_next = goes_on
+        goes_on = false
+        if loader.heads(line) is .Some(found) {
+            if is_condition {
+                let fix: Fix = .Do("Write the condition into the block of the path: ${line.name()} { ${as_written(title.words, true)} ... } }")
+                loader.wrong(line.at(), "a condition cannot hold a block for a path", fix)
+            }
+            for head in found.0 { level.blocks.push(Block { head: head.clone(), line: line.clone(), inner: found.1.clone() }) }
+            continue
+        }
+        if loader.has_too_many(line) || loader.has_lost_block(line, title) { continue }
+        match line.name() {
+            "if" => {
+                level.moves.push(.Choice([line.clone()]))
+                goes_on = true
+            }
+            "else" => {
+                let last = level.moves.len()
+                if is_next && level.moves[last - 1] is .Choice(all) {
+                    let all = all.clone()
+                    all.push(line.clone())
+                    level.moves[last - 1] = .Choice(all)
+                    goes_on = line.words.len() > 1
+                } else {
+                    let fix: Fix = .Do("Write it right behind the block of an \"if\": if {method} is POST { ... } else { ... }")
+                    loader.wrong(line.at(), "there is no \"if\" right before this \"else\"", fix)
+                }
+            }
+            "set" | "rewrite" | "break" => level.moves.push(.Step(line.clone()))
+            "redirect" | "respond" if is_condition => level.moves.push(.Step(line.clone()))
+            _ => level.rest.push(line.clone())
+        }
+    }
+    level
+}
+
+/// Reads what holds in a block or in a condition, and who answers, for one case.
+priv fn Loader.settle(mut loader: Loader, lines: Vec<Line>, mut own: Base, head: Option<Head>, is_condition: bool) {
+    let answer: Option<Answer> = .None
+    let access: Option<Vec<(bool, Option<Net>)>> = .None
+    let said_try = false
+    let has_files = false
+    let asked: Option<(At, str)> = .None
+    for line in lines {
+        let problems = loader.problems.len()
+        let name = line.name()
+        let is_files = name == "files" || name == "file"
+        if (name == "allow" || name == "deny") && access.is_none() { access = .Some(std.mem.take(mut own.settings.access)) }
+        if is_files { has_files = true }
+        if name == "try" { said_try = true }
+        if loader.is_left_out(line) || loader.second(line, mut own, head) || loader.setting(line, mut own.settings) { continue }
+        if loader.problems.len() > problems { continue }
+        let found = loader.answer(line, mut own.settings, head)
+        if found is .Some(found) {
+            if !is_files {
+                if asked is .Some(other) {
+                    let fix: Fix = .Whole("/path/* ${as_written(line.words, line.block.is_some())}")
+                    loader.wrong_too(line.at(), "\"${other.1}\" answers here already, and only one can", fix, other.0)
+                }
+                asked = .Some((line.at(), name))
+            }
+            answer = .Some(loader.together(answer, found, mut own.settings))
+        } else if loader.problems.len() == problems {
+            loader.unknown(line, names_of({ place => place != .Top }))
+        }
+    }
+    if access is .Some(around) {
+        // A block has rules of its own instead of those around it. A condition only comes before those of its block.
+        if is_condition {
+            for rule in around { own.settings.access.push(rule) }
+        }
+        close(mut own.settings.access)
+    }
+    loader.beside_grpc(lines)
+    if has_files && answer.is_none() { answer = .Some(.Files) }
+    let .Some(answer) = answer else { return }
+    // What the site tries are its files, and here somebody else answers.
+    if answer != .Files && !said_try { own.settings.tries = .None }
+    own.answer = answer
+}
+
+/// Who answers where two are named. Files come first, and the application gets what is not there.
+priv fn Loader.together(loader: Loader, before: Option<Answer>, found: Answer, mut settings: Settings) -> Answer {
+    let .Some(before) = before else { return found.clone() }
+    if before == found { return before.clone() }
+    let other = if before == .Files { found.clone() } else if found == .Files { before.clone() } else { return found.clone() }
+    // For nginx, whoever answers does it for everything that is not looked for.
+    if loader.alone { return other }
+    let folder = Text { pieces: [.Value(.Plain(.Path)), .Fixed("/")] }
+    settings.tries = .Some(([Text.of(.Path), folder], .Answer(other)))
+    .Files
+}
+
+/// Reads the steps of a block. `cases` holds what is said around them, and gets a case more for every one that a condition brings.
+priv fn Loader.steps(mut loader: Loader, moves: Vec<Move>, mut cases: Vec<Base>, before: u64, head: Option<Head>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for one in moves {
+        let step = match one {
+            .Step(line) => loader.step(line)
+            .Choice(lines) => loader.choice(lines, mut cases, before, head)
+        }
+        if step is .Some(step) { steps.push(step) }
+    }
+    steps
+}
+
+/// Reads conditions of which only the first that is met counts. There may be `before` cases of the block that are not in the list.
+priv fn Loader.choice(mut loader: Loader, lines: Vec<Line>, mut cases: Vec<Base>, before: u64, head: Option<Head>) -> Option<Step> {
+    // With nginx the last condition that is met takes the place of the block, whatever the others say.
+    let around = cases.clone()
+    if loader.alone { around.truncate(1) }
+    let place_of_files: Option<Head> = if loader.alone { .Some(Head.Named("")) } else { head.clone() }
+    // nginx has no "else", so what it does with its conditions says nothing about these.
+    let is_of_nginx = loader.alone && lines.len() == 1
+    let branches: Vec<Branch> = []
+    for line in lines {
+        let words: Option<Vec<Word>> = .Some(line.rest())
+        if line.name() == "else" {
+            words = .None
+            if line.words.len() > 1 {
+                if line.words[1].text != "if" {
+                    let fix: Fix = .Whole("else if ${as_written(line.rest(), true)}")
+                    loader.wrong(line.words[1].at, "only \"if\" and a condition may follow \"else\"", fix)
+                    return .None
+                }
+                words = .Some(words_from(line.words, 2))
+            }
+        }
+        let test_: Option<Test> = .None
+        if words is .Some(words) { test_ = .Some(loader.tests(line, words, is_of_nginx)?) }
+        let level = loader.level(line.block ?? [], line, true)
+        let inner = around.clone()
+        for i in 0u64..inner.len() { loader.settle_once(i, level.rest, mut inner[i], place_of_files, true) }
+        let place = before + cases.len()
+        let steps = loader.steps(level.moves, mut inner, place, head)
+        let has_only_steps = level.rest.is_empty() && inner.len() == around.len()
+        if !has_only_steps && !loader.alone && cases.len() + inner.len() > MOST_CASES {
+            let text = "with this condition, the block has more than $MOST_CASES cases, because all that are met count together"
+            let fix: Fix = .Do("Put conditions that exclude each other into one chain: if ... { } else if ... { } else { }")
+            loader.wrong(line.at(), text, fix)
+            return .None
+        }
+        let case: Option<u64> = .None
+        if !has_only_steps {
+            case = .Some(if loader.alone { place } else { cases.len() })
+            cases.append_move(move inner)
+        } else if is_of_nginx && head.is_some() {
+            // Of the conditions that are met, only the last one counts there, also if it says nothing. Those of a site never do.
+            case = .Some(before)
+        }
+        branches.push(Branch { at: line.at(), test_, steps, case })
+    }
+    .Some(.If(branches))
+}
+
+/// Makes a block of what holds in one case.
+priv fn Loader.finish(mut loader: Loader, own: Base, at: At, title: str) -> u64 {
+    let settings = own.settings.clone()
+    settings.like_nginx = loader.alone
+    let copies: Vec<CopyTo> = []
+    for one in own.copies { copies.push(CopyTo { who: loader.beside(one.0, settings, title), with_body: one.1 }) }
+    settings.copies = copies
+    if own.ask is .Some(ask) {
+        let asked = settings.clone()
+        // Whoever is asked does not get what only its answer says.
+        for i in 0u64..asked.app_headers.len() {
+            let .Set(text) = asked.app_headers[i].change else { continue }
+            if ask.1.any({ one => text == Text { pieces: [.Value(.Slot(one.0))] } }) { asked.app_headers[i].change = .Remove }
+        }
+        settings.ask = .Some(Ask { who: loader.beside(ask.0, asked, title), sets: ask.1.clone() })
+    }
+    // A line says that these answers are compressed already.
+    if settings.headers.any({ line => line.name.ascii_lower_str() == "content-encoding" && line.change != .Remove }) {
+        settings.compress.gzip = .None
+        settings.compress.brotli = .None
+        settings.compress.zstd = .None
+        settings.compress.ready_made = false
+    }
+    let place = loader.config.settings.len()
+    if own.made is .Some(made) && loader.config.settings[made] == settings { place = made } else { loader.config.settings.push(settings) }
+    loader.new_area(Area { at, title: title.clone(), settings: place, answer: own.answer.clone() })
+}
+
+priv fn Loader.new_area(mut loader: Loader, area: Area) -> u64 {
+    let number = loader.config.areas.len()
+    loader.config.areas.push(area.clone())
+    loader.config.areas[number].block = number
+    number
+}
+
+/// Gives an application that is asked beside another one a block of its own. It is asked in the same way.
+priv fn Loader.beside(mut loader: Loader, who: Second, around: Settings, title: str) -> Beside {
+    let app = match who {
+        .Path(path) => return .Path(path.clone())
+        .App(app) => app.clone()
+    }
+    // What has to come before an answer has been done for the visitor.
+    let settings = around.clone()
+    settings.errors.clear()
+    settings.tries = .None
+    settings.access.clear()
+    settings.login = .None
+    settings.ask = .None
+    settings.copies.clear()
+    settings.other_methods = .None
+    settings.internal = false
+    settings.limits.clear()
+    settings.logs.clear()
+    let place = loader.config.settings.len()
+    loader.config.settings.push(settings)
+    .App(loader.new_area(Area { title: "$title beside", settings: place, answer: .App(app) }))
+}
+
+/// Reads the blocks of a level. A block has what those around it have, and that of shorter paths.
+priv fn Loader.blocks(mut loader: Loader, blocks: Vec<Block>, own: Around, around: Option<Head>, area: u64, mut draft: Draft) {
+    // The shortest paths first, and at the end what has no path.
+    let order: Vec<(u64, u64)> = []
+    for i in 0u64..blocks.len() {
+        order.push((if blocks[i].head.path() is .Some(path) { path.len() } else { std.u64.MAX }, i))
+    }
+    order.sort()
+    // What the starts of paths have given, the longest last.
+    let starts: Vec<(str, Around)> = []
+    let found: Vec<u64> = []
+    for _ in blocks { found.push(0) }
+    for one in order {
+        let block = blocks[one.1].clone()
+        let path = block.head.path()
+        loader.check_reached(block, around)
+        let from = own.clone()
+        if path is .Some(path) && !loader.alone {
+            for start in starts {
+                if path.starts_with(start.0) { from = start.1.clone() }
+            }
+        }
+        // With nginx, nothing in a condition reaches another block.
+        if loader.alone { from.cases.truncate(1) }
+        let made = loader.area(block.inner, from, block.line, .Some(block.head.clone()), mut draft)
+        if block.head is .Start(path, _) { starts.push((path.clone(), made.1.clone())) }
+        found[one.1] = made.0
+    }
+    for i in 0u64..blocks.len() { loader.enter(blocks[i], found[i], area, mut draft) }
+    loader.config.areas[area].starts.sort_by({ a, b => b.0.len().cmp(a.0.len()) })
+}
+
+/// Finds blocks whose paths never come as far as this.
+priv fn Loader.check_reached(mut loader: Loader, block: Block, around: Option<Head>) {
+    let .Some(outer) = path_of(around) else { return }
+    let .Some(path) = block.head.path() else { return }
+    if path.starts_with(outer) { return }
+    let name = block.line.name()
+    let fix: Fix = if name.starts_with("/") { .Here("${trim_end_of(outer, '/')}$name") } else { .Do("Move this block out of the one around it.") }
+    let text = "this is never reached, because the block around it only gets paths that begin with $outer"
+    loader.wrong(block.line.at(), text, fix)
+}
+
+/// Makes a block known to the one around it.
+priv fn Loader.enter(mut loader: Loader, block: Block, number: u64, area: u64, mut draft: Draft) {
+    let other: Option<u64> = .None
+    match block.head {
+        .Exact(path) => {
+            other = loader.config.areas[area].exact.lookup(path)
+            loader.config.areas[area].exact.insert(path.clone(), number)
+        }
+        .Start(path, first) => {
+            for start in loader.config.areas[area].starts {
+                if start.0 == path && other.is_none() { other = .Some(start.1) }
+            }
+            loader.config.areas[area].starts.push((path.clone(), number, first))
+        }
+        .Pattern(pattern) => loader.config.areas[area].patterns.push((pattern.clone(), number))
+        .Named(name) => {
+            if draft.named.lookup(name) is .Some(other) {
+                let text = "there is a block $name already, so nobody knows which one is meant"
+                loader.wrong_too(block.line.at(), text, .Here("$name-2"), loader.config.areas[other].at)
+            }
+            draft.named.insert(name.clone(), number)
+        }
+    }
+    if other is .Some(other) {
+        let fix: Fix = .Do("Put the lines of both into one block.")
+        loader.wrong_too(block.line.at(), "there is a block for this path already", fix, loader.config.areas[other].at)
+    }
+}

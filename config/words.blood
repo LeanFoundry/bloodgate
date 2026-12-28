@@ -1,0 +1,75 @@
+// Translated from jetgate (Apache-2.0).
+namespace config
+
+/// Where a line may stand.
+@derive(Copy, Eq)
+pub enum Place {
+    /// Only above the sites.
+    Top,
+    /// Only in a site.
+    Site,
+    /// In a site or in a block for a path. Above the sites it holds for all of them.
+    Anywhere,
+}
+
+/// A line that the language knows.
+pub struct Known {
+    pub name: str
+    pub place: Place
+    pub example: str
+    pub about: str
+}
+
+/// Lines that are right, the usual one first.
+pub fn examples(name: str) -> str {
+    for line in LINES {
+        if line.name == name { return line.example.clone() }
+    }
+    ""
+}
+
+/// Where a line may stand, if it is known.
+pub fn place_of(name: str) -> Option<Place> {
+    for line in LINES {
+        if line.name == name { return .Some(line.place) }
+    }
+    .None
+}
+
+/// What this server does not do, if the line is for that.
+pub fn left_out(name: str) -> Option<str> {
+    for line in LEFT_OUT {
+        if line.0 == name { return .Some(line.1.clone()) }
+    }
+    .None
+}
+
+/// What a word of another server is here.
+pub fn elsewhere(name: str) -> Option<str> {
+    for word in ELSEWHERE {
+        if word.0 == name { return .Some(word.1.clone()) }
+    }
+    .None
+}
+
+/// How many words may follow this one at most.
+pub fn most(name: str, first: str) -> u64 {
+    let any = std.u64.MAX
+    match name {
+        "internal" | "break" => { return 0 }
+        "header" | "app-header" => { return if first.starts_with("-") { 1 } else { any } }
+        "set" | "redirect" | "respond" | "hide" | "compress" => { return any }
+        "links" => { return 3 }
+        _ => {}
+    }
+    if first == "off" || first == "none" || first == "unlimited" { return 1 }
+    match name {
+        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" => 1
+        "expires" | "ready-made" | "need" | "limit-status" | "upload" | "workers" | "pid-file" | "temporary-files" => 1
+        "finish-within" | "messages" | "app-finishes" | "early-hints" => 1
+        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2
+        "buffer" | "app-client-certificate" => 2
+        "app-certificate" | "certificate" | "speed" => 3
+        _ => any
+    }
+}

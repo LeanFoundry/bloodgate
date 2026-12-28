@@ -1,0 +1,222 @@
+// Translated from jetgate (Apache-2.0).
+/// Texts with places to fill in: `https://{host}{uri}`.
+namespace config
+
+/// A text that is complete once a request is there.
+@derive(Eq, Hash)
+pub struct Text {
+    pub pieces: Vec<Piece> = []
+}
+
+@derive(Eq, Hash)
+pub enum Piece {
+    Fixed(str),
+    Value(Value),
+}
+
+/// What can be filled in.
+@derive(Eq, Hash)
+pub enum Value {
+    Plain(Plain),
+    Header(str),
+    Cookie(str),
+    Field(str),
+    /// A header of the answer, and of the application's answer.
+    Answer(str),
+    AppHeader(str),
+    /// What a group of the last pattern matched.
+    Group(u64),
+    /// Something that `set` or a named group has filled.
+    Slot(u64),
+    Map(u64),
+}
+
+/// Those that go on with a name or are a number, each with an example.
+pub const NAMED_VALUES: [(str, str); 6] = [
+    ("header.user-agent", "A header of the request."),
+    ("cookie.session", "A cookie. Its name is written exactly as it is."),
+    ("query.page", "A field of the query. Its name is written exactly as it is."),
+    ("answer.content-type", "A header of the answer."),
+    ("app.header.content-type", "A header of the application's answer."),
+    ("1", "What the first group of the last pattern with groups has matched, and so on up to {9}."),
+]
+
+/// Values of jetgate for what this server does not do, and what that is.
+const LEFT_OUT_VALUES: [(str, str); 7] = [
+    ("cache", "a cache"),
+    ("http3", "HTTP/3"),
+    ("script", "FastCGI"),
+    ("script.rest", "FastCGI"),
+    ("login.", "logins with a provider"),
+    ("token.", "JSON Web Tokens"),
+    ("token-header.", "JSON Web Tokens"),
+]
+
+/// What this server does not do, if the value is for that.
+pub fn left_out_value(name: str) -> Option<str> {
+    for value in LEFT_OUT_VALUES {
+        if value.0 == name || value.0.ends_with(".") && name.starts_with(value.0) { return .Some(value.1.clone()) }
+    }
+    .None
+}
+
+/// Finds the value that a name stands for. `known` gives those that the configuration has made itself.
+pub fn value(name: str, known: (str) -> Option<Value>) -> Option<Value> {
+    for one in VALUES {
+        if one.0 == name { return .Some(.Plain(one.1)) }
+    }
+    let number: Option<u64> = try std.num.parse_u64(name)
+    if number is .Some(number) {
+        return if number < 10 { .Some(.Group(number)) } else { .None }
+    }
+    // Names of cookies and query fields are exact.
+    if after(name, "header.") is .Some(rest) { return .Some(.Header(rest.ascii_lower_str())) }
+    if after(name, "cookie.") is .Some(rest) { return .Some(.Cookie(rest)) }
+    if after(name, "query.") is .Some(rest) { return .Some(.Field(rest)) }
+    if after(name, "answer.") is .Some(rest) { return .Some(.Answer(rest.ascii_lower_str())) }
+    if after(name, "app.header.") is .Some(rest) { return .Some(.AppHeader(rest.ascii_lower_str())) }
+    known(name)
+}
+
+/// What follows the start of a name, if it has that start and something follows.
+priv fn after(name: str, start: str) -> Option<str> {
+    if name.len() > start.len() && name.starts_with(start) { .Some(name[start.len()..name.len()].clone()) } else { .None }
+}
+
+priv fn is_name(byte: u8) -> bool {
+    byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9'
+        || byte == '_' || byte == '-' || byte == '.' || byte == '?'
+}
+
+/// How far a name goes from here.
+priv fn name_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_name(text.byte(at)) { at += 1 }
+    at
+}
+
+/// A name that stands for nothing, and where it lies.
+pub struct UnknownValue {
+    pub at: u64
+    pub name: str
+}
+
+pub fn Text.fixed(text: str) -> Text {
+    if text.is_empty() { Text {} } else { Text { pieces: [.Fixed(text.clone())] } }
+}
+
+pub fn Text.of(value: Plain) -> Text { Text { pieces: [.Value(.Plain(value))] } }
+
+/// Reads a text. `{name}` is filled in, `\{` is a brace, and so is one that begins nothing of the kind.
+pub fn Text.parse(text: str, known: (str) -> Option<Value>) -> Text fails { UnknownValue } {
+    let pieces: Vec<Piece> = []
+    let fixed = ""
+    let at: u64 = 0
+    // What lies before this is in `fixed` or in a piece.
+    let done: u64 = 0
+    while at < text.len() {
+        let byte = text.byte(at)
+        if byte == '\\' && at + 1 < text.len() && text.byte(at + 1) == '{' {
+            // Only a backslash that keeps a brace from its meaning goes away.
+            fixed.push(text[done..at])
+            fixed.push("{")
+            at += 2
+            done = at
+            continue
+        }
+        if byte != '{' {
+            at += 1
+            continue
+        }
+        let end = name_end(text, at + 1)
+        if end == at + 1 || end >= text.len() || text.byte(end) != '}' {
+            at += 1
+            continue
+        }
+        let name = text[at + 1..end].clone()
+        let found = value(name, known)
+        if found is .Some(found) {
+            fixed.push(text[done..at])
+            if !fixed.is_empty() { pieces.push(.Fixed(std.mem.take(mut fixed))) }
+            pieces.push(.Value(found))
+        } else {
+            fail UnknownValue { at: at + 1, name }
+        }
+        at = end + 1
+        done = at
+    }
+    fixed.push(text[done..text.len()])
+    if !fixed.is_empty() { pieces.push(.Fixed(fixed)) }
+    Text { pieces }
+}
+
+/// The text if nothing is to be filled in.
+pub fn Text.as_fixed(text: Text) -> Option<str> {
+    if text.pieces.is_empty() { return .Some("") }
+    if text.pieces.len() > 1 { return .None }
+    if text.pieces[0] is .Fixed(fixed) { .Some(fixed.clone()) } else { .None }
+}
+
+pub fn Text.is_empty(text: Text) -> bool { text.pieces.is_empty() }
+
+/// Whether a slash is written at its end, whatever is filled in before.
+pub fn Text.ends_with_slash(text: Text) -> bool {
+    if text.pieces.is_empty() { return false }
+    if text.pieces[text.pieces.len() - 1] is .Fixed(fixed) { fixed.ends_with("/") } else { false }
+}
+
+/// Whether it fills in what the groups of a pattern have found.
+pub fn Text.has_parts(text: Text) -> bool {
+    for piece in text.pieces {
+        if piece is .Value(.Group(_)) { return true }
+    }
+    false
+}
+
+/// Keeps a text from being read as something to fill in.
+pub fn plain(text: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    for at in 0..text.len() {
+        if text.byte(at) != '{' { continue }
+        let end = name_end(text, at + 1)
+        if end > at + 1 && end < text.len() && text.byte(end) == '}' {
+            out.push(text[done..at])
+            out.push("\\")
+            done = at
+        }
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// A value as it is written.
+pub fn Value.written(value: Value) -> str {
+    match value {
+        .Plain(kind) => {
+            for one in VALUES {
+                if one.1 == kind { return "{${one.0}}" }
+            }
+            "{...}"
+        }
+        .Header(name) => "{header.$name}"
+        .Cookie(name) => "{cookie.$name}"
+        .Field(name) => "{query.$name}"
+        .Answer(name) => "{answer.$name}"
+        .AppHeader(name) => "{app.header.$name}"
+        .Group(number) => "{$number}"
+        .Slot(_) | .Map(_) => "{...}"
+    }
+}
+
+/// A text as it is written.
+pub fn Text.written(text: Text) -> str {
+    let out = ""
+    for piece in text.pieces {
+        match piece {
+            .Fixed(fixed) => { out.push(plain(fixed)) }
+            .Value(value) => { out.push(value.written()) }
+        }
+    }
+    out
+}

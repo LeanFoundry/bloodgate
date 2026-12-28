@@ -1,0 +1,89 @@
+// Translated from jetgate (Apache-2.0).
+/// Patterns for paths, names and values, as nginx and its users write them.
+namespace config
+
+/// A regular expression. The names of its groups are kept, because what they match gets that name.
+pub struct Pattern {
+    /// As it was written, with `(?i)` before it if small and capital letters are the same.
+    pub text: str
+    /// Its place in `Config.engines`.
+    pub engine: u64
+    /// The number of each group that has a name.
+    pub names: Vec<(u64, str)>
+    /// Whether a part of what it matches can be filled in elsewhere.
+    pub has_groups: bool
+}
+
+impl std.Eq for Pattern {
+    fn eq(a: Pattern, b: Pattern) -> bool { a.text == b.text }
+}
+
+/// A pattern that is ready to be used.
+pub enum Engine {
+    /// Takes time in proportion to the text.
+    Fast(regex.Matcher),
+    /// Looks around itself or repeats what it found, which costs more.
+    Full(regex.PcreMatcher),
+}
+
+/// Why a pattern cannot be read.
+pub struct BadPattern { why: str }
+
+pub fn Engine.new(text: str) -> Engine fails { BadPattern } {
+    let why = ""
+    let fast = regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { why: reason, .. } => {
+            why = reason
+            let full = regex.compile_pcre(text) catch { regex.Refused { .. } => { fail BadPattern { why: in_words(why) } } }
+            return .Full(full)
+        }
+    }
+    .Fast(fast)
+}
+
+/// What the matcher says, in the words that people know from other servers.
+priv fn in_words(why: str) -> str {
+    if why.starts_with("a group needs `") || why.starts_with("an unclosed group") { return "unclosed group" }
+    if why.starts_with("an unmatched `)`") { return "unopened group" }
+    why.clone()
+}
+
+pub fn Engine.is_match(engine: Engine, value: [u8]) -> bool {
+    match engine {
+        .Fast(fast) => fast.is_match_bytes_at(value, 0)
+        // A pattern that takes too long matches nothing.
+        .Full(full) => full.is_match(value)
+    }
+}
+
+/// The names of the groups in a pattern, with their numbers, and how many groups there are.
+pub fn group_names(pattern: str) -> (Vec<(u64, str)>, u64) {
+    let names: Vec<(u64, str)> = []
+    let number: u64 = 0
+    let at: u64 = 0
+    let in_class = false
+    while at < pattern.len() {
+        let byte = pattern.byte(at)
+        at += 1
+        if byte == '\\' {
+            at += 1
+        } else if byte == '[' {
+            in_class = true
+        } else if byte == ']' {
+            in_class = false
+        } else if byte == '(' && !in_class {
+            let rest = pattern[at..pattern.len()].clone()
+            if !rest.starts_with("?") {
+                number += 1
+                continue
+            }
+            let start: u64 = if rest.starts_with("?P<") { 3 } else if rest.starts_with("?<") || rest.starts_with("?'") { 2 } else { 0 }
+            if start == 0 || rest.len() <= start || rest.byte(start) == '=' || rest.byte(start) == '!' { continue }
+            number += 1
+            let end = start
+            while end < rest.len() && rest.byte(end) != '>' && rest.byte(end) != '\'' { end += 1 }
+            names.push((number, rest[start..end].clone()))
+        }
+    }
+    (names, number)
+}

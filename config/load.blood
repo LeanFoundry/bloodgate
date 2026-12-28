@@ -1,0 +1,760 @@
+// Translated from jetgate (Apache-2.0).
+/// Gives the lines of a configuration their meaning.
+namespace config
+
+/// What differs between the servers that use this language.
+pub struct Options {
+    /// The name of the program, for what it says about itself.
+    pub product: str = "bloodgate"
+    /// It gets certificates by itself. Otherwise every site with HTTPS has to name its own.
+    pub gets_certificates: bool = false
+}
+
+/// What a block has from the one around it.
+struct Around {
+    /// What holds there in each case, first in the one in which no condition is met.
+    cases: Vec<Base> = []
+    steps: Vec<Step> = []
+    /// It fills in parts that a pattern has found.
+    keeps_parts: bool = false
+}
+
+/// What holds in one case, and who answers.
+struct Base {
+    settings: Settings
+    answer: Answer = .Nobody
+    /// Who is asked, and what is kept from the answer.
+    ask: Option<(Second, Vec<(u64, Text)>)> = .None
+    /// Who gets a copy, and whether the body goes along.
+    copies: Vec<(Second, bool)> = []
+    /// What the settings of the block around have become. Most blocks only say who answers, so theirs are the same.
+    made: Option<u64> = .None
+}
+
+/// Somebody who gets a request too. How it is asked is only known once the whole block is read.
+enum Second {
+    Path(Text),
+    App(App),
+}
+
+/// Which paths a block answers.
+enum Head {
+    Exact(str),
+    /// And whether it is taken before any pattern.
+    Start(str, bool),
+    Pattern(Pattern),
+    Named(str),
+}
+
+fn Head.path(head: Head) -> Option<str> {
+    match head {
+        .Exact(path) | .Start(path, _) => .Some(path.clone())
+        _ => .None
+    }
+}
+
+fn path_of(head: Option<Head>) -> Option<str> { if head is .Some(head) { head.path() } else { .None } }
+
+struct Loader {
+    options: Options
+    config: Config = Config {}
+    problems: Vec<Problem> = []
+    notes: Vec<Problem> = []
+    /// What the configuration itself has given names to.
+    known: Map<str, Value> = Map.new()
+    named_groups: Map<str, u64> = Map.new()
+    /// The places of the patterns that are ready to be used.
+    engines: Map<str, u64> = Map.new()
+    /// Chosen like nginx does, in the site that is being read.
+    alone: bool = false
+    /// The blocks that are called, to see whether they exist.
+    called: Vec<(At, str)> = []
+    ports: Map<Address, u64> = Map.new()
+    /// The addresses that a line with `listen` names.
+    chosen: Vec<Address> = []
+    /// Only reads a line that is about to be offered to somebody.
+    trial: bool = false
+    /// How many texts so far fill in a part that a pattern has found.
+    parts: u64 = 0
+}
+
+/// How many idle connections to an application each worker keeps.
+const KEEP: u64 = 64
+
+/// A configuration, and what is worth knowing about it.
+pub struct Loaded {
+    pub config: Config
+    pub notes: Vec<Problem>
+}
+
+/// Everything that is wrong with a configuration.
+pub struct Mistaken { problems: Vec<Problem> }
+
+/// Turns lines into a configuration, or says everything that is wrong with them.
+pub fn load(lines: Vec<Line>, options: Options) -> Loaded fails { Mistaken } {
+    let loader = Loader { options: options.clone() }
+    loader.load(lines)
+    if !loader.problems.is_empty() { fail Mistaken { problems: loader.problems.clone() } }
+    Loaded { config: loader.config, notes: loader.notes }
+}
+
+/// `example.com files /var/www` is a site too. Gives back the usual form.
+priv fn whole(line: Line) -> Line {
+    let names: u64 = 0
+    while names < line.words.len() && is_name_of_site(line.words[names]) { names += 1 }
+    if names == 0 || names == line.words.len() { return line.clone() }
+    let next = line.words[names].text.clone()
+    if !next.starts_with("/") && place_of(next).is_none() && left_out(next).is_none() { return line.clone() }
+    let inner = Line { words: words_from(line.words, names), block: line.block.clone() }
+    let head = line.words.clone()
+    head.truncate(names)
+    Line { words: head, block: .Some([inner]), remarks: line.remarks.clone() }
+}
+
+priv fn is_name_of_site(word: Word) -> bool {
+    let text = word.text.clone()
+    if word.quoted || text.starts_with("/") || text.starts_with("{") || text.starts_with("~") || text.starts_with("@") { return false }
+    text.contains(".") || text.contains(":") || text.contains("*") || text == "localhost"
+}
+
+/// The words from this one on.
+fn words_from(words: Vec<Word>, from: u64) -> Vec<Word> {
+    let rest: Vec<Word> = []
+    for i in from..std.num.max(from, words.len()) { rest.push(words[i].clone()) }
+    rest
+}
+
+/// Words without quotation marks or a comma.
+fn joined_words(words: Vec<Word>, sign: str) -> str {
+    let out = ""
+    for i in 0u64..words.len() {
+        if i > 0 { out.push(sign) }
+        out.push(words[i].text)
+    }
+    out
+}
+
+fn joined_texts(texts: Vec<str>, sign: str) -> str {
+    let out = ""
+    for i in 0u64..texts.len() {
+        if i > 0 { out.push(sign) }
+        out.push(texts[i])
+    }
+    out
+}
+
+/// A line without what stands in its block, as people would write it.
+fn as_written(words: Vec<Word>, has_block: bool) -> str {
+    let text = write([Line { words: words.clone() }]).trim_end()
+    if has_block { "$text {" } else { text }
+}
+
+/// Words of Caddy that may have a path behind them.
+priv fn is_caddy(name: str) -> bool {
+    match name {
+        "reverse_proxy" | "basic_auth" | "basicauth" | "redir" | "root" | "file_server" | "encode" | "php_fastcgi" | "header_up" => true
+        _ => false
+    }
+}
+
+/// The word with another text.
+fn like(word: Word, text: str) -> Word { Word { text: text.clone(), at: word.at, quoted: false, comma: word.comma } }
+
+/// Lets somebody correct a typing mistake, or says what else there is to do.
+fn near_or(near: Option<str>, otherwise: Fix) -> Fix { if near is .Some(near) { .Here(near.clone()) } else { otherwise.clone() } }
+
+/// The word at this place, if there is one.
+fn word_at(words: Vec<Word>, at: u64) -> Option<Word> { if at < words.len() { .Some(words[at].clone()) } else { .None } }
+
+/// The text of the word at this place, or nothing.
+fn text_at(words: Vec<Word>, at: u64) -> str { if at < words.len() { words[at].text.clone() } else { "" } }
+
+/// Whether a provider asks for the login. A file with the name "with" stands in quotation marks.
+fn is_sign_in(line: Line) -> bool { line.words.len() > 1 && line.words[1].text == "with" && !line.words[1].quoted }
+
+fn names_of(places: (Place) -> bool) -> Vec<str> {
+    let all: Vec<str> = []
+    for line in LINES {
+        if places(line.place) { all.push(line.name.clone()) }
+    }
+    all
+}
+
+fn Loader.load(mut loader: Loader, lines: Vec<Line>) {
+    let all: Vec<Line> = []
+    for line in lines { all.push(whole(line)) }
+    loader.learn(all)
+    let usual = "{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""
+    let combined = loader.text(Word { text: usual })
+    loader.config.formats.push(("combined", combined))
+    let base = Base { settings: usual_settings() }
+    // Settings hold for all sites, wherever they are written.
+    for line in all {
+        if !is_site(line) { loader.top(line, mut base) }
+    }
+    close(mut base.settings.access)
+    let around = Around { cases: [base], steps: [], keeps_parts: loader.parts > 0 }
+    let is_any = false
+    for line in all {
+        if !is_site(line) { continue }
+        is_any = true
+        if !loader.opens_connections(line) { loader.site(line, around) }
+    }
+    if !is_any && loader.problems.is_empty() {
+        let at = if all.is_empty() { At {} } else { all[0].at() }
+        loader.wrong(at, "there is no site here, so nobody would get an answer", .Add("below", "example.com {\n    files /var/www\n}"))
+    }
+    loader.stay_inside()
+    loader.config.listeners.sort_by({ a, b => order_of(a.address).cmp(order_of(b.address)) })
+}
+
+/// Listeners are opened, and shown, in this order.
+priv fn order_of(address: Address) -> str {
+    match address {
+        .Ip(ip, port) => "Ip(${ip.text()}, $port)"
+        .Name(name, port) => "Name($name, $port)"
+        .Unix(path) => "Unix($path)"
+    }
+}
+
+/// Finds sites that pass connections on without looking into them, and says that nobody does that here.
+priv fn Loader.opens_connections(mut loader: Loader, line: Line) -> bool {
+    for word in line.words {
+        let .Some(halves) = split_at_first(word.text, "://") else { continue }
+        let scheme = halves.0.ascii_lower_str()
+        if scheme != "tcp" && scheme != "tls" { continue }
+        let text = "${loader.options.product} passes on HTTP, and no other connections, so it has no sites with $scheme://"
+        loader.wrong(word.at, text, .Do("Take this site out."))
+        return true
+    }
+    false
+}
+
+// What people hear.
+
+fn Loader.wrong(mut loader: Loader, at: At, text: str, fix: Fix) {
+    loader.problems.push(Problem { at, text: text.clone(), fix: fix.clone() })
+}
+
+fn Loader.wrong_too(mut loader: Loader, at: At, text: str, fix: Fix, see: At) {
+    loader.problems.push(Problem { at, text: text.clone(), fix: fix.clone(), see: .Some(see) })
+}
+
+/// Lines that are right, as the table has them for this program.
+priv fn Loader.examples(loader: Loader, name: str) -> str { for_product(examples(name), loader.options.product) }
+
+fn for_product(text: str, product: str) -> str { if product == "jetgate" { text.clone() } else { text.replace("jetgate", product) } }
+
+/// Says what a line needs, and how it would be right.
+fn Loader.needs(mut loader: Loader, line: Line, at: Option<Word>, what: str) {
+    if loader.trial {
+        loader.wrong(line.at(), "", .Nothing)
+        return
+    }
+    let right = loader.right(line, at, what)
+    let place = line.at()
+    if at is .Some(word) { place = word.at }
+    if right.0 is .Some(other) { place = other }
+    loader.wrong(place, "\"${line.name()}\" needs $what", right.1)
+}
+
+/// A word that is left out without a sound would be a trap.
+fn Loader.has_too_many(mut loader: Loader, line: Line) -> bool {
+    let name = line.name()
+    // A login has a file and a title, and after `for` as many names as there are.
+    if name == "login" && (is_sign_in(line) || text_at(line.words, 2) == "for" || text_at(line.words, 3) == "for") { return false }
+    let most = most(name, text_at(line.words, 1))
+    if most >= line.words.len() || most + 1 >= line.words.len() { return false }
+    let word = line.words[most + 1].clone()
+    if name == "login" {
+        let title: Vec<Word> = []
+        for i in most..line.words.len() {
+            if line.words[i].text == "for" { break }
+            title.push(line.words[i].clone())
+        }
+        loader.wrong(word.at, "a title of several words needs quotation marks", .Do("Write the title as one: \"${joined_words(title, " ")}\""))
+        return true
+    }
+    let fix = if loader.trial { Fix.Nothing } else { loader.right(line, .Some(word.clone()), "").1 }
+    let before = line.words[most].text.clone()
+    let text = "nothing may follow \"$before\" here"
+    if before.starts_with("/") { text = "nothing may follow here. Is it one name with a space? Then write \"$before ${word.text}\"" }
+    loader.wrong(word.at, text, fix)
+    true
+}
+
+/// Whether a line has a block that nobody would ever read. `title` is the line of the site or block it stands in.
+fn Loader.has_lost_block(mut loader: Loader, line: Line, title: Line) -> bool {
+    let known = examples(line.name())
+    if line.block.is_none() || known.is_empty() || known.contains(" { ") || is_sign_in(line) { return false }
+    let at = line.at()
+    let own = as_written(line.words, false)
+    let head: Vec<Word> = []
+    for word in title.words {
+        if word.at == at { break }
+        head.push(word.clone())
+    }
+    let is_short = !head.is_empty() && title.at().file == at.file && title.at().line == at.line
+    let fix: Fix = if is_short { .Whole("${as_written(head, true)}\n    $own") }
+        else { .Do("Write only this here, and the lines of its block below it: $own") }
+    loader.wrong(at, "\"${line.name()}\" has no block of its own, so nobody would read what stands in it", fix)
+    true
+}
+
+/// The line with other words from this place on, of which `rest` are left out.
+fn with(words: Vec<Word>, at: u64, new: Vec<str>, rest: u64) -> Vec<Word> {
+    let all = words.clone()
+    all.truncate(at)
+    for text in new { all.push(like(words[0], text)) }
+    if rest < words.len() {
+        for i in std.num.min(at + rest, words.len())..words.len() { all.push(words[i].clone()) }
+    }
+    all
+}
+
+/// Looks for the line that was probably meant, with as much as possible of what is there, and says which word is to change. Every one is
+/// read before it is offered, so it is right.
+priv fn Loader.right(loader: Loader, line: Line, wrong: Option<Word>, what: str) -> (Option<At>, Fix) {
+    let words = line.words.clone()
+    let at = words.len()
+    if wrong is .Some(wrong) {
+        for i in 0u64..words.len() {
+            if words[i].at == wrong.at {
+                at = i
+                break
+            }
+        }
+    }
+    let examples: Vec<Vec<str>> = []
+    for text in loader.examples(line.name()).lines() {
+        let parts: Vec<str> = []
+        for part in text.split(" ") { parts.push(part.clone()) }
+        examples.push(parts)
+    }
+    let known = names_in(what)
+    // What stands at this place in lines that are right.
+    let theirs: Vec<str> = []
+    for example in examples {
+        for text in example { known.push(text.clone()) }
+        if at < example.len() { theirs.push(example[at].clone()) }
+    }
+    let offers: Vec<Vec<Word>> = []
+    // A word with a typing mistake, wherever it stands.
+    for i in 1u64..words.len() {
+        let others: Vec<str> = []
+        for one in known {
+            if one.len() > 1 && one != words[i].text { others.push(one.clone()) }
+        }
+        if nearest(words[i].text, others) is .Some(near) { offers.push(with(words, i, [near], 1)) }
+    }
+    if at < words.len() {
+        // A number without its unit or with a long one, an address without its port.
+        let own = words[at].text.clone()
+        let end = digits(own)
+        if end > 0 {
+            let number = own[0..end].clone()
+            if first_letter(own[end..own.len()]) is .Some(first) { offers.push(with(words, at, ["$number$first"], 1)) }
+            for text in theirs { offers.push(with(words, at, ["$number${text[digits(text)..text.len()]}"], 1)) }
+        }
+        offers.push(with(words, at, ["$own:3000"], 1))
+    }
+    // One word too many.
+    if words.len() > 2 {
+        let i = words.len()
+        while i > 1 {
+            i -= 1
+            offers.push(with(words, i, [], 1))
+        }
+    }
+    for text in theirs { offers.push(with(words, at, [text.clone()], 1)) }
+    for example in examples {
+        if at > example.len() { continue }
+        let rest: Vec<str> = []
+        for i in at..example.len() { rest.push(example[i].clone()) }
+        offers.push(with(words, at, rest, std.u64.MAX))
+    }
+    for text in theirs { offers.push(with(words, at, [text.clone()], 0)) }
+    for example in examples { offers.push(with(words, 0, example.clone(), std.u64.MAX)) }
+    for offer in offers {
+        // Who follows advice must not lose a protection.
+        if protects(line.name()) && text_at(offer, 1) == "off" && text_at(words, 1) != "off" { continue }
+        if !loader.reads(offer, line) { continue }
+        let changed: Vec<u64> = []
+        for i in 0u64..words.len() {
+            if i >= offer.len() || offer[i].text != words[i].text { changed.push(i) }
+        }
+        // Everything else stays as it was written.
+        if changed.len() == 1 && offer.len() == words.len() { return (.Some(words[changed[0]].at), .Here(offer[changed[0]].text.clone())) }
+        return (.None, .Whole(as_written(offer, line.block.is_some())))
+    }
+    (.None, .Whole(if examples.is_empty() { "" } else { joined_texts(examples[0], " ") }))
+}
+
+priv fn protects(name: str) -> bool { name == "signed" || name == "ask" || name == "login" }
+
+/// The words of a sentence.
+priv fn names_in(what: str) -> Vec<str> {
+    let all: Vec<str> = []
+    let start: u64 = 0
+    for i in 0u64..what.len() + 1 {
+        if i < what.len() && (std.text.is_ascii_alnum(what.byte(i)) || what.byte(i) == '-' || what.byte(i) >= 128) { continue }
+        if i > start { all.push(what[start..i].clone()) }
+        start = i + 1
+    }
+    all
+}
+
+/// Whether these words would be a good line at this place.
+priv fn Loader.reads(loader: Loader, words: Vec<Word>, from: Line) -> bool {
+    if words.is_empty() { return false }
+    let groups: Vec<Group> = []
+    for group in loader.config.groups { groups.push(Group { name: group.name.clone() }) }
+    // Only the line itself counts here, and not what else its site may need.
+    let options = Options { product: loader.options.product.clone(), gets_certificates: true }
+    let trial = Loader { options, trial: true, known: loader.known.clone(), config: Config { groups } }
+    let line = Line { words: words.clone(), block: from.block.clone() }
+    let place = from.at()
+    let site = Line { words: [Word { text: "http://example.com", at: place }] }
+    let files = Line { words: [Word { text: "files", at: place }, Word { text: "/var/www", at: place }] }
+    let all: Vec<Line> = []
+    if place_of(line.name()) == .Some(.Top) {
+        all.push(line)
+        site.block = .Some([files])
+    } else {
+        site.block = .Some([files, line])
+    }
+    all.push(site)
+    trial.load(all)
+    trial.problems.is_empty()
+}
+
+/// Says what somebody can write who has written something that nobody knows.
+fn Loader.unknown(mut loader: Loader, line: Line, names: Vec<str>) {
+    let name = line.name()
+    let at = line.at()
+    if loader.is_left_out(line) { return }
+    match place_of(name) {
+        .Some(.Top) => {
+            let fix: Fix = .Do("Move this line out of the block, to the beginning of the file.")
+            loader.wrong(at, "\"$name\" holds for the whole server, so it does not belong to one path", fix)
+            return
+        }
+        .Some(.Site) => {
+            let fix: Fix = .Do("Move this line out of this block, into the block of the site.")
+            loader.wrong(at, "\"$name\" holds for the whole site, so it does not belong to one path", fix)
+            return
+        }
+        _ => {}
+    }
+    if elsewhere(name) is .Some(own) {
+        let words = line.words.clone()
+        let first = if split_at_first(own, " ") is .Some(halves) { halves.0.clone() } else { own.clone() }
+        words[0] = like(words[0], first)
+        // Caddy writes the path that a line is for behind its first word.
+        let path = ""
+        if is_caddy(name) && (text_at(words, 1).starts_with("/") || text_at(words, 1).starts_with("*")) {
+            let word = words[1].clone()
+            words = with(words, 1, [], 1)
+            if word.text != "*" { path = "${word.text} " }
+        }
+        let fix: Fix = .Nothing
+        if place_of(first).is_none() {
+            fix = .Do("Write $own, for example: example.com { files /var/www }")
+        } else if loader.trial || loader.reads(words, line) {
+            fix = .Whole("$path${as_written(words, line.block.is_some())}")
+        } else {
+            let new = Line { words: words.clone() }
+            fix = match loader.right(new, word_at(words, 1), "").1 {
+                .Here(text) => Fix.Whole("$path${new.name()} $text")
+                .Whole(text) => Fix.Whole("$path$text")
+                other => other.clone()
+            }
+        }
+        loader.wrong(at, "\"$name\" has another name here: $own", fix)
+        return
+    }
+    if name.len() > 1 && name.ends_with("{") {
+        loader.wrong(at, "a space is missing before the \"{\"", .Here("${trim_end_of(name, '{')} {"))
+        return
+    }
+    let is_name = line.block.is_none() && (name.contains(".") || name.contains(":")) || name == "localhost"
+    if is_name && line.words.len() == 1 {
+        loader.wrong(at, "nothing says what this site should do", .Whole("$name files /var/www"))
+        return
+    }
+    // The name of a site is right, and what stands behind it is not.
+    if name.contains("://") && line.words.len() > 1 {
+        let second = line.words[1].clone()
+        if nearest(second.text, names) is .Some(near) {
+            loader.wrong(second.at, "there is no line \"${second.text}\"", .Here(near))
+            return
+        }
+    }
+    let program = loader.options.product.clone()
+    let all: Fix = .Do("See all words with: $program words\n  Or look for one: $program words ${unbraced(name)}")
+    loader.wrong(at, "there is no line \"$name\"", near_or(nearest(name, names), all))
+}
+
+/// Says so if a line is for something that this server does not do.
+fn Loader.is_left_out(mut loader: Loader, line: Line) -> bool {
+    let what = left_out(line.name())
+    let words = "\"${line.name()}\""
+    if line.name() == "login" && is_sign_in(line) {
+        what = .Some("logins with a provider")
+        words = "\"login with\""
+    }
+    let .Some(what) = what else { return false }
+    let text = "${loader.options.product} has no part for $what, so it has no line $words"
+    loader.wrong(line.at(), text, .Do("Take this line out."))
+    true
+}
+
+// Names.
+
+/// Collects the names that lines give to values, because they may be used before that.
+priv fn Loader.learn(mut loader: Loader, lines: Vec<Line>) {
+    for line in lines {
+        if line.words.len() > 1 {
+            let word = line.words[1].clone()
+            let name = unbraced(word.text)
+            if line.name() == "map" && line.block.is_some() {
+                let number = loader.config.maps.len()
+                loader.config.maps.push(ValueMap { name: name.clone() })
+                loader.know(word.at, name, .Map(number))
+            } else if line.name() == "set" {
+                let is_slot = if loader.known.lookup(name) is .Some(value) { value is .Slot(_) } else { false }
+                if !is_slot {
+                    let slot = loader.slot(name)
+                    loader.know(word.at, name, .Slot(slot))
+                }
+            }
+        }
+        // Groups with a name, wherever patterns may be.
+        for word in line.words {
+            if !word.text.contains("(?") { continue }
+            let pattern = word.text.clone()
+            while pattern.starts_with("~") || pattern.starts_with("*") { pattern = pattern[1..pattern.len()].clone() }
+            let engine: Option<Engine> = try Engine.new(pattern)
+            if engine.is_none() { continue }
+            for name in group_names(pattern).0 {
+                let slot = loader.slot(name.1)
+                if !loader.known.contains(name.1) { loader.known.insert(name.1.clone(), .Slot(slot)) }
+            }
+        }
+        if line.block is .Some(block) { loader.learn(block) }
+    }
+}
+
+/// The number of a name that the configuration gives to a value.
+fn Loader.slot(mut loader: Loader, name: str) -> u64 {
+    if loader.named_groups.lookup(name) is .Some(slot) { return slot }
+    let next = loader.config.slots.len()
+    loader.named_groups.insert(name.clone(), next)
+    loader.config.slots.push(name.clone())
+    next
+}
+
+priv fn Loader.know(mut loader: Loader, at: At, name: str, value: Value) {
+    if config.value(name, { _ => .None }).is_some() {
+        let own = name.replace(".", "_").replace("-", "_")
+        loader.wrong(at, "{$name} is a value of the server already", .Here("{my_$own}"))
+        return
+    }
+    if loader.known.contains(name) { loader.wrong(at, "{$name} was given a value before", .Here("{${name}_2}")) }
+    loader.known.insert(name.clone(), value.clone())
+}
+
+/// A path of this configuration. Without a slash at its start it counts from the folder of the configuration.
+fn Loader.file(mut loader: Loader, word: Word) -> str {
+    if !word.text.starts_with("/") && !word.text.starts_with("{") { loader.config.relative.push((word.at, word.text.clone())) }
+    word.text.clone()
+}
+
+fn Loader.text(mut loader: Loader, word: Word) -> Text {
+    let text = Text.parse(word.text, { name => loader.known.lookup(name) }) catch {
+        UnknownValue { at: offset, name } => {
+            if loader.trial {
+                loader.wrong(word.at, "", .Nothing)
+                return Text {}
+            }
+            let at = word.at
+            at.column += offset + (if word.quoted { 1u64 } else { 0u64 })
+            at.length = name.len()
+            loader.unknown_value(at, name)
+            return Text {}
+        }
+    }
+    if text.has_parts() { loader.parts += 1 }
+    text
+}
+
+priv fn Loader.unknown_value(mut loader: Loader, at: At, name: str) {
+    let program = loader.options.product.clone()
+    if left_out_value(name) is .Some(what) {
+        loader.wrong(at, "$program has no part for $what, so it has no value {$name}", .Do("Take this value out."))
+        return
+    }
+    // What others call these.
+    if split_at_first(name, ".") is .Some(halves) {
+        let ours = match halves.0 {
+            "arg" | "args" | "param" | "params" => "query"
+            "headers" | "http" => "header"
+            "cookies" => "cookie"
+            _ => ""
+        }
+        if !ours.is_empty() {
+            loader.wrong(at, "there is no value {$name}", .Here("$ours.${halves.1}"))
+            return
+        }
+    }
+    // Two values that are equally near: the one that is used more often stands first in the table.
+    let known: Vec<str> = []
+    for one in VALUES { known.push(one.0.clone()) }
+    let own = loader.known.keys()
+    own.sort()
+    for one in own { known.push(one.clone()) }
+    let all: Fix = .Do("See all values with: $program values\n  A brace that is only a brace is written like this: \\{")
+    loader.wrong(at, "there is no value {$name}", near_or(nearest(name, known), all))
+}
+
+fn Loader.texts(mut loader: Loader, words: Vec<Word>) -> Vec<Text> {
+    let all: Vec<Text> = []
+    for word in words { all.push(loader.text(word)) }
+    all
+}
+
+/// Values may be written without quotes if they are one word, and also if they are more.
+fn Loader.joined(mut loader: Loader, words: Vec<Word>) -> Text {
+    let whole = loader.text(words[0])
+    for i in 1u64..words.len() {
+        whole.pieces.push(.Fixed(if words[i - 1].comma { ", " } else { " " }))
+        let next = loader.text(words[i])
+        whole.pieces.append_move(move next.pieces)
+    }
+    whole
+}
+
+/// The place of a pattern among all that are ready to be used.
+priv fn Loader.engine(mut loader: Loader, text: str) -> u64 fails { BadPattern } {
+    if loader.engines.lookup(text) is .Some(place) { return place }
+    let engine = Engine.new(text)?
+    let place = loader.config.engines.len()
+    loader.config.engines.push(engine)
+    loader.engines.insert(text.clone(), place)
+    place
+}
+
+fn Loader.pattern(mut loader: Loader, word: Word, any_case: bool) -> Option<Pattern> {
+    let start = if any_case { "(?i)" } else { "" }
+    let text = "$start${word.text}"
+    let engine = loader.engine(text) catch { BadPattern { why } => {
+        if loader.trial {
+            loader.wrong(word.at, "", .Nothing)
+            return .None
+        }
+        let own = word.text.clone()
+        let fix: Fix = .Do("Write a regular expression like in nginx or Perl, for example: ~ ^/img/(.+)\\.png$$")
+        for offer in ["$own)", "\\$own", ".$own", replace_first(own, "(", "\\("), replace_first(own, ")", "")] {
+            let engine: Option<Engine> = try Engine.new("$start$offer")
+            if engine.is_some() {
+                fix = .Here(offer.clone())
+                break
+            }
+        }
+        loader.wrong(word.at, "this pattern cannot be read: $why", fix)
+        return .None
+    } }
+    let groups = group_names(word.text)
+    .Some(Pattern { text, engine, names: groups.0.clone(), has_groups: groups.1 > 0 })
+}
+
+// The server.
+
+priv fn is_site(line: Line) -> bool {
+    if line.block.is_none() { return false }
+    match line.name() {
+        "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "if" | "else" => false
+        _ => true
+    }
+}
+
+/// Reads a line above the sites.
+priv fn Loader.top(mut loader: Loader, line: Line, mut base: Base) {
+    if loader.has_too_many(line) || loader.has_lost_block(line, Line {}) { return }
+    let name = line.name()
+    let place = place_of(name)
+    if place == .Some(.Site) {
+        let own = as_written(line.words, false)
+        let fix: Fix = .Whole("example.com {\n    $own\n    files /var/www\n}")
+        loader.wrong(line.at(), "\"$name\" says something about one site, so it belongs into its block", fix)
+        return
+    }
+    if place == .Some(.Top) && name != "include" {
+        if line.words.len() < 2 { loader.needs(line, .None, "more words") } else { loader.of_server(line) }
+        return
+    }
+    if loader.is_left_out(line) || loader.second(line, mut base, .None) || loader.setting(line, mut base.settings) { return }
+    let before = loader.problems.len()
+    if loader.answer(line, mut base.settings, .None).is_some() {
+        let fix: Fix = .Whole("example.com {\n    ${as_written(line.words, false)}\n}")
+        loader.wrong(line.at(), "nobody knows which site this is for", fix)
+    } else if loader.problems.len() == before {
+        loader.unknown(line, names_of({ _ => true }))
+    }
+}
+
+/// Reads a line that holds for the whole server. It has at least one word behind its name.
+priv fn Loader.of_server(mut loader: Loader, line: Line) {
+    let words = line.rest()
+    let first = words[0].clone()
+    match line.name() {
+        "workers" => {
+            let number: Option<u64> = try std.num.parse_u64(first.text)
+            if first.text == "auto" { loader.config.workers = .None }
+            else if number is .Some(number) && number > 0 { loader.config.workers = .Some(number) }
+            else { loader.needs(line, .Some(first), "a number") }
+        }
+        "user" => { loader.config.user = .Some((first.text.clone(), if words.len() > 1 { .Some(words[1].text.clone()) } else { .None })) }
+        "pid-file" => { loader.config.pid_file = .Some(loader.file(first)) }
+        "temporary-files" => { loader.config.temporary = .Some(loader.file(first)) }
+        "finish-within" => {
+            if time(first.text) is .Some(time) { loader.config.finish = .Some(time) } else { loader.needs(line, .Some(first), "a time") }
+        }
+        "messages" => {
+            if first.text == "json" || first.text == "text" { loader.config.messages_json = first.text == "json" }
+            else { loader.needs(line, .Some(first), "json or text") }
+        }
+        "dns" => {
+            for word in words {
+                if address(word.text, .Some(53)) is .Some(.Ip(ip, _)) {
+                    loader.config.dns.push(ip)
+                } else {
+                    loader.needs(line, .Some(word.clone()), "addresses")
+                    return
+                }
+            }
+        }
+        "group" => loader.group(line, first)
+        "map" => loader.map(line)
+        "log-format" => {
+            if words.len() < 2 {
+                loader.needs(line, .None, "a name and a text")
+                return
+            }
+            let format = loader.text(words[1])
+            // A log may use the old one already.
+            if loader.format(first.text) is .Some(place) { loader.config.formats[place] = (first.text.clone(), format) }
+            else { loader.config.formats.push((first.text.clone(), format)) }
+        }
+        _ => {}
+    }
+}
+
+/// The number of a format for logs.
+fn Loader.format(loader: Loader, name: str) -> Option<u64> { loader.config.formats.find_index({ format => format.0 == name }) }
+
+/// Nobody else gets in where some are let in.
+fn close(mut rules: Vec<(bool, Option<Net>)>) {
+    if rules.is_empty() || rules[rules.len() - 1].1.is_none() { return }
+    if rules.any({ rule => rule.0 }) { rules.push((false, .None)) }
+}

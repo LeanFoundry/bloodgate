@@ -1,0 +1,85 @@
+// Translated from jetgate (Apache-2.0).
+/// Finds files by names with stars in them.
+namespace config
+
+/// All files whose names fit, in the order of their names. A star stands for any part of a name, a question mark for one letter.
+pub fn find_files(base: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = [if pattern.starts_with("/") { "/" } else { base.clone() }]
+    for part in pattern.split("/") {
+        if part.is_empty() || part == "." { continue }
+        let next: Vec<str> = []
+        for folder in found {
+            if !part.contains("*") && !part.contains("?") && !part.contains("[") {
+                next.push(std.path.join(folder, part))
+                continue
+            }
+            let names: Vec<str> = []
+            let entries = std.sys.Fs.list(folder) ?? []
+            for entry in entries {
+                if fits(part, entry.name) { names.push(entry.name.clone()) }
+            }
+            names.sort()
+            for name in names { next.push(std.path.join(folder, name)) }
+        }
+        found = next
+    }
+    let files: Vec<str> = []
+    for path in found {
+        if is_file(path) { files.push(path.clone()) }
+    }
+    files
+}
+
+/// Whether a file is there. Links are followed.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let there: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if there is .Some(there) { there.kind == .File } else { false }
+}
+
+pub fn fits(pattern: str, name: str) -> bool {
+    // Hidden files want to be named.
+    if name.starts_with(".") && !pattern.starts_with(".") { return false }
+    let p: u64 = 0
+    let n: u64 = 0
+    // Where the last star was, and how much of the name it has taken.
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            star = .Some((p + 1, n))
+            p += 1
+            continue
+        }
+        if p == pattern.len() && n == name.len() { return true }
+        if p < pattern.len() && n < name.len() {
+            if one_fits(pattern, p, name.byte(n)) is .Some(next) {
+                p = next
+                n += 1
+                continue
+            }
+        }
+        // The last star takes one more.
+        let .Some(back) = star else { return false }
+        if back.1 >= name.len() { return false }
+        p = back.0
+        n = back.1 + 1
+        star = .Some((p, n))
+    }
+}
+
+/// Where the pattern goes on if the part of it that lies here takes this byte.
+priv fn one_fits(pattern: str, at: u64, byte: u8) -> Option<u64> {
+    let first = pattern.byte(at)
+    if first == '?' { return .Some(at + 1) }
+    if first != '[' { return if first == byte { .Some(at + 1) } else { .None } }
+    let end = at + 1
+    while end < pattern.len() && pattern.byte(end) != ']' { end += 1 }
+    if end == at + 1 || end == pattern.len() { return .None }
+    let is_not = pattern.byte(at + 1) == '!' || pattern.byte(at + 1) == '^'
+    let start = if is_not { at + 2 } else { at + 1 }
+    let holds = false
+    for i in start..end {
+        if pattern.byte(i) == byte { holds = true }
+        if i + 2 < end && pattern.byte(i + 1) == '-' && pattern.byte(i) <= byte && byte <= pattern.byte(i + 2) { holds = true }
+    }
+    if holds != is_not { .Some(end + 1) } else { .None }
+}

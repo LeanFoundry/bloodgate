@@ -1,0 +1,38 @@
+/// What people see when they make the usual mistakes. The texts stand in `testdata/mistakes.txt`, to be read as a whole.
+namespace config
+
+priv struct Case { title: str, input: str, expected: str }
+
+priv fn cases(text: str) -> Vec<Case> {
+    let all: Vec<Case> = []
+    for part in text.split("=== ") {
+        if part.is_empty() { continue }
+        let .Some(head) = split_at_first(part, "\n") else { continue }
+        let .Some(halves) = split_at_first(head.1, "\n---\n") else { continue }
+        all.push(Case { title: head.0, input: "${halves.0}\n", expected: halves.1.trim_end().clone() })
+    }
+    all
+}
+
+test "says about usual mistakes exactly what jetgate says" {
+    let all: Vec<Case> = []
+    provide { std.sys.SystemFs } { all = cases(std.sys.Fs.read_text("config/testdata/mistakes.txt")?) }
+    assert all.len() == 58
+    let wrong = ""
+    for case in all {
+        let said = ""
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/etc/jetgate")?
+            std.sys.write_text("/etc/jetgate/jetgate.conf", case.input)?
+            let found = check("/etc/jetgate/jetgate.conf", as_jetgate())
+            said = found.report("/etc/jetgate/jetgate.conf", false).replace("/etc/jetgate/jetgate.conf", "jetgate.conf").trim_end()
+        }
+        if said != case.expected {
+            wrong.push("=== ${case.title}\n--- expected\n${case.expected}\n--- said\n$said\n\n")
+        }
+    }
+    assert wrong == ""
+}
+
+/// The program that has written the texts.
+fn as_jetgate() -> Options { Options { product: "jetgate", gets_certificates: true } }

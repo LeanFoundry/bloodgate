@@ -1,0 +1,31 @@
+namespace config
+
+test "finds names" {
+    let cases: Vec<(str, str, bool)> = [
+        ("*.conf", "a.conf", true),
+        ("*.conf", "a.conf.tmp", false),
+        ("*.conf", ".a.conf", false),
+        ("a*b*c", "axxbyyc", true),
+        ("a?c", "abc", true),
+        ("[a-c]1", "b1", true),
+        ("[!a-c]1", "b1", false),
+        ("[!a-c]1", "d1", true),
+        ("[a", "a", false),
+        ("*", "", true),
+        ("a", "ab", false),
+        ("a*", "a", true),
+    ]
+    for one in cases { assert fits(one.0, one.1) == one.2 }
+}
+
+test "finds files in the order of their names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/sites/more.conf")?
+        std.sys.write_text("/etc/sites/b.conf", "")?
+        std.sys.write_text("/etc/sites/a.conf", "")?
+        std.sys.write_text("/etc/sites/c.txt", "")?
+        assert find_files("/etc", "sites/*.conf") == ["/etc/sites/a.conf", "/etc/sites/b.conf"]
+        assert find_files("/etc", "/etc/s*/c.txt") == ["/etc/sites/c.txt"]
+        assert find_files("/etc", "none/*.conf").is_empty()
+    }
+}

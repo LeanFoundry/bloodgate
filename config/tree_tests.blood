@@ -1,0 +1,53 @@
+namespace config
+
+priv fn read(text: str) -> Vec<Line> fails { Broken } {
+    let sources = Sources {}
+    let file = sources.add("a.conf", text.clone())
+    parse(sources, file)?
+}
+
+priv fn plain_words(lines: Vec<Line>) -> str {
+    let all: Vec<str> = []
+    for line in lines {
+        let words: Vec<str> = []
+        for word in line.words { words.push(if word.comma { "${word.text}," } else { word.text.clone() }) }
+        let one = std.text.join(words, "|")
+        if line.block is .Some(block) { one.push("[${plain_words(block)}]") }
+        all.push(one)
+    }
+    std.text.join(all, " ")
+}
+
+test "reads lines and blocks, and writes them so that they read the same" {
+    let cases: Vec<(str, str)> = [
+        ("a.org { files /var/www }", "a.org[files|/var/www]"),
+        ("a.org, b.org {\n\tfiles /srv;\n}\n", "a.org,|b.org[files|/srv]"),
+        ("a 1,\n  2 # why\nb", "a|1,|2 b"),
+        ("a \"x y\" 'z \"w\"' \"\"", "a|x y|z \"w\"|"),
+        ("a b\\\n  c", "a|b\\ c"),
+        ("a b \\\n  c", "a|b|c"),
+        ("r https://{host}{uri}", "r|https://{host}{uri}"),
+        ("x { r {host} }", "x[r|{host}]"),
+        ("x { r a}", "x[r|a]"),
+        ("x {}", "x[]"),
+        ("p ~ ^/a{2}$ \"\\d\\\\\"", "p|~|^/a{2}$|\\d\\"),
+        ("h a:b;c d;", "h|a:b;c|d"),
+        ("", ""),
+        ("h é, \"ü ö\"", "h|é,|ü ö"),
+    ]
+    for one in cases {
+        let lines = read(one.0)?
+        assert plain_words(lines) == one.1
+        assert plain_words(read(write(lines))?) == one.1
+    }
+}
+
+test "finds the word that was meant" {
+    let known: Vec<str> = ["files", "app", "redirect", "certificate"]
+    assert nearest("flies", known) == .Some("files")
+    assert nearest("certficate", known) == .Some("certificate")
+    assert nearest("gzip", known) == .None
+    assert distance(scalars("abc"), scalars("abc")) == 0
+    assert distance(scalars("abc"), scalars("acb")) == 2
+    assert distance(scalars(""), scalars("ab")) == 2
+}

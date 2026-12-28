@@ -1,0 +1,11 @@
+namespace config
+
+test "knows types and which of them are texts" {
+    let types = known_types()
+    assert types.lookup("html") == .Some("text/html")
+    assert types.lookup("woff2") == .Some("font/woff2")
+    let texts: Vec<str> = ["text/html; charset=utf-8", "Text/CSS", "application/json", "image/svg+xml", "application/ld+json ; a=b"]
+    for kind in texts { assert is_text(kind) }
+    let others: Vec<str> = ["text/event-stream", "text/event-stream; charset=utf-8", "image/png", "", "+js"]
+    for kind in others { assert !is_text(kind) }
+}
