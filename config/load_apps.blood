@@ -93,7 +93,7 @@ priv fn Loader.member(mut loader: Loader, words: Vec<Word>, port: Option<u16>) -
 
 /// Reads a group. Its name is known also if something in it is wrong, so nobody complains about lines that use it.
 fn Loader.group(mut loader: Loader, line: Line, name: Word) {
-    let group = Group { name: name.text.clone(), keep: KEEP }
+    let group = Group { name: name.text.clone(), is_named: true, keep: KEEP }
     loader.fill(line, name, mut group)
     if !loader.config.groups.any({ known => known.name == group.name }) { loader.config.groups.push(group) }
 }
@@ -308,7 +308,7 @@ priv fn Loader.target(mut loader: Loader, line: Line, words: Vec<Word>) -> Optio
     let own = Word { text: host.clone(), at: first.at, quoted: first.quoted, comma: first.comma }
     if host.contains("{") { return .Some((.Text(loader.text(own)), tls, path)) }
     if words.len() == 1 {
-        if loader.config.groups.find_index({ group => group.name == host }) is .Some(number) { return .Some((.Group(number), tls, path)) }
+        if loader.config.groups.find_index({ group => group.is_named && group.name == host }) is .Some(number) { return .Some((.Group(number), tls, path)) }
     }
     let group = Group { name: host, keep: KEEP }
     let all = items(words)
@@ -318,7 +318,7 @@ priv fn Loader.target(mut loader: Loader, line: Line, words: Vec<Word>) -> Optio
         else if split_at_first(item[0].text, "://") is .Some(halves) { item[0].text = halves.1 }
         group.members.push(loader.member(item, port)?)
     }
-    let same = loader.config.groups.find_index({ known => known.name == group.name && known.members == group.members })
+    let same = loader.config.groups.find_index({ known => !known.is_named && known.name == group.name && known.members == group.members })
     if same is .Some(number) { return .Some((.Group(number), tls, path)) }
     loader.config.groups.push(group)
     .Some((.Group(loader.config.groups.len() - 1), tls, path))

@@ -408,7 +408,7 @@ priv fn names_in(what: str) -> Vec<str> {
 priv fn Loader.reads(loader: Loader, words: Vec<Word>, from: Line) -> bool {
     if words.is_empty() { return false }
     let groups: Vec<Group> = []
-    for group in loader.config.groups { groups.push(Group { name: group.name.clone() }) }
+    for group in loader.config.groups { groups.push(Group { name: group.name.clone(), is_named: group.is_named }) }
     // Only the line itself counts here, and not what else its site may need.
     let options = Options { product: loader.options.product.clone(), gets_certificates: true }
     let trial = Loader { options, trial: true, known: loader.known.clone(), config: Config { groups } }

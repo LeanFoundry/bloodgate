@@ -253,6 +253,30 @@ test "a group finds out who is well" {
     assert good("group shop { 10.0.0.5:8080 }\nexample.com app shop")?.groups[0].check.is_none()
 }
 
+test "an address alone is not the group that begins with it" {
+    let config = good("group shop { 10.0.0.5:8080 }
+    http://example.com {
+        /two/* app 10.0.0.1:1, 10.0.0.2:1
+        /few/* app 10.0.0.3:1 limit 5
+        /one/* app 10.0.0.1:1
+        /many/* app 10.0.0.3:1
+        /again/* app 10.0.0.1:1
+        /shop/* app shop
+    }")?
+    let all = ""
+    for area in config.areas {
+        let .App(app) = area.answer else { continue }
+        let .Group(number) = app.to else { continue }
+        all.push("${area.title.split(" ")[0]}:")
+        for member in config.groups[number].members { all.push(" ${member.address.written()} ${member.limit}") }
+        all.push("\n")
+    }
+    for line in ["/two/*: 10.0.0.1:1 0 10.0.0.2:1 0", "/few/*: 10.0.0.3:1 5", "/one/*: 10.0.0.1:1 0", "/many/*: 10.0.0.3:1 0", "/again/*: 10.0.0.1:1 0", "/shop/*: 10.0.0.5:8080 0"] {
+        assert all.contains("$line\n")
+    }
+    assert config.groups.len() == 5
+}
+
 test "headers of an answer replace those of the visitor" {
     let config = good("example.com {
         app-header Remote-User nobody

@@ -217,6 +217,8 @@ pub struct Respond {
 /// Several addresses that do the same work.
 pub struct Group {
     pub name: str
+    /// It has a block of its own. Otherwise the name is only its first address.
+    pub is_named: bool = false
     pub members: Vec<Member> = []
     pub pick: Pick = .Turns
     /// How many idle connections each worker keeps.
