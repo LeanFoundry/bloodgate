@@ -86,6 +86,34 @@ fn Rights.complain(rights: Rights, model: config.Config) -> Vec<str> needs { sys
     all
 }
 
+/// The name of the user that this process is, or its number.
+fn own_name() -> str needs { std.sys.Fs, sys.Linux } {
+    let own = "${sys.Linux.user()}"
+    for line in (std.sys.Fs.read_text("/etc/passwd") ?? "").lines() {
+        let parts = line.split(":")
+        if parts.len() > 2 && parts[2] == own { return parts[0].clone() }
+    }
+    own
+}
+
+/// Why nothing can wait in files, if an application may want that. The user that writes them has to ask.
+fn Setup.no_files(setup: Setup) -> Option<str> needs { std.sys.Fs, sys.Linux } {
+    let is_wanted = false
+    for area in setup.config.areas {
+        let settings: view config.Settings = setup.config.settings[area.settings]
+        if area.answer is .App(_) && (settings.ahead() > config.IN_MEMORY || settings.held_request(true) > config.IN_MEMORY) { is_wanted = true }
+    }
+    if !is_wanted { return .None }
+    let place = setup.config.temporary ?? "/var/tmp"
+    match (try sys.Linux.unnamed(std.bytes.of_str(place))) {
+        .Ok(file) => {
+            let _ = sys.Linux.close(file)
+            .None
+        }
+        .Err(std.os.Errno { code }) => .Some(no_waiting(place, code, own_name()))
+    }
+}
+
 /// The first folder on the way to this one that these rights do not open.
 priv fn Rights.closed_part(rights: Rights, folder: str) -> Option<str> needs { sys.Linux } {
     let at: u64 = 0

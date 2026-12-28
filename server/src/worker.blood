@@ -14,7 +14,7 @@ priv const GATHERED: u64 = 131_072
 /// A visitor has to take this much in the time of one step.
 priv const STEP: u64 = 262_144
 /// One visitor gets this much before it is the turn of the others.
-priv const TURN: u64 = 4_194_304
+const TURN: u64 = 4_194_304
 /// So much of a body that nobody wants is read, so that the connection can go on.
 priv const DRAINED: u64 = 65536
 /// How long an answer has time to arrive before the connection is cut.
@@ -22,7 +22,7 @@ priv const LINGER: u64 = 2000
 /// How long somebody who has only just come may take to say something when the server ends.
 priv const MOMENT: u64 = 1000
 /// So often in a second some of an answer with a speed leaves.
-priv const STEPS: u64 = 10
+const STEPS: u64 = 10
 /// What was asked for is written down at least this often.
 priv const WRITTEN: u64 = 1000
 /// Times are kept at most so much longer.
@@ -48,6 +48,10 @@ enum Phase {
     Draining,
     /// The answer has left, and the visitor has time to read it.
     Lingering,
+    /// An application works on its request, and has not answered yet.
+    Waiting,
+    /// Whatever comes goes to an application, and back.
+    Tunnel,
 }
 
 const R: u8 = 1
@@ -103,6 +107,14 @@ struct Client {
     left: u64 = 0
     /// The request, if its answer takes longer.
     visit: Option<Box<Visit>> = .None
+    /// The request that an application answers.
+    job: u64 = NONE
+    /// The visitor has stopped sending while it waited.
+    is_half: bool = false
+    /// The rest of the answer is in this file without a name, if there is one. -2 if there can be none.
+    spill: i32 = -1
+    /// A part of the answer is lost.
+    is_torn: bool = false
 }
 
 /// Where visitors come in.
@@ -117,6 +129,8 @@ struct Scratch {
     rx: std.bytes.Bytes
     out: std.bytes.Bytes
     visit: Visit = Visit {}
+    /// The head of an application's answer.
+    head: http.Head = http.Head.new()
 }
 
 struct Worker {
@@ -128,6 +142,15 @@ struct Worker {
     logs: Vec<Log>
     clients: Vec<Client> = []
     free: Vec<u64> = []
+    /// Places that become free when all events of this round are handled, because one of them may still mean who was there.
+    freed: Vec<u64> = []
+    freed_ups: Vec<u64> = []
+    ups_of: Upstream
+    lookup: Lookup = Lookup {}
+    jobs: Vec<Job> = []
+    free_jobs: Vec<u64> = []
+    ups: Vec<Up> = []
+    free_ups: Vec<u64> = []
     /// Connections whose next request is here already.
     again: Vec<u64> = []
     now: Moment
@@ -144,8 +167,10 @@ struct Worker {
     spare: Option<Box<Visit>> = .None
 }
 
-priv fn wants(bits: u8) -> std.sys.Interest {
+fn wants(bits: u8) -> std.sys.Interest {
     let interest: std.sys.Interest = std.sys.Interest.empty()
+    // `Poll` takes no empty interest. This one says little, and still tells when the other side is gone.
+    if bits == 0 { return interest.with(.Writable).with(.Edge) }
     if bits & R != 0 { interest = interest.with(.Readable) }
     if bits & W != 0 { interest = interest.with(.Writable) }
     interest
@@ -164,7 +189,7 @@ fn Worker.limit(mut w: Worker, i: u64, time: u64) {
     if due < w.soonest { w.soonest = due }
 }
 
-priv fn limits_of(times: config.Times) -> Limits {
+fn limits_of(times: config.Times) -> Limits {
     Limits { idle: thousandths(times.idle), head: thousandths(times.head), body: thousandths(times.body), send: thousandths(times.send) }
 }
 
@@ -174,7 +199,7 @@ fn thousandths(time: std.time.Duration) -> u32 {
 }
 
 /// Writes down a request that is over, wherever the configuration wants it.
-priv fn note(setup: Setup, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
+fn note(setup: Setup, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
     let settings: view config.Settings = setup.settings_of(visit.area)
     if settings.logs.is_empty() { return }
     visit.now = now
@@ -197,18 +222,20 @@ priv fn note_first(setup: Setup, mut logs: Vec<Log>, mut place: [Visit], now: Mo
 priv fn swap_first(mut place: [Visit], mut visit: Visit) { std.mem.swap(mut place[0], mut visit) }
 
 /// Ends a connection at once. What was still to be sent of an answer is missed.
-fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, sys.Linux } {
+fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     if w.clients[i].fd < 0 { return }
-    let missed = w.clients[i].tx.len() - w.clients[i].gone + (w.clients[i].end - w.clients[i].at)
+    let missed = w.clients[i].waits()
+    w.abandon(i, missed)
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
         end_early(mut place.view_of_mut(), missed)
         note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
     }
     if w.clients[i].file != NONE { w.desk.files.leave(w.clients[i].file) }
+    if w.clients[i].spill >= 0 { let _ = sys.Linux.close(w.clients[i].spill) }
     hang_up(w.clients[i].fd)
     w.clients[i] = Client {}
-    w.free.push(i)
+    w.freed.push(i)
 }
 
 /// Sends as much of an answer as may leave now. What follows happens when all of it has left.
@@ -233,10 +260,11 @@ fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
             sent = send(w.clients[i].fd, w.clients[i].tx.view_of()[from..to], b"")
         } else {
             let length = if filed < most { filed } else { most }
-            sent = send_part(w.clients[i].fd, w.desk.files.all[w.clients[i].file].descriptor, w.clients[i].at, length)
+            let descriptor = if w.clients[i].spill >= 0 { w.clients[i].spill } else { w.desk.files.all[w.clients[i].file].descriptor }
+            sent = send_part(w.clients[i].fd, descriptor, w.clients[i].at, length)
         }
         if sent == BLOCKED {
-            w.watch(i, W)
+            w.wait_to_send(i)
             return
         }
         // A file that has become shorter ends too: the visitor sees that something is missing.
@@ -255,13 +283,24 @@ fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
         }
         turn += took
         if turn >= TURN {
-            w.watch(i, W)
+            w.wait_to_send(i)
             return
         }
     }
     w.clients[i].tx = std.bytes.Bytes.new()
     w.clients[i].gone = 0
-    w.over(i)
+    if w.clients[i].job == NONE {
+        w.over(i)
+        return
+    }
+    // The file can be written from its start again.
+    w.clients[i].at = 0
+    w.clients[i].end = 0
+    w.has_passed(i)
+}
+
+priv fn Worker.wait_to_send(mut w: Worker, i: u64) needs { std.sys.Poll } {
+    if w.clients[i].job == NONE { w.watch(i, W) } else { w.tend(w.clients[i].job) }
 }
 
 /// Waits until more of an answer with a speed may leave.
@@ -276,12 +315,17 @@ priv fn Worker.pause(mut w: Worker, i: u64) needs { std.sys.Poll } {
 }
 
 /// An answer has left. The connection waits for its next request, or ends.
-priv fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
         note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
         // The next long answer can use its memory.
         w.spare = .Some(move place)
+    }
+    w.end_job(i)
+    if w.clients[i].spill != -1 {
+        if w.clients[i].spill >= 0 { let _ = sys.Linux.close(w.clients[i].spill) }
+        w.clients[i].spill = -1
     }
     if w.clients[i].file != NONE {
         w.desk.files.leave(w.clients[i].file)
@@ -399,13 +443,16 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         let given = give(w.setup, mut w.desk, mut s.visit, move first, mut s.out)
         is_open = true
         w.clients[i].is_partial = false
-        let speed: u64 = 0
-        let speed_after: u64 = 0
-        {
-            let settings: view config.Settings = w.setup.settings_of(s.visit.area)
-            w.clients[i].limits = limits_of(settings.times)
-            speed = settings.speed
-            speed_after = settings.speed_after
+        w.clients[i].limits = limits_of(w.setup.settings_of(s.visit.area).times)
+        if given is .Forward { area, is_other } {
+            at += s.visit.head.used
+            s.out.truncate(s.visit.starts_at)
+            if !w.pass(i, s.out.view_of(), b"") {
+                w.close(i)
+                return
+            }
+            w.hand_over(i, area, is_other, mut s, at)
+            return
         }
         if refused > 0 {
             // Nobody knows where the next request would start.
@@ -418,45 +465,13 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
             if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving { w.clients[i].is_last = true }
         }
         if w.clients[i].lingers { w.clients[i].is_last = true }
-        s.visit.ending = if w.clients[i].is_last { .Closes } else { .Stays }
         if given is .Drop {
             s.out.truncate(s.visit.starts_at)
             w.clients[i].is_last = true
             w.clients[i].lingers = false
             break
         }
-        if w.clients[i].is_last {
-            s.out.push_bytes(b"connection: close\r\n\r\n")
-        } else if refused == 0 && !s.visit.head.is_http11 {
-            s.out.push_bytes(b"connection: keep-alive\r\n\r\n")
-        } else {
-            s.out.push_bytes(b"\r\n")
-        }
-        s.visit.sent_head = s.out.len() - s.visit.starts_at
-        let is_long = false
-        match given {
-            .Text(text) => { s.out.push_bytes(text.view_of()) }
-            .Part { file, from, to } => {
-                if w.desk.files.all[file].is_held {
-                    s.out.push_bytes(w.desk.files.all[file].bytes.view_of()[from..to])
-                } else {
-                    w.desk.files.keep(file)
-                    w.clients[i].file = file
-                    w.clients[i].at = from
-                    w.clients[i].end = to
-                    is_long = true
-                }
-            }
-            _ => ()
-        }
-        s.visit.sent = s.out.len() - s.visit.starts_at + (w.clients[i].end - w.clients[i].at)
-        if speed > 0 {
-            let step = speed / STEPS + (if speed % STEPS > 0 { 1 } else { 0 })
-            // What was there before this answer has no speed of its own.
-            let open = speed_after.saturating_add(step).saturating_add(s.visit.starts_at + s.visit.sent_head)
-            w.clients[i].pace = Pace { step, open }
-            is_long = true
-        }
+        let is_long = w.finish(i, move given, refused > 0, mut s)
         if is_long || w.clients[i].left > 0 { break }
     }
     if at < s.rx.len() {
@@ -468,6 +483,49 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
     }
     w.clients[i].phase = .Sending
     w.push(i, mut s)
+}
+
+/// Ends the head in `s.out`, and adds the body. True if the rest of it is not there, or may not leave at once.
+fn Worker.finish(mut w: Worker, i: u64, move given: Given, is_unread: bool, mut s: Scratch) -> bool {
+    s.visit.ending = if w.clients[i].is_last { .Closes } else { .Stays }
+    if w.clients[i].is_last {
+        s.out.push_bytes(b"connection: close\r\n\r\n")
+    } else if !is_unread && !s.visit.head.is_http11 {
+        s.out.push_bytes(b"connection: keep-alive\r\n\r\n")
+    } else {
+        s.out.push_bytes(b"\r\n")
+    }
+    s.visit.sent_head = s.out.len() - s.visit.starts_at
+    let is_long = false
+    match move given {
+        .Text(text) => { s.out.push_bytes(text.view_of()) }
+        .Part { file, from, to } => {
+            if w.desk.files.all[file].is_held {
+                s.out.push_bytes(w.desk.files.all[file].bytes.view_of()[from..to])
+            } else {
+                w.desk.files.keep(file)
+                w.clients[i].file = file
+                w.clients[i].at = from
+                w.clients[i].end = to
+                is_long = true
+            }
+        }
+        _ => ()
+    }
+    s.visit.sent = s.out.len() - s.visit.starts_at + (w.clients[i].end - w.clients[i].at)
+    let settings: view config.Settings = w.setup.settings_of(s.visit.area)
+    if settings.speed > 0 {
+        // What was there before this answer has no speed of its own.
+        w.clients[i].pace = pace_for(settings.speed, settings.speed_after, s.visit.starts_at + s.visit.sent_head)
+        is_long = true
+    }
+    is_long
+}
+
+/// `before` bytes leave without a speed.
+fn pace_for(speed: u64, after: u64, before: u64) -> Pace {
+    let step = speed / STEPS + (if speed % STEPS > 0 { 1 } else { 0 })
+    Pace { step, open: after.saturating_add(step).saturating_add(before) }
 }
 
 /// The start of a head is here, and the rest has to come soon.
@@ -502,11 +560,12 @@ priv fn Worker.skip_body(mut w: Worker, i: u64, head: http.Head, here: [u8]) -> 
 }
 
 /// Sends the answers in `s.out`, and keeps what the socket does not take.
-priv fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     let time = w.clients[i].limits.send.to_u64()
     w.limit(i, time)
     let took: u64 = 0
-    if w.clients[i].pace.step == 0 && !s.out.is_empty() {
+    // Answers to earlier requests may still wait.
+    if w.clients[i].pace.step == 0 && !s.out.is_empty() && w.clients[i].tx.is_empty() {
         let filed = w.clients[i].end - w.clients[i].at
         if filed > 0 && w.fill_up(i, filed, mut s.out) { filed = w.clients[i].end - w.clients[i].at }
         let sent = send(w.clients[i].fd, s.out.view_of(), b"")
@@ -591,9 +650,21 @@ priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net,
 
 priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     if i >= w.clients.len() { return }
+    let j = w.clients[i].job
+    if j != NONE {
+        if event.writable && w.clients[i].interest & W != 0 { w.go_on(i) }
+        if w.clients[i].job != j { return }
+        if event.readable && w.clients[i].interest & R != 0 {
+            w.hear(i, mut s)
+        } else if event.hangup || event.error {
+            w.close(i)
+        }
+        return
+    }
     match w.clients[i].phase {
-        .Free => ()
-        .Idle => { if event.readable { w.take_in(i, mut s) } }
+        .Free | .Waiting | .Tunnel => ()
+        // One whose next request is here already gets its turn after this round.
+        .Idle => { if event.readable && (w.clients[i].is_partial || w.clients[i].rx.is_empty()) { w.take_in(i, mut s) } }
         .Sending => { if event.writable || event.hangup || event.error { w.go_on(i) } }
         // It is told only when the visitor has left altogether.
         .Paused => { if event.hangup || event.error { w.close(i) } }
@@ -639,7 +710,7 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
 }
 
 /// Does something about everybody who has taken too long, and finds out who is next.
-priv fn Worker.look_around(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     w.soonest = 0xffff_ffff_ffff_ffff
     for i in 0..w.clients.len() {
         if w.clients[i].phase == .Free { continue }
@@ -653,10 +724,13 @@ priv fn Worker.look_around(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.s
             let time = w.clients[i].limits.send.to_u64()
             w.limit(i, time)
             w.go_on(i)
+        } else if w.clients[i].job != NONE {
+            w.is_late(i, mut s)
         } else {
             w.close(i)
         }
     }
+    w.look_at_ups(mut s)
 }
 
 /// Nobody else comes in, and whoever has an answer leaves.
@@ -705,7 +779,8 @@ priv fn Worker.write_logs(mut w: Worker) needs { sys.Linux } {
 
 /// Answers visitors until the keeper says that it is enough.
 fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.sys.IoError } {
-    let w = Worker { setup, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
+    let ups_of = Upstream.new(setup.config)
+    let w = Worker { setup, ups_of, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
     // All workers of a configuration begin with the same keys, and would count the same numbers for requests out of them.
     w.setup.first = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
     w.setup.second = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
@@ -724,8 +799,12 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         w.now = look(w.now)
         for event in events {
             let id = event.token.raw
-            if id < DOORS {
+            if id < UPS {
                 w.on_client(id, event, mut s)
+            } else if id < DOORS {
+                w.on_up(id - UPS, event, mut s)
+            } else if id == LOOKUP {
+                w.hear_names(mut s)
             } else if id == LINE {
                 if !w.listen() {
                     w.write_logs()
@@ -743,7 +822,10 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             w.clients[i].rx = std.bytes.Bytes.new()
             w.answer_all(i, mut s)
         }
-        if w.now.steady >= w.soonest { w.look_around() }
+        w.look_up()
+        if w.now.steady >= w.soonest { w.look_around(mut s) }
+        while !w.freed.is_empty() { w.free.push(w.freed.pop() ?? NONE) }
+        while !w.freed_ups.is_empty() { w.free_ups.push(w.freed_ups.pop() ?? NONE) }
         if w.now.steady >= w.tidied + 1000 {
             w.tidied = w.now.steady
             w.desk.files.tidy(w.now.steady)
@@ -753,7 +835,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             write_all(2, w.desk.said.waiting.view_of())
             w.desk.said.waiting.clear()
         }
-        if w.is_leaving && w.free.len() == w.clients.len() {
+        if w.is_leaving && w.free.len() == w.clients.len() && w.free_jobs.len() == w.jobs.len() {
             w.write_logs()
             return
         }

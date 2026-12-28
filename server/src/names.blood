@@ -1,0 +1,109 @@
+/// Finds out where applications are that have a name. The system's answer may take long, so another process waits for it.
+namespace bloodgate
+
+/// Token of `epoll` for that process.
+const LOOKUP: u64 = 0xffff_ffff_fffe
+/// Names are looked up again after this, so that an application may move.
+priv const LOOKED_UP: u64 = 10_000
+
+struct Lookup {
+    /// Where the process says what it has found, or -1 if there is none.
+    line: i32 = -1
+    since: u64 = 0
+}
+
+/// Notes what a line of that process says: the number of a name, and its addresses. A name without an address keeps those it had.
+fn Upstream.learn(mut all: Upstream, line: str) {
+    let words = std.text.split(line, " ")
+    let number: Option<u64> = try std.num.parse_u64(words[0])
+    let .Some(name) = number else { return }
+    if name >= all.names.len() { return }
+    let found: Vec<std.sys.IpAddr> = []
+    for word in words[1..] {
+        let one: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(word)
+        if one is .Some(address) { found.push(address) }
+    }
+    all.names[name].is_known = true
+    if !found.is_empty() { all.names[name].found = move found }
+}
+
+/// What such a process does.
+priv fn find_all(names: Vec<Named>, line: i32) needs { sys.Linux } {
+    for number in 0..names.len() {
+        let text = std.bytes.Bytes.new()
+        text.push_u64(number)
+        for address in sys.addresses_of(names[number].name) {
+            text.push_byte(' ')
+            push_ip(address, mut text)
+        }
+        let _ = sys.Linux.write(line, text.view_of()) ?? 0
+    }
+}
+
+/// Starts to look up all names if it is time for that.
+fn Worker.look_up(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+    if w.ups_of.names.is_empty() || w.lookup.line >= 0 { return }
+    if !w.ups_of.is_new && w.now.steady < w.lookup.since + LOOKED_UP {
+        if w.lookup.since + LOOKED_UP < w.soonest { w.soonest = w.lookup.since + LOOKED_UP }
+        return
+    }
+    w.ups_of.is_new = false
+    w.lookup.since = w.now.steady
+    let (own, other) = (-1i32, -1i32)
+    let _ = sys.Linux.line(mut own, mut other) catch { std.os.Errno { .. } => { return } }
+    let process = sys.Linux.fork() catch { std.os.Errno { .. } => -1 }
+    if process == 0 {
+        // No connection may stay open because of this process.
+        let _ = sys.Linux.only(other) ?? 0
+        find_all(w.ups_of.names, other)
+        let _ = sys.Linux.leave(0)
+    }
+    let _ = sys.Linux.close(other)
+    w.lookup.line = own
+    if process < 0 || (try std.sys.Poll.register(mut w.poll, own, std.sys.Token { raw: LOOKUP }, wants(R))) is .Err(_) {
+        let _ = sys.Linux.close(own)
+        w.lookup.line = -1
+    }
+}
+
+/// Hears what has been found, and goes on with the requests that wait for it.
+fn Worker.hear_names(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    while w.lookup.line >= 0 {
+        s.rx.clear()
+        let came = receive(w.lookup.line, mut s.rx, CHUNK)
+        if came == BLOCKED { break }
+        if came <= 0 {
+            hang_up(w.lookup.line)
+            w.lookup.line = -1
+            let status: i32 = 0
+            let _ = sys.Linux.ended(mut status) ?? 0
+            // Whatever it did not say is as good as unknown.
+            for number in 0..w.ups_of.names.len() { if !w.ups_of.is_new { w.ups_of.names[number].is_known = true } }
+            break
+        }
+        w.ups_of.learn(std.text.from_utf8_lossy(s.rx.view_of().to_vec()))
+    }
+    for j in 0..w.jobs.len() { if w.jobs[j].is_nameless { w.dial(j, mut s) } }
+}
+
+/// Whether nobody knows yet where this member is.
+fn Upstream.is_unknown(all: Upstream, party: u64, member: u64) -> bool {
+    match all.parties[party].members[member].place {
+        .Named(name, _) => !all.names[name].is_known
+        _ => false
+    }
+}
+
+test "names keep their addresses if nobody finds them any more" {
+    let all = Upstream.new(config.Config {})
+    let _ = all.other("app.test:80")
+    let _ = all.other("other.test:80")
+    assert all.is_new && all.is_unknown(0, 0)
+    all.learn("0 127.0.0.1 ::1")
+    assert !all.is_unknown(0, 0) && all.is_unknown(1, 0)
+    assert all.addresses(0, 0) == 2
+    all.learn("0")
+    all.learn("7 127.0.0.1")
+    all.learn("x")
+    assert all.addresses(0, 0) == 2 && all.names[0].found[0] == .V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]))
+}

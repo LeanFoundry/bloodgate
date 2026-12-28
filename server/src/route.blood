@@ -562,7 +562,8 @@ priv fn say(setup: Setup, mut visit: Visit, respond: config.Respond) -> Next nee
     } else if respond.status >= 300 {
         return .Refuse(respond.status)
     }
-    .Say(respond.status, kind, text)
+    // The page for an error does not make it a success.
+    .Say(visit.page_status ?? respond.status, kind, text)
 }
 
 /// What is answered instead of a plain error. Nothing if there is no page for it, or if the page itself has failed.

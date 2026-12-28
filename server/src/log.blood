@@ -41,6 +41,18 @@ fn folder_of(path: str) -> str {
 /// What the system says about one of its errors.
 fn said_by_system(code: i32) -> str { std.os.Errno.message(std.os.Errno { code }) }
 
+/// What the log says when nothing can wait in a folder. `name` is the user that would write there.
+fn no_waiting(place: str, code: i32, name: str) -> str {
+    let why = "${said_by_system(code)} (os error $code)"
+    let more = ""
+    if code == std.os.ENOSPC { why = "less than a tenth of the disk is free" }
+    if code == std.os.EACCES {
+        why = "the user $name may not write there"
+        more = "Let it with: chown $name $place. "
+    }
+    "Nothing can wait in $place for a slow visitor: $why. Applications wait instead. ${more}Another folder: temporary-files FOLDER"
+}
+
 /// Adds the line for a request that is over.
 fn Log.add(mut log: Log, setup: Setup, mut visit: Visit) needs { std.sys.Fs, sys.Linux } {
     for piece in setup.config.formats[log.format].1.pieces {

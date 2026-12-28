@@ -6,6 +6,11 @@ priv fn add(mut all: Vec<str>, what: str, title: str) {
     if !all.contains(line) { all.push(line) }
 }
 
+priv fn miss_of(app: config.App, mut all: Vec<str>, title: str) {
+    if app.tls { add(mut all, "HTTPS to an application", title) }
+    if app.is_grpc { add(mut all, "gRPC", title) }
+}
+
 /// Everything that is missing, with the block that wants it.
 fn missing(model: config.Config) -> Vec<str> {
     let all: Vec<str> = []
@@ -13,15 +18,21 @@ fn missing(model: config.Config) -> Vec<str> {
         if listener.tls { add(mut all, "TLS for visitors, at ${listener.address.written()}", "") }
         if listener.proxy { add(mut all, "the PROXY protocol, at ${listener.address.written()}", "") }
     }
+    if !model.dns.is_empty() { add(mut all, "dns", "") }
+    for group in model.groups {
+        if group.check.is_some() { add(mut all, "check", group.name) }
+        if group.queue.is_some() { add(mut all, "queue", group.name) }
+        if group.sticky.is_some() { add(mut all, "sticky", group.name) }
+    }
     for area in model.areas {
         let settings: view config.Settings = model.settings[area.settings]
         if settings.login.is_some() { add(mut all, "login", area.title) }
         if settings.ask.is_some() { add(mut all, "ask", area.title) }
         if !settings.limits.is_empty() { add(mut all, "limit", area.title) }
+        if !settings.replace.is_empty() { add(mut all, "replace", area.title) }
         if !settings.copies.is_empty() { add(mut all, "copy", area.title) }
-        let is_app = area.answer is .App(_)
-        if settings.tries is .Some(tries) && tries.1 is .Answer(answer) && answer is .App(_) { is_app = true }
-        if is_app { add(mut all, "app", area.title) }
+        if area.answer is .App(app) { miss_of(app, mut all, area.title) }
+        if settings.tries is .Some(tries) && tries.1 is .Answer(answer) && answer is .App(app) { miss_of(app, mut all, area.title) }
         if area.answer is .Metrics(_) { add(mut all, "metrics", area.title) }
     }
     all

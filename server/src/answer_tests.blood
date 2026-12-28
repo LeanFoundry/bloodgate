@@ -193,6 +193,10 @@ test "an application is asked for what the visitor wants, as this server knows i
     app-header X-Path {path}
     app-header -Accept
 }
+/odd/* {
+    app 10.0.0.1:81
+    app-underscore on
+}
 /old/* {
     rewrite ^/old/(.*)$ /fresh/{1}
     app 10.0.0.1:81
@@ -205,6 +209,8 @@ test "an application is asked for what the visitor wants, as this server knows i
         assert asked == "POST /new/a%20b?c HTTP/1.1|Host: a.test|content-length: 10|$usual"
         asked = asker.forward(get("/whole/a?c", more), .Chunked)
         assert asked.starts_with("GET /onea?c HTTP/1.1|transfer-encoding: chunked|") && asked.contains("|Host: x.test|") && asked.contains("|X-Path: /whole/a|") && !asked.contains("Accept")
+        asked = asker.forward(get("/odd/", "X_Odd: 2\r\nX_Forwarded.For: 9.9.9.9\r\n"), .AsIs)
+        assert asked == "GET /odd/ HTTP/1.1|Host: a.test|X_Odd: 2|$usual"
         asked = asker.forward(get("/old/a%3Fb?c", ""), .AsIs)
         assert asked.starts_with("GET /fresh/a%3Fb?c HTTP/1.1|Host: a.test|")
         asked = asker.forward(get("/ws", "Connection: Upgrade\r\nUpgrade: websocket\r\n"), .AsIs)

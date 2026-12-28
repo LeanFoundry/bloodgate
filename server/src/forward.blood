@@ -38,7 +38,7 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         // Programs mix up the names that are odd with those that this server writes.
         if field.ends || field.odd && !settings.underscores { continue }
         let name = visit.head.name(all, number)
-        if ready.replaces(name) || http.same(name, "content-length") { continue }
+        if ready.replaces(name) || http.same(name, "content-length") || field.odd && ready.replaces(usual_name(name).view_of()) { continue }
         push_kept(all, field, mut out)
     }
     match framing {
@@ -53,6 +53,16 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
     out.push_bytes(ready.added.view_of())
     for line in ready.added_filled { visit.push_header(setup, line.0, line.1, mut out) }
     out.push_str("\r\n")
+}
+
+/// The name that many programs take an odd one for.
+priv fn usual_name(name: [u8]) -> std.bytes.Bytes {
+    let usual = std.bytes.Bytes.with_capacity(name.len())
+    for c in name {
+        let small = http.small(c)
+        usual.push_byte(if small >= 'a' && small <= 'z' || small >= '0' && small <= '9' { small } else { '-' })
+    }
+    usual
 }
 
 /// The number of the line that names another protocol, if the request may change to one.

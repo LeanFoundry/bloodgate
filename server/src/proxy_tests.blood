@@ -1,0 +1,183 @@
+/// The server between visitors and an application that the test plays.
+namespace bloodgate
+
+priv const SHORT_ANSWER: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+priv const PIECE: u64 = 100_000
+
+/// What the application says to a path. It gets how many requests came with this connection, and the whole request.
+priv fn said_to(path: str, count: u64, request: str) -> str {
+    match path {
+        "/count" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: x\r\nServer: app\r\n\r\n$count"
+        "/chunks" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x\r\n\r\n5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nx: y\r\n\r\n"
+        "/until-close" => "HTTP/1.1 200 OK\r\n\r\nto the end"
+        "/hint" => "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n$SHORT_ANSWER"
+        "/bad" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nok"
+        "/cut" => "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf"
+        "/large" => {
+            let all = "HTTP/1.1 200 OK\r\nContent-Length: ${20 * PIECE}\r\n\r\n"
+            for piece in 0..20 { for _ in 0..PIECE / 10 { all.push("${piece % 10}123456789") } }
+            all
+        }
+        "/upgrade" => "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
+        "/head" => {
+            let lines = request[0..request.len()]
+            "HTTP/1.1 200 OK\r\nContent-Length: ${lines.len()}\r\n\r\n$lines"
+        }
+        _ => SHORT_ANSWER
+    }
+}
+
+/// Whether all of a request is here. It has a length, chunks, or no body.
+priv fn is_all(request: str) -> bool {
+    let .Ok(parts) = (try request.split_once("\r\n\r\n")) else { return false }
+    let (body, lower) = (parts.after.clone(), parts.before.ascii_lower_str())
+    if lower.contains("transfer-encoding: chunked") { return body.ends_with("0\r\n\r\n") }
+    for line in lower.lines() {
+        if line.starts_with("content-length: ") { return body.len() >= (std.num.parse_u64(line[16..line.len()]) ?? 0) }
+    }
+    true
+}
+
+/// Plays the application at a local socket, each connection in a process of its own, until the test ends it.
+priv fn play(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    while true {
+        match (try std.sys.Unix.accept(door)) {
+            .Ok(connection) => {
+                if (sys.Linux.fork() ?? -1) == 0 {
+                    play_one(connection)
+                    let _ = sys.Linux.leave(0)
+                }
+                std.sys.Net.close_quiet(move connection)
+            }
+            .Err(_) => { break }
+        }
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Answers the requests of one connection until one of them ends it.
+priv fn play_one(connection: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let count: u64 = 0
+    while true {
+        let all = std.bytes.Bytes.new()
+        while !is_all(std.text.from_utf8_lossy(all.view_of().to_vec())) {
+            if (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) == 0 { return }
+        }
+        count += 1
+        let request = std.text.from_utf8_lossy(all.into_vec())
+        let path = request.split(" ")[1].clone()
+        if path == "/nothing" { return }
+        if path == "/late" { std.sys.Clock.sleep(std.time.Duration { ns: 3_000_000_000 }) }
+        std.sys.Net.send(connection, std.bytes.of_str(said_to(path, count, request))) ?? ()
+        if path == "/until-close" || path == "/cut" { return }
+        while path == "/upgrade" {
+            let more = std.bytes.Bytes.new()
+            if (std.sys.Net.recv_upto(connection, mut more, 65536) ?? 0) == 0 { return }
+            std.sys.Net.send(connection, more.view_of()) ?? ()
+        }
+    }
+}
+
+priv fn asks(line: str) -> str { "$line HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n" }
+
+/// The body of an answer.
+priv fn body_of(answer: str) -> str {
+    let .Ok(parts) = (try answer.split_once("\r\n\r\n")) else { return "no answer: $answer" }
+    parts.after.clone()
+}
+
+/// A tunnel passes on whatever comes, in both directions.
+priv fn echoes(door: str) -> bool needs { sys.Linux, std.sys.Unix, std.sys.Net } {
+    let tunnel = std.sys.Unix.connect(door) catch { std.sys.IoError { path } => {
+        announce("no way to $path")
+        return false
+    } }
+    let heard = std.bytes.Bytes.new()
+    let is_open = true
+    std.sys.Net.send(tunnel, b"GET /upgrade HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\nfirst") ?? ()
+    while is_open && !std.text.from_utf8_lossy(heard.view_of().to_vec()).ends_with("\r\n\r\nfirst") {
+        is_open = (std.sys.Net.recv_upto(tunnel, mut heard, 65536) ?? 0) > 0
+    }
+    let is_right = std.text.from_utf8_lossy(heard.view_of().to_vec()).starts_with("HTTP/1.1 101 ")
+    heard.clear()
+    std.sys.Net.send(tunnel, b"second") ?? ()
+    while is_open && heard.len() < 6 { is_open = (std.sys.Net.recv_upto(tunnel, mut heard, 65536) ?? 0) > 0 }
+    std.sys.Net.close_quiet(move tunnel)
+    is_right && heard.view_of().eq(b"second")
+}
+
+test "an application answers visitors through the server" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-proxy"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        let lines = " errors 502 504 /error.html\n errors-from-app off\n timeout answer 500ms\n app unix:$place/app\n /error.html respond 200 \"own page\"\n /two/* app unix:$place/none, unix:$place/app\n /none/* app unix:$place/none\n /small/* {\n upload 10\n app unix:$place/app/\n }\n"
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://a.test {\n listen unix:$door\n log requests \"{status} {uri}\"\n$lines}\n")?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let get: fn(str) -> str = { path => "${asks("GET $path")}\r\n" }
+
+        let first = comes(door, get("/count"), "200 OK")
+        expect(first.ends_with("\r\n\r\n1") && !first.ascii_lower_str().contains("keep-alive"), "the first: $first")?
+        // The connection to the application stays open for the next visitor.
+        let second = talk(door, get("/count"))
+        expect(second.ends_with("\r\n\r\n2"), "the same connection: $second")?
+        let row = talk(door, "GET /count HTTP/1.1\r\nHost: a.test\r\n\r\n${get("/count")}")
+        expect(row.contains("\r\n\r\n3HTTP/1.1 200") && row.ends_with("4"), "two in a row: $row")?
+
+        let head = body_of(talk(door, "${asks("GET /head")}X-Forwarded-For: 1.2.3.4\r\nX-Own: a\r\nUpgrade: b\r\n\r\n")).ascii_lower_str()
+        expect(head.contains("x-own: a\r\n") && head.contains("x-forwarded-for: 1.2.3.4, 0.0.0.0\r\n") && !head.contains("upgrade"), "what the application gets: $head")?
+        let sent = body_of(talk(door, "${asks("POST /head")}Content-Length: 5\r\n\r\nhello"))
+        expect(sent.ends_with("\r\n\r\nhello"), "a body: $sent")?
+        let parts = body_of(talk(door, "${asks("POST /head")}Transfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n"))
+        expect(parts.contains("content-length: 5\r\n") && parts.ends_with("\r\n\r\nhello"), "a body in chunks: $parts")?
+
+        let chunks = talk(door, get("/chunks"))
+        expect(chunks.contains("chunked") && chunks.contains("hello") && chunks.ends_with("0\r\n\r\n"), "chunks: $chunks")?
+        let old = talk(door, "GET /chunks HTTP/1.0\r\nHost: a.test\r\n\r\n")
+        expect(old.ends_with("\r\n\r\nhello world") && !old.contains("chunked"), "an old visitor: $old")?
+        expect(talk(door, get("/until-close")).contains("to the end"), "until the end")?
+        expect(talk(door, "GET /hint HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 103 Early Hints\r\n"), "a hint")?
+        let large = body_of(talk(door, get("/large")))
+        expect(large.len() == 20 * PIECE && large.starts_with("0123456789012") && large.ends_with("9123456789"), "a large answer")?
+        let silent = talk(door, "${asks("HEAD /large")}\r\n")
+        expect(silent.starts_with("HTTP/1.1 200") && silent.ends_with("\r\n\r\n") && silent.contains("2000000"), "only a head")?
+
+        // An answer that breaks the rules, none at all, and one that comes too late.
+        for (path, status) in [("/bad", "502"), ("/nothing", "502"), ("/none/x", "502"), ("/late", "504")] {
+            let got = talk(door, get(path))
+            expect(got.starts_with("HTTP/1.1 $status ") && got.ends_with("own page"), "$path: $got")?
+        }
+        // Nobody may take half an answer for a whole one.
+        expect(talk(door, get("/cut")).ends_with("half"), "a cut answer")?
+        for _ in 0..4 { expect(talk(door, get("/two/x")).ends_with("ok"), "one of two is gone")? }
+        expect(talk(door, "${asks("POST /small/x")}Content-Length: 11\r\n\r\n12345678901").starts_with("HTTP/1.1 413 "), "too large")?
+        let grown = talk(door, "${asks("POST /small/x")}Transfer-Encoding: chunked\r\n\r\nb\r\n12345678901\r\n0\r\n\r\n")
+        expect(grown.starts_with("HTTP/1.1 413 "), "too large in chunks: $grown")?
+        expect(talk(door, "${asks("POST /x")}Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").starts_with("HTTP/1.1 400 "), "two lengths")?
+
+        expect(echoes(door), "a tunnel")?
+        // After all that it is still the first worker that answers.
+        expect(talk(door, get("/x")).ends_with("ok"), "it goes on")?
+        let told = ""
+        for _ in 0..100 {
+            told = std.sys.Fs.read_text("$place/requests") ?? ""
+            if told.contains("504 /late") { break }
+            wait_a_moment()
+        }
+        expect(told.contains("502 /bad") && told.contains("504 /late"), "the log: $told")?
+    }
+}

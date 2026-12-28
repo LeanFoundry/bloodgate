@@ -147,6 +147,8 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
         announce("a worker cannot become the user that it should be, so it ends")
     } else if (std.mem.take(mut k.setup)) is .Some(held) {
         let setup = move held
+        // One of the workers says it for all, because the keeper may write everywhere.
+        if place == 0 && setup.no_files() is .Some(line) { announce(line) }
         match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other)) {
             .Ok(_) => { code = 0 }
             .Err(e) => { announce("a worker cannot go on: ${e.kind.message()}") }
