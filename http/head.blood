@@ -366,12 +366,29 @@ priv fn Head.request_line(mut head: Head, b: [u8]) -> bool {
         if b[i] <= ' ' || b[i] >= 0x7f || b[i] == '#' { return false }
     }
     if head.hosts > 1 || head.lengths > 1 || head.is_http11 && head.hosts == 0 { return false }
+    if head.host is .Some(line) && !is_host(head.value(b, line)) { return false }
     if !head.short_target(b) { return false }
     head.keeps_alive = !head.closes && (head.is_http11 || head.keeps)
     head.body = if head.is_chunked { .Chunked } else { .Length(head.length) }
-    if !head.wants_upgrade || !head.is_http11 { head.upgrade = .None }
+    // With h2c an application would take further requests that nobody here sees.
+    if !head.wants_upgrade || !head.is_http11 || head.upgrade is .Some(line) && has_h2c(head.value(b, line)) { head.upgrade = .None }
     head.expects = head.expects && head.is_http11
     true
+}
+
+/// Whether this can be a name or an address, perhaps with a port. It becomes a part of links.
+priv fn is_host(host: [u8]) -> bool {
+    for c in host {
+        if !(c >= 'a' && c <= 'z' || c >= '-' && c <= '9' && c != '/' || c >= 'A' && c <= 'Z' || c == ':' || c == '_' || c == '[' || c == ']') { return false }
+    }
+    !host.is_empty()
+}
+
+priv fn has_h2c(names: [u8]) -> bool {
+    for from in 0..names.len().saturating_sub(2) {
+        if small(names[from]) == 'h' && names[from + 1] == '2' && small(names[from + 2]) == 'c' { return true }
+    }
+    false
 }
 
 /// A proxy can be asked with a whole address, whose host has to be the one in `Host`. Only its path and query are kept.

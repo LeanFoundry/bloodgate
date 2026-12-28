@@ -125,6 +125,7 @@ test "a head says what belongs to its body" {
     assert request_framing("Transfer-Encoding: Chunked\r\n") == "Chunked false false"
     assert request_framing("Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n") == "Length(0) false true"
     assert request_framing("Upgrade: websocket\r\n") == "Length(0) false false"
+    for bad in ["h2c", "H2C", "websocket, h2c"] { assert request_framing("Connection: upgrade\r\nUpgrade: $bad\r\n") == "Length(0) false false" }
     for bad in ["gzip, chunked", "chunked, chunked", "identity", "", "chunked\r\nTransfer-Encoding: chunked", " chunked;x"] {
         assert request_framing("Transfer-Encoding: $bad\r\n") == "bad"
     }
@@ -146,6 +147,13 @@ test "whole addresses are read" {
     assert read("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").is_some()
     for bad in ["GET *", "GET http://b/x", "GET ftp://a/x", "GET http://a", "GET a", "CONNECT a:443", "GET //a/x#"] {
         assert read("$bad HTTP/1.1\r\nHost: a\r\n\r\n").is_none()
+    }
+}
+
+test "a host is a name or an address, perhaps with a port" {
+    for good in ["a", "A-b_c.example:80", "127.0.0.1", "[::1]:8080", "xn--a", "a.example."] { assert read("GET / HTTP/1.1\r\nHost: $good\r\n\r\n").is_some() }
+    for bad in ["", "a/b", "a b", "a?b", "a#b", "me@a", "a\\b", "a\"b", "a<b", "a,b", "\u{e9}"] {
+        assert read("GET / HTTP/1.1\r\nHost: $bad\r\n\r\n").is_none()
     }
 }
 
