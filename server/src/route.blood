@@ -339,7 +339,8 @@ fn links_from(setup: Setup, mut visit: Visit, area: u64) -> std.bytes.Bytes need
 priv fn allowed(setup: Setup, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
     let settings = setup.settings_of(visit.area)
     if settings.internal && !visit.is_inside { return .Some(.Refuse(404)) }
-    if !visit.is_page {
+    let is_signed = settings.signed is .Some(rule) && !rule.lets_pass
+    if is_signed && !visit.is_page {
         match visit.signed_as(setup) {
             .None | .Some(.Good) => ()
             .Some(.Over) => { return .Some(.Refuse(410)) }

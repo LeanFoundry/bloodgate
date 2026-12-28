@@ -599,6 +599,8 @@ pub struct Signed {
     /// What has to be signed.
     pub of: Text
     pub is_md5: bool
+    /// Everybody comes in, and the configuration asks for the value `signed` itself.
+    pub lets_pass: bool
 }
 
 /// A text in answers that another one takes the place of. Small and capital letters are the same.

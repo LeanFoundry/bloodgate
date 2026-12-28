@@ -563,3 +563,10 @@ test "says what happens to a request" {
     } }
     assert why == "No site has the name b.test. Visitors get 421."
 }
+
+test "a link with a signature may let everybody pass" {
+    let config = good("http://a.test {\n /strict/* { signed {query.s} of \"{path} key\" md5; respond 200 }\n /told/* { signed {query.s} of \"{path} key\" md5 pass; respond 200 }\n}")?
+    let lets_pass: fn(Settings) -> Option<bool> = { settings => match settings.signed { .Some(rule) => .Some(rule.lets_pass), .None => .None } }
+    assert lets_pass(settings_at(config, 0, "/strict/a")) == .Some(false)
+    assert lets_pass(settings_at(config, 0, "/told/a")) == .Some(true)
+}

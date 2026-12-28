@@ -445,13 +445,14 @@ priv fn Loader.signed(mut loader: Loader, line: Line, mut settings: Settings) {
         loader.needs(line, .None, what)
         return
     }
-    let signed = Signed { signature, of: loader.text(words[at + 1]), is_md5: false }
+    let signed = Signed { signature, of: loader.text(words[at + 1]), is_md5: false, lets_pass: false }
     for word in words_from(words, at + 2) {
         match word.text {
             "md5" => { signed.is_md5 = true }
             "sha256" => { signed.is_md5 = false }
+            "pass" => { signed.lets_pass = true }
             _ => {
-                loader.needs(line, .Some(word.clone()), "nothing more, or one of sha256 and md5")
+                loader.needs(line, .Some(word.clone()), "nothing more, or one of sha256, md5 and pass")
                 return
             }
         }
