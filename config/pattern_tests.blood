@@ -1,5 +1,7 @@
 namespace config
 
+priv struct NoMatch {}
+
 test "matches what nginx would" {
     assert Engine.new("^/a/(.+)$$")?.is_match("/a/b/c")
     // Looks ahead, which the fast engine does not do.
@@ -22,4 +24,33 @@ test "finds the names of groups" {
     let found = group_names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)")
     assert found.0 == [(2, "host"), (3, "b")]
     assert found.1 == 3
+}
+
+test "says where each group matched, with both engines" {
+    let fast = Engine.new("/(a+)(b)?/(?P<rest>.*)")?
+    assert fast is .Fast(_)
+    let .Some(found) = fast.groups("x/aa/end") else { fail NoMatch {} }
+    assert found.len() == 4
+    assert found[0] is .Some(all) && all.lo == 1 && all.hi == 8
+    assert found[1] is .Some(first) && first.lo == 2 && first.hi == 4
+    assert found[2] is .None
+    assert found[3] is .Some(rest) && rest.lo == 5 && rest.hi == 8
+    assert fast.groups("nothing") is .None
+
+    let full = Engine.new("^/(?!api/)(.+)/(x)?$$")?
+    assert full is .Full(_)
+    let .Some(found) = full.groups("/shop/") else { fail NoMatch {} }
+    assert found.len() == 3
+    assert found[1] is .Some(name) && name.lo == 1 && name.hi == 5
+    assert found[2] is .None
+}
+
+test "a byte that is no letter in any alphabet keeps no pattern from matching" {
+    let odd: [u8; 5] = [47, 97, 47, 233, 98]
+    for text in ["^/a/(.+)$$", "^/a/(?!x)(.+)$$"] {
+        let engine = Engine.new(text)?
+        assert engine.is_match(odd)
+        let .Some(found) = engine.groups(odd) else { fail NoMatch {} }
+        assert found[1] is .Some(name) && name.lo == 3 && name.hi == 5
+    }
 }

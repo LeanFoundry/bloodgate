@@ -48,11 +48,33 @@ priv fn in_words(why: str) -> str {
     why.clone()
 }
 
+/// Somebody may send bytes that are no text. Such a byte counts as one sign, as with nginx: a rule must not be avoided by it.
+priv fn as_text(value: [u8]) -> str {
+    let plain: Vec<u8> = []
+    for byte in value { plain.push(if byte < 128 { byte } else { 127 }) }
+    std.bytes.to_str(plain) ?? ""
+}
+
 pub fn Engine.is_match(engine: Engine, value: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(value) { return engine.is_match(as_text(value)) }
     match engine {
         .Fast(fast) => fast.is_match_bytes_at(value, 0)
         // A pattern that takes too long matches nothing.
         .Full(full) => full.is_match(value)
+    }
+}
+
+/// Where the pattern and each of its groups matched, in bytes of `value`. The first one is the whole match.
+pub fn Engine.groups(engine: Engine, value: [u8]) -> Option<Vec<Option<regex.Span>>> {
+    let text = std.bytes.to_str(value) ?? as_text(value)
+    match engine {
+        .Fast(fast) => {
+            let .Some(found) = fast.captures(text) else { return .None }
+            let groups: Vec<Option<regex.Span>> = []
+            for number in 0..found.len() { groups.push(found.get(number)) }
+            .Some(groups)
+        }
+        .Full(full) => full.captures_at(text, 0)
     }
 }
 
