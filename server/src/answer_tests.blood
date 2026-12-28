@@ -153,3 +153,75 @@ test "a link without a good signature is let in only where the configuration say
         assert asker.ask(get("/b/x?s=no", "")).ends_with("||<>")
     }
 }
+
+/// What an application is asked for this request.
+priv fn Asker.forward(mut asker: Asker, request: str, framing: Framing) -> str needs { std.sys.Fs, sys.Linux } {
+    let said = asker.ask(request)
+    if !said.starts_with("||forward ") { return said }
+    let out = std.bytes.Bytes.new()
+    let area = asker.visit.area
+    push_request(asker.setup, mut asker.visit, area, false, framing, mut out)
+    std.text.from_utf8_lossy(out.into_vec()).replace("\r\n", "|")
+}
+
+/// What the visitor gets of this answer.
+priv fn Asker.pass(mut asker: Asker, answer: str, in_chunks: bool) -> str needs { std.sys.Fs, sys.Linux } {
+    let bytes = std.bytes.of_str(answer)
+    let head = http.Head.new()
+    head.read_answer(bytes, false)
+    if !(head.state is .Whole) { return "bad" }
+    let out = std.bytes.Bytes.new()
+    let told = Told { area: asker.visit.area, is_other: false, member: "10.0.0.1:81", in_chunks }
+    push_answer(asker.setup, mut asker.visit, told, head, bytes, mut out)
+    let lines: Vec<str> = []
+    for line in std.text.split(std.text.from_utf8_lossy(out.into_vec()), "\r\n") {
+        if line != "" && !line.starts_with("date: ") { lines.push(line.clone()) }
+    }
+    std.text.join(lines, "|")
+}
+
+test "an application is asked for what the visitor wants, as this server knows it" {
+    let place = "/proc/self/cwd/local/server-test-forward"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let asker = Asker.new(place, r#"app 10.0.0.1:81
+/start/* app http://10.0.0.1:81/new/
+/whole/* {
+    app http://10.0.0.1:81/one
+    app-header Host x.test
+    app-header X-Path {path}
+    app-header -Accept
+}
+/old/* {
+    rewrite ^/old/(.*)$ /fresh/{1}
+    app 10.0.0.1:81
+}"#)?
+        let more = "Connection: close, X-Own\r\nX-Own: 1\r\nX_Odd: 2\r\nX-Forwarded-For: 9.9.9.9\r\nAccept: a/b\r\n"
+        let usual = "X-Forwarded-For: 0.0.0.0|X-Forwarded-Proto: http|X-Forwarded-Host: a.test||"
+        let asked = asker.forward(get("/a%20b?c=d", more), .AsIs)
+        assert asked == "GET /a%20b?c=d HTTP/1.1|Host: a.test|Accept: a/b|${usual.replace("0.0.0.0", "9.9.9.9, 0.0.0.0")}"
+        asked = asker.forward("POST /start/a%20b?c HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0010\r\n\r\n", .Sized(10))
+        assert asked == "POST /new/a%20b?c HTTP/1.1|Host: a.test|content-length: 10|$usual"
+        asked = asker.forward(get("/whole/a?c", more), .Chunked)
+        assert asked.starts_with("GET /onea?c HTTP/1.1|transfer-encoding: chunked|") && asked.contains("|Host: x.test|") && asked.contains("|X-Path: /whole/a|") && !asked.contains("Accept")
+        asked = asker.forward(get("/old/a%3Fb?c", ""), .AsIs)
+        assert asked.starts_with("GET /fresh/a%3Fb?c HTTP/1.1|Host: a.test|")
+        asked = asker.forward(get("/ws", "Connection: Upgrade\r\nUpgrade: websocket\r\n"), .AsIs)
+        assert asked == "GET /ws HTTP/1.1|Host: a.test|connection: upgrade|upgrade: websocket|$usual"
+    }
+}
+
+test "a visitor gets an answer without what is only for this server" {
+    let place = "/proc/self/cwd/local/server-test-passed"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let asker = Asker.new(place, "app 10.0.0.1:81\ncharset utf-8\nheader X-One 1\n/start/* app http://10.0.0.1:81/new/")?
+        let _ = asker.ask(get("/start/a", ""))
+        let answer = "HTTP/1.1 302 Found it\r\nContent-Type: text/html\r\nX-One: 0\r\nKeep-Alive: 5\r\nTransfer-Encoding: chunked\r\nLocation: http://10.0.0.1:81/new/b?c\r\n\r\n"
+        assert asker.pass(answer, true) == "HTTP/1.1 302 Found it|content-type: text/html; charset=utf-8|location: /start/b?c|transfer-encoding: chunked|X-One: 1"
+        assert asker.pass("HTTP/1.1 204\r\nContent-Length: 0\r\nX: y\r\n\r\n", false) == "HTTP/1.1 204 |X: y|X-One: 1"
+        assert asker.pass("HTTP/1.1 201 A\r\nLocation: http://other.test/new/b\r\n\r\n", false) == "HTTP/1.1 201 A|Location: http://other.test/new/b|X-One: 1"
+    }
+}

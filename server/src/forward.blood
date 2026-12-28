@@ -1,0 +1,219 @@
+// Translated from jetgate (Apache-2.0).
+/// Writes what an application is asked, and what a visitor gets of its answer.
+namespace bloodgate
+
+/// How a body is told from what comes after it.
+@derive(Copy, Eq, Show)
+enum Framing {
+    /// There is none, or its length is in the lines that are there.
+    AsIs,
+    Sized(u64),
+    Chunked,
+}
+
+/// The application of a block.
+fn Setup.app_of(setup: Setup, area: u64, is_other: bool) -> Option<view config.App> {
+    match setup.answer_of(area, is_other) {
+        .App(app) => .Some(app)
+        _ => .None
+    }
+}
+
+/// Writes the head of the request for an application.
+fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, framing: Framing, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    out.push_bytes(visit.method())
+    out.push_byte(' ')
+    push_path(setup, mut visit, area, is_other, mut out)
+    out.push_str(" HTTP/1.1\r\n")
+    let ready = setup.ready_for(area)
+    let settings = setup.settings_of(area)
+    let all = visit.bytes.view_of()
+    if ready.keeps_host && visit.head.host.is_none() {
+        let names: view Vec<str> = setup.config.sites[visit.site].names
+        if names.is_empty() { out.push_str("host: \r\n") } else { push_field("host", http.bare_host(std.bytes.of_str(names[0])), mut out) }
+    }
+    let upgrade = visit.wanted_upgrade()
+    for number in 0..visit.head.fields.len() {
+        let field = visit.head.fields[number]
+        // Programs mix up the names that are odd with those that this server writes.
+        if field.ends || field.odd && !settings.underscores { continue }
+        let name = visit.head.name(all, number)
+        if ready.replaces(name) || http.same(name, "content-length") { continue }
+        push_kept(all, field, mut out)
+    }
+    match framing {
+        .AsIs => ()
+        .Sized(length) => { out.push_str("content-length: $length\r\n") }
+        .Chunked => { out.push_str("transfer-encoding: chunked\r\n") }
+    }
+    if upgrade is .Some(number) {
+        out.push_str("connection: upgrade\r\n")
+        push_field("upgrade", visit.head.value(all, number), mut out)
+    }
+    out.push_bytes(ready.added.view_of())
+    for line in ready.added_filled { visit.push_header(setup, line.0, line.1, mut out) }
+    out.push_str("\r\n")
+}
+
+/// The number of the line that names another protocol, if the request may change to one.
+fn Visit.wanted_upgrade(visit: Visit) -> Option<u64> { if visit.gets || !visit.head.is_http11 { .None } else { visit.head.upgrade } }
+
+/// Copies a line as it came.
+priv fn push_kept(all: [u8], field: http.Field, mut out: std.bytes.Bytes) {
+    out.push_bytes(all[field.name.to_u64()..field.name_end.to_u64()])
+    out.push_str(": ")
+    out.push_bytes(all[field.value.to_u64()..field.value_end.to_u64()])
+    out.push_str("\r\n")
+}
+
+/// Writes the path and the query that the application is asked for.
+priv fn push_path(setup: Setup, mut visit: Visit, area: u64, is_other: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    let .Some(app) = setup.app_of(area, is_other) else { return }
+    let path = std.bytes.Bytes.new()
+    let has_query = visit.is_asking()
+    if app.to is .Text(text) {
+        // An address may have a path behind it, which is then the whole of it.
+        let address = std.bytes.Bytes.new()
+        visit.fill_address(setup, text, mut address)
+        if split_address(address.view_of()) is .Some((_, rest)) {
+            if !rest.is_empty() && rest[0] == '?' { path.push_byte('/') }
+            path.push_bytes(rest)
+        }
+    }
+    if !path.is_empty() {
+        has_query = false
+    } else {
+        match app.path {
+            .Some(.Whole(text)) => {
+                visit.fill_address(setup, text, mut path)
+                has_query = false
+            }
+            .Some(.Start(skip, by)) if !visit.is_final => {
+                path.push_str(by)
+                let now = visit.path_now()
+                if skip < now.len() { http.encode(now[skip..], mut path) }
+            }
+            _ if visit.is_rewritten => { http.encode(visit.path_now(), mut path) }
+            _ => {
+                out.push_bytes(visit.target())
+                return
+            }
+        }
+    }
+    if has_query {
+        path.push_byte('?')
+        path.push_bytes(visit.query_now())
+    }
+    http.keep_in_line(path.view_of(), mut out)
+}
+
+/// What the head of an answer needs to know.
+struct Told {
+    area: u64
+    is_other: bool
+    /// The name of the member that has answered.
+    member: str
+    /// The visitor gets the body in chunks.
+    in_chunks: bool
+}
+
+/// Writes the head of an answer as the visitor gets it, but for the lines about the connection.
+fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    let ready = setup.ready_for(visit.area)
+    let settings = setup.settings_of(visit.area)
+    // An answer that is the page for an error says so.
+    let status = visit.page_status ?? head.status
+    let good = is_good(status)
+    if status == head.status {
+        out.push_str("HTTP/1.1 ")
+        out.push_bytes(all[9..head.first])
+        // Some leave out the space in front of a reason that is not there.
+        if head.first == 12 { out.push_byte(' ') }
+        out.push_str("\r\n")
+    } else {
+        push_start(status, mut out)
+    }
+    let has_date = false
+    let moves = head.status == 201 || head.status >= 300 && head.status < 400
+    for number in 0..head.fields.len() {
+        let field = head.fields[number]
+        if field.ends { continue }
+        let name = head.name(all, number)
+        if ready.drops_line(name, head.value(all, number), good) { continue }
+        match name.len() {
+            4 if http.same(name, "date") => { has_date = true }
+            8 if moves && http.same(name, "location") => {
+                if seen_from_outside(setup, mut visit, told, head.value(all, number)) is .Some(new) {
+                    push_field("location", new.view_of(), mut out)
+                    continue
+                }
+            }
+            12 if settings.charset.is_some() && http.same(name, "content-type") => {
+                let kind = std.bytes.to_str(head.value(all, number)) ?? ""
+                if settings.charset is .Some(charset) && has_charset(kind) && !kind.ascii_lower_str().contains("charset=") {
+                    push_field("content-type", std.bytes.of_str("$kind; charset=$charset").view_of(), mut out)
+                    continue
+                }
+            }
+            // Whoever gets this status knows that there is no body, and no length may be there.
+            14 if head.status == 204 && http.same(name, "content-length") => { continue }
+            _ => ()
+        }
+        push_kept(all, field, mut out)
+    }
+    if head.status == 101 {
+        if head.upgrade is .Some(number) {
+            out.push_str("connection: upgrade\r\n")
+            push_field("upgrade", head.value(all, number), mut out)
+        }
+    }
+    if !has_date { push_date(visit.now, mut out) }
+    if told.in_chunks { out.push_str("transfer-encoding: chunked\r\n") }
+    if !visit.extra.is_empty() { out.push_bytes(visit.extra.view_of()) }
+    push_lines(setup, mut visit, status, false, mut out)
+}
+
+/// What follows the start of an address, if it is this one.
+priv fn behind(address: [u8], start: str) -> Option<[u8]> from { address } {
+    if start.is_empty() || !std.bytes.starts_with(address, start) { return .None }
+    let rest = address[start.len()..]
+    if rest.is_empty() || rest[0] != '/' { .None } else { .Some(rest) }
+}
+
+/// An application sends visitors to its own address. Nothing if they can use it as it is.
+priv fn seen_from_outside(setup: Setup, mut visit: Visit, told: Told, to: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs, sys.Linux } {
+    let settings = setup.settings_of(visit.area)
+    let new = std.bytes.Bytes.new()
+    for one in settings.redirects {
+        let old = visit.filled(setup, one.0)
+        if to.len() < old.len() || !to[0..old.len()].eq(old.view_of()) { continue }
+        visit.fill_address(setup, one.1, mut new)
+        new.push_bytes(to[old.len()..])
+        return .Some(new)
+    }
+    if !settings.redirects_as_usual { return .None }
+    let .Some(app) = setup.app_of(told.area, told.is_other) else { return .None }
+    let is_secure = app.tls && std.bytes.starts_with(to, "https://")
+    if !is_secure && !std.bytes.starts_with(to, "http://") { return .None }
+    let rest = to[(if is_secure { 8 } else { 7 })..]
+    let usual = if is_secure { ":443" } else { ":80" }
+    let group = if app.to is .Group(number) { setup.config.groups[number].name.clone() } else { "" }
+    for name in [told.member.clone(), group] {
+        // An application that is told its name without the usual port writes it so too.
+        let short = if name.ends_with(usual) { name[0..name.len() - usual.len()].clone() } else { name.clone() }
+        let after = behind(rest, name) ?? behind(rest, short) ?? b""
+        if after.is_empty() { continue }
+        match app.path {
+            .Some(.Start(skip, by)) => {
+                let now = visit.path_now()
+                if skip > now.len() || !std.bytes.starts_with(after, by) { return .None }
+                new.push_bytes(now[0..skip])
+                new.push_bytes(after[by.len()..])
+            }
+            .Some(.Whole(_)) => { return .None }
+            .None => { new.push_bytes(after) }
+        }
+        return .Some(new)
+    }
+    .None
+}

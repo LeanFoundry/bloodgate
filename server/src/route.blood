@@ -649,7 +649,7 @@ fn kind_of(setup: Setup, area: u64, path: [u8]) -> str {
 }
 
 /// Whether the types of such texts say how they are written.
-priv fn has_charset(kind: str) -> bool {
+fn has_charset(kind: str) -> bool {
     let bare = config.bare(kind).ascii_lower_str()
     bare == "application/javascript" || bare == "application/rss+xml" || bare.starts_with("text/") && bare != "text/event-stream"
 }

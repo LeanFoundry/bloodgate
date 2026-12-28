@@ -49,6 +49,12 @@ struct Ready {
     /// Somebody asks for lines of the answer, or of the application's, once it is there.
     wants_answer: bool = false
     wants_reply: bool = false
+    /// Headers of a request that the application does not get, or gets as they are written here, in small letters.
+    replaced: Vec<str> = []
+    added: std.bytes.Bytes = std.bytes.Bytes.new()
+    added_filled: Vec<(str, config.Text)> = []
+    /// The application is asked for the name that the visitor has asked for.
+    keeps_host: bool = false
 }
 
 priv fn push_line(mut out: std.bytes.Bytes, name: str, value: str) {
@@ -120,6 +126,22 @@ priv fn Ready.new(config: config.Config, settings: config.Settings) -> Ready {
         }
         ready.dropped.push(Dropped { name: small, value: .None, always: true })
     }
+    for line in settings.app_headers {
+        if line.change is .Set(text) && line.name.ascii_lower_str() == "host" && text == (config.Text { pieces: [.Value(.Header("host"))] }) {
+            ready.keeps_host = true
+            continue
+        }
+        ready.replaced.push(line.name.ascii_lower_str())
+        match line.change {
+            .Remove => ()
+            .Set(text) | .Add(text) => {
+                match text.as_fixed() {
+                    .Some(value) => { if value != "" { push_line(mut ready.added, line.name, value) } }
+                    .None => { ready.added_filled.push((line.name.clone(), text.clone())) }
+                }
+            }
+        }
+    }
     for one in settings.types { ready.kinds.insert(one.0.clone(), one.1.clone()) }
     let is_answer: fn(config.Value) -> bool = { value: config.Value => value is .Answer(_) }
     let is_reply: fn(config.Value) -> bool = { value: config.Value => value is .AppHeader(_) }
@@ -140,6 +162,25 @@ fn Ready.drops(ready: Ready, name: str, is_good: bool) -> bool {
     for one in ready.dropped {
         if one.value.is_none() && (one.always || is_good) && one.name == name { return true }
     }
+    false
+}
+
+/// Whether an answer of an application loses this line.
+fn Ready.drops_line(ready: Ready, name: [u8], value: [u8], is_good: bool) -> bool {
+    for one in ready.dropped {
+        if one.name.len() != name.len() || !(one.always || is_good) || !http.same(name, one.name) { continue }
+        match one.value {
+            .None => { return true }
+            // It has the line already that is added.
+            .Some(same) => { if value.eq(std.bytes.of_str(same)) { return true } }
+        }
+    }
+    false
+}
+
+/// Whether the application does not get this line of a visitor.
+fn Ready.replaces(ready: Ready, name: [u8]) -> bool {
+    for one in ready.replaced { if one.len() == name.len() && http.same(name, one) { return true } }
     false
 }
 
