@@ -238,11 +238,13 @@ test "the page for an error is no success, but may be another error" {
     provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all(place)?
         defer { std.sys.Fs.remove_tree(place) ?? () }
-        let asker = Asker.new(place, "errors 502 @good\nerrors 504 @other\n/a respond 502\n/b respond 504\n@good { respond 200 sorry }\n@other { respond 503 soon }")?
+        let asker = Asker.new(place, "errors 502 @good\nerrors 504 @other\n/a respond 502\n/b respond 504\n/c respond 500\nerrors 500 @bare\n@bare respond 503\n@good { respond 200 sorry }\n@other { respond 503 soon }")?
         let good = asker.ask(get("/a", ""))
         assert good.starts_with("HTTP/1.1 502 ")
         let other = asker.ask(get("/b", ""))
         assert other.starts_with("HTTP/1.1 503 ")
         assert other.ends_with("||soon")
+        let bare = asker.ask(get("/c", ""))
+        assert bare.starts_with("HTTP/1.1 503 ")
     }
 }

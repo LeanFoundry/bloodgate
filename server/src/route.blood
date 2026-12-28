@@ -608,6 +608,7 @@ priv fn say(setup: Setup, mut visit: Visit, respond: config.Respond) -> Next nee
         if !words.pieces.is_empty() && words.pieces[0] is .Fixed(fixed) && std.text.trim(fixed).starts_with("<") { kind = "text/html; charset=utf-8" }
         visit.fill(setup, words, mut text)
     } else if respond.status >= 300 {
+        if visit.is_page { visit.status = respond.status }
         return .Refuse(respond.status)
     }
     // The page for an error does not make it a success.
