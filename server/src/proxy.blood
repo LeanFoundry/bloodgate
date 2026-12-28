@@ -1289,6 +1289,9 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
     false
 }
 
+/// How long a connection stays open that is not among those to keep.
+priv const SPARE_TIME: u64 = 1000
+
 /// All of an answer is here. Its connection may serve the next request.
 priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Net, std.sys.Poll } {
     let j = w.ups[u].job
@@ -1301,15 +1304,15 @@ priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Ne
         w.drop_up(u)
         return
     }
-    if w.ups_of.parties[party].members[member].idle.len() >= w.ups_of.parties[party].keep {
-        w.forget_idle(w.ups_of.parties[party].members[member].idle[0])
-    }
+    // Many answers often end together, and the next requests come at once. So more stay open than are kept, but only for a moment.
+    let is_spare = w.ups_of.parties[party].members[member].idle.len() >= w.ups_of.parties[party].keep
     w.jobs[j].up = NONE
     w.ups[u].job = NONE
     w.ups[u].stage = .Idle
     w.ups[u].is_old = true
     w.watch_up(u, R)
-    w.limit_up(u, w.ups_of.parties[party].keep_time)
+    let keep_time = w.ups_of.parties[party].keep_time
+    w.limit_up(u, if is_spare { std.num.min(keep_time, SPARE_TIME) } else { keep_time })
     w.ups_of.parties[party].members[member].idle.push(u)
 }
 

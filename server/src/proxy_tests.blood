@@ -7,7 +7,7 @@ priv const PIECE: u64 = 100_000
 /// What the application says to a path. It gets how many requests came with this connection, and the whole request.
 priv fn said_to(path: str, count: u64, request: str) -> str {
     match path.split("?")[0] {
-        "/count" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: x\r\nServer: app\r\n\r\n$count"
+        "/count" | "/count/soon" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: x\r\nServer: app\r\n\r\n$count"
         "/chunks" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x\r\n\r\n5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nx: y\r\n\r\n"
         "/until-close" => "HTTP/1.1 200 OK\r\n\r\nto the end"
         "/hint" => "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n$SHORT_ANSWER"
@@ -118,8 +118,8 @@ test "an application answers visitors through the server" {
         std.sys.Fs.make_dir_all(place)?
         defer { std.sys.Fs.remove_tree(place) ?? () }
         let door = "$place/door"
-        let lines = " errors 502 504 /error.html\n errors-from-app off\n timeout answer 500ms\n app unix:$place/app\n /error.html respond 200 \"own page\"\n /two/* app unix:$place/none, unix:$place/app\n /none/* app unix:$place/none\n /small/* {\n upload 10\n app unix:$place/app/\n }\n"
-        std.sys.write_text("$place/a.conf", "workers 1\nhttp://a.test {\n listen unix:$door\n log requests \"{status} {uri}\"\n$lines}\n")?
+        let lines = " errors 502 504 /error.html\n errors-from-app off\n timeout answer 500ms\n app unix:$place/app\n /error.html respond 200 \"own page\"\n /two/* app unix:$place/none, unix:$place/app\n /none/* app unix:$place/none\n /count/* app few\n /small/* {\n upload 10\n app unix:$place/app/\n }\n"
+        std.sys.write_text("$place/a.conf", "workers 1\ngroup few { unix:$place/app; keep 1 60s }\nhttp://a.test {\n listen unix:$door\n log requests \"{status} {uri}\"\n$lines}\n")?
         let app = sys.Linux.fork()?
         if app == 0 {
             play("$place/app")
@@ -138,6 +138,11 @@ test "an application answers visitors through the server" {
         expect(second.ends_with("\r\n\r\n2"), "the same connection: $second")?
         let row = talk(door, "GET /count HTTP/1.1\r\nHost: a.test\r\n\r\n${get("/count")}")
         expect(row.contains("\r\n\r\n3HTTP/1.1 200") && row.ends_with("4"), "two in a row: $row")?
+
+        // More of them stay open for a moment than the one that is kept, because the next visitors often come at once.
+        for wanted in ["1", "2", "3"] {
+            for answer in all_at_once(door, 4, get("/count/soon")) { expect(answer.ends_with("\r\n\r\n$wanted"), "$wanted with each of four connections: $answer")? }
+        }
 
         // Nobody needs these two behind a server, and TRACE shows what is only for the application.
         let odd = "${statuses(door, 1, "TRACE /count", "")}${statuses(door, 1, "CONNECT /count", "")}"

@@ -13,8 +13,8 @@ priv fn statuses(door: str, times: u64, line: str, more: str) -> str needs { std
     all
 }
 
-/// The numbers of the answers to so many requests at once, the small ones first.
-priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+/// The answers to so many requests at once.
+priv fn all_at_once(door: str, times: u64, request: str) -> Vec<str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
     let open: Vec<i32> = []
     for _ in 0..times {
         match (try std.sys.Unix.connect(door)) {
@@ -22,7 +22,7 @@ priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix
                 std.sys.Net.send(connection, std.bytes.of_str(request)) ?? ()
                 open.push(std.os.into_raw(move connection))
             }
-            .Err(_) => { return "no way in" }
+            .Err(_) => { return ["no way in"] }
         }
     }
     let all: Vec<str> = []
@@ -31,9 +31,15 @@ priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix
         let heard = std.bytes.Bytes.new()
         while (std.sys.Net.recv_upto(connection, mut heard, 65536) ?? 0) > 0 {}
         std.sys.Net.close_quiet(move connection)
-        let answer = std.text.from_utf8_lossy(heard.into_vec())
-        all.push(if answer.len() < 12 { "?" } else { answer[9..12].clone() })
+        all.push(std.text.from_utf8_lossy(heard.into_vec()))
     }
+    all
+}
+
+/// The numbers of the answers to so many requests at once, the small ones first.
+priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let all: Vec<str> = []
+    for answer in all_at_once(door, times, request) { all.push(if answer.len() < 12 { "?" } else { answer[9..12].clone() }) }
     all.sort()
     std.text.join(all, " ")
 }
