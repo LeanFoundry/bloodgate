@@ -45,6 +45,16 @@ pub extern service Linux {
     fn room() -> i64 fails { std.os.Errno } = "bloodgate_room"
     fn addresses(name: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_addresses"
     fn leave(with: i32) -> i32 = "bloodgate_leave"
+    fn unnamed(folder: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_unnamed"
+    fn write_at(to: i32, bytes: [u8], at: u64) -> i64 fails { std.os.Errno } = "bloodgate_write_at"
+    fn reach(path: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_reach"
+    fn only(keep: i32) -> i32 fails { std.os.Errno } = "bloodgate_only"
+    fn share(rows: u64) -> i32 fails { std.os.Errno } = "bloodgate_share"
+    fn count(key: u64, rate: u64, burst: u32, waiting: u32, now: u64) -> i64 = "bloodgate_count"
+    fn attempt(key: u64, rate: u64, most: u32, holds: i32, now: u64) -> i32 = "bloodgate_attempt"
+    fn judge(key: u64, rate: u64, is_bad: i32, held: i32, came: u64) -> i32 = "bloodgate_judge"
+    fn open_one(key: u64, most: u32) -> i32 = "bloodgate_open_one"
+    fn close_one(key: u64) -> i32 = "bloodgate_close_one"
 }
 
 /// Numbers of signals.

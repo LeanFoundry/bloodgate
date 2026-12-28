@@ -4,10 +4,13 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <netdb.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
@@ -15,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -291,4 +295,193 @@ int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into,
     }
     freeaddrinfo(all);
     return count;
+}
+
+/* A new file in this folder that has no name, so it is gone with its descriptor. */
+int32_t bloodgate_unnamed(const uint8_t *folder, uint64_t length) {
+    char text[4096 + 16];
+    if (name_of(folder, length, text) < 0)
+        return -1;
+    int file = open(text, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (file >= 0 || (errno != EOPNOTSUPP && errno != EISDIR && errno != ENOENT))
+        return file;
+    /* Not every file system has such files. */
+    memcpy(text + length, "/.held-XXXXXX", 14);
+    file = mkostemp(text, O_CLOEXEC);
+    if (file >= 0)
+        unlink(text);
+    return file;
+}
+
+int64_t bloodgate_write_at(int32_t to, const uint8_t *bytes, uint64_t length, uint64_t at) { return pwrite(to, bytes, length, (off_t)at); }
+
+/* A connection to a local socket. It never blocks: with no room in the line there, this fails. */
+int32_t bloodgate_reach(const uint8_t *path, uint64_t length) {
+    struct sockaddr_un to = {.sun_family = AF_UNIX};
+    if (length == 0 || length >= sizeof to.sun_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(to.sun_path, path, length);
+    int line = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (line < 0)
+        return -1;
+    if (connect(line, (struct sockaddr *)&to, sizeof to) < 0) {
+        int code = errno;
+        close(line);
+        errno = code;
+        return -1;
+    }
+    return line;
+}
+
+/* Closes everything but the first three descriptors and this one. */
+int32_t bloodgate_only(int32_t keep) {
+    if (keep > 3 && syscall(SYS_close_range, 3u, (unsigned)keep - 1, 0u) < 0)
+        return -1;
+    return (int32_t)syscall(SYS_close_range, (unsigned)keep + 1, ~0u, 0u);
+}
+
+/* Counters that all processes share which are forked after `bloodgate_share`. A place belongs to a key while something is known about
+ * it. Whoever changes a place holds the lock of its row, for a few instructions. */
+struct place {
+    uint64_t key, last;
+    uint32_t count, open;
+};
+#define ROW 8
+struct row {
+    uint32_t lock;
+    uint32_t pad;
+    struct place places[ROW];
+};
+static struct row *rows;
+static uint64_t row_count;
+
+int32_t bloodgate_share(uint64_t count) {
+    /* Whoever has forked keeps the counters of before, so that a new configuration forgets nothing. */
+    if (rows)
+        return 0;
+    void *all = mmap(0, count * sizeof(struct row), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (all == MAP_FAILED)
+        return -1;
+    rows = all;
+    row_count = count;
+    return 0;
+}
+
+static struct row *take(uint64_t key) {
+    struct row *row = &rows[key % row_count];
+    for (uint32_t n = 0; __atomic_exchange_n(&row->lock, 1, __ATOMIC_ACQUIRE); n++) {
+        /* A worker that was killed in here never gives it back. Nobody else holds it for so long. */
+        if (n > 1000)
+            break;
+        if (n > 20)
+            sched_yield();
+    }
+    return row;
+}
+
+static void give(struct row *row) { __atomic_store_n(&row->lock, 0, __ATOMIC_RELEASE); }
+
+/* What is left of a count in thousandths, at a rate of thousandths in a second. */
+static uint64_t left_of(const struct place *place, uint64_t rate, uint64_t now) {
+    uint64_t gone = now > place->last ? (now - place->last) * rate / 1000 : 0;
+    return place->count > gone ? place->count - gone : 0;
+}
+
+/* The place of a key, or the one that knows least. */
+static struct place *place_of(struct row *row, uint64_t key, uint64_t rate, uint64_t now) {
+    struct place *best = 0;
+    uint64_t least = UINT64_MAX;
+    for (int n = 0; n < ROW; n++) {
+        struct place *place = &row->places[n];
+        if (place->key == key)
+            return place;
+        uint64_t known = place->key ? ((uint64_t)place->open << 32) + left_of(place, rate, now) + 1 : 0;
+        if (known < least) {
+            least = known;
+            best = place;
+        }
+    }
+    *best = (struct place){.key = key, .last = now};
+    return best;
+}
+
+/* Another request. -1: too many. Otherwise so many milliseconds until it is its turn. */
+int64_t bloodgate_count(uint64_t key, uint64_t rate, uint32_t burst, uint32_t waiting, uint64_t now) {
+    if (!rows || !rate)
+        return 0;
+    struct row *row = take(key);
+    struct place *place = place_of(row, key, rate, now);
+    uint64_t before = left_of(place, rate, now), most = (uint64_t)burst * 1000;
+    int64_t result = -1;
+    if (before <= most) {
+        uint64_t free = (uint64_t)(burst - (waiting < burst ? waiting : burst)) * 1000;
+        place->last = now;
+        place->count = (uint32_t)(before + 1000 > UINT32_MAX ? UINT32_MAX : before + 1000);
+        result = before > free ? (int64_t)((before - free) * 1000 / rate) : 0;
+    }
+    give(row);
+    return result;
+}
+
+/* One that counts only if it ends badly. 1: it may go on, and holds a place if it wants one. 0: others hold all places. -1: too many. */
+int32_t bloodgate_attempt(uint64_t key, uint64_t rate, uint32_t most, int32_t holds, uint64_t now) {
+    if (!rows)
+        return 1;
+    struct row *row = take(key);
+    struct place *place = place_of(row, key, rate, now);
+    uint64_t all = (uint64_t)(most ? most : 1) * 1000, before = left_of(place, rate, now);
+    uint64_t free = (all > before ? all - before : 0) / 1000;
+    int32_t result = free == 0 ? -1 : !holds ? 1 : free <= place->open ? 0 : 1;
+    if (holds && result == 1)
+        place->open++;
+    give(row);
+    return result;
+}
+
+/* How it has ended. */
+int32_t bloodgate_judge(uint64_t key, uint64_t rate, int32_t is_bad, int32_t held, uint64_t came) {
+    if (!rows)
+        return 0;
+    struct row *row = take(key);
+    struct place *place = place_of(row, key, rate, came);
+    if (held && place->open)
+        place->open--;
+    if (is_bad) {
+        uint64_t left = left_of(place, rate, came), top = rate * 3600 > 1000 ? rate * 3600 : 1000;
+        if (top < left)
+            top = left;
+        uint64_t next = left + 1000 < top ? left + 1000 : top;
+        place->count = (uint32_t)(next > UINT32_MAX ? UINT32_MAX : next);
+        if (came > place->last)
+            place->last = came;
+    }
+    give(row);
+    return 0;
+}
+
+/* One more of something that is open, if there are fewer than `most`. 1 if so. */
+int32_t bloodgate_open_one(uint64_t key, uint32_t most) {
+    if (!rows)
+        return 1;
+    struct row *row = take(key);
+    struct place *place = place_of(row, key, 0, 0);
+    int32_t result = place->open < most;
+    place->open += (uint32_t)result;
+    give(row);
+    return result;
+}
+
+int32_t bloodgate_close_one(uint64_t key) {
+    if (!rows)
+        return 0;
+    struct row *row = take(key);
+    struct place *place = place_of(row, key, 0, 0);
+    if (place->open)
+        place->open--;
+    if (!place->open && !place->count)
+        place->key = 0;
+    give(row);
+    return 0;
 }

@@ -120,3 +120,53 @@ test "the system knows the addresses of this machine" {
         assert addresses_of("no such name").is_empty()
     }
 }
+
+test "a file without a name holds what is written into it" {
+    provide { Linux, std.sys.SystemFs } {
+        let folder = "/proc/self/cwd/sys-unnamed-test"
+        std.sys.Fs.make_dir_all(folder)?
+        let file = Linux.unnamed(std.bytes.of_str(folder).view_of())?
+        assert Linux.write_at(file, b"world", 5)? == 5 && Linux.write_at(file, b"hello", 0)? == 5
+        let got: [u8; 10] = [0; 10]
+        assert Linux.read_at(file, mut got, 0)? == 10 && got.eq(b"helloworld")
+        assert std.sys.Fs.list(folder)?.is_empty()
+        let _ = Linux.close(file)
+        std.sys.Fs.remove_tree(folder)?
+        assert (try Linux.unnamed(b"/no/such/folder")) is .Err(_)
+        assert (try Linux.reach(b"/no/such/socket")) is .Err(std.os.Errno { code }) && code == std.os.ENOENT
+    }
+}
+
+test "all processes count together" {
+    provide { Linux } {
+        // Without the counters, everybody passes.
+        assert Linux.count(5, 1000, 0, 0, 0) == 0 && Linux.open_one(5, 0) == 1
+        let _ = Linux.share(1024)?
+        // Two over the rate pass at once, one waits, and one is too much.
+        for wanted in [0i64, 0, 0, 100, -1] { assert Linux.count(5, 10_000, 3, 1, 1000) == wanted }
+        assert Linux.count(6, 10_000, 3, 1, 1000) == 0
+        assert Linux.count(5, 10_000, 3, 1, 1200) == 0
+        let child = Linux.fork()?
+        if child == 0 { let _ = Linux.leave(if Linux.count(5, 10_000, 1, 0, 1200) == -1 && Linux.open_one(9, 1) == 1 { 7 } else { 1 }) }
+        let status: i32 = 0
+        while Linux.ended(mut status)? != child {}
+        assert status >> 8 == 7
+        assert Linux.open_one(9, 1) == 0
+        let _ = Linux.close_one(9)
+        assert Linux.open_one(9, 1) == 1
+    }
+}
+
+test "bad ends count, and a place is held until the end is known" {
+    provide { Linux } {
+        let _ = Linux.share(1024)?
+        assert Linux.attempt(21, 1000, 2, 1, 0) == 1 && Linux.attempt(21, 1000, 2, 1, 0) == 1
+        assert Linux.attempt(21, 1000, 2, 1, 0) == 0
+        let _ = Linux.judge(21, 1000, 1, 1, 0)
+        let _ = Linux.judge(21, 1000, 1, 1, 0)
+        assert Linux.attempt(21, 1000, 2, 1, 0) == -1 && Linux.attempt(21, 1000, 2, 0, 0) == -1
+        assert Linux.attempt(21, 1000, 2, 1, 1000) == 1
+        let _ = Linux.judge(21, 1000, 0, 1, 1000)
+        assert Linux.attempt(21, 1000, 2, 0, 5000) == 1
+    }
+}
