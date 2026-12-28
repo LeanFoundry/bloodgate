@@ -413,6 +413,8 @@ priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8]
         visit.area = w.setup.config.sites[visit.site].area
         return .Refuse(if found.is_none() { 421 } else { 400 })
     }
+    // TRACE would show what applications get, and CONNECT asks for a tunnel to somewhere else.
+    if visit.method().eq(b"TRACE") || visit.method().eq(b"CONNECT") { return .Refuse(405) }
     begin(w.setup, mut w.desk, mut visit, .None)
 }
 

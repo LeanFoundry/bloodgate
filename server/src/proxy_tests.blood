@@ -139,6 +139,10 @@ test "an application answers visitors through the server" {
         let row = talk(door, "GET /count HTTP/1.1\r\nHost: a.test\r\n\r\n${get("/count")}")
         expect(row.contains("\r\n\r\n3HTTP/1.1 200") && row.ends_with("4"), "two in a row: $row")?
 
+        // Nobody needs these two behind a server, and TRACE shows what is only for the application.
+        let odd = "${statuses(door, 1, "TRACE /count", "")}${statuses(door, 1, "CONNECT /count", "")}"
+        expect(odd == "405 405 ", "odd methods: $odd")?
+
         let head = body_of(talk(door, "${asks("GET /head")}X-Forwarded-For: 1.2.3.4\r\nX-Own: a\r\nUpgrade: b\r\n\r\n")).ascii_lower_str()
         expect(head.contains("x-own: a\r\n") && head.contains("x-forwarded-for: 1.2.3.4, 0.0.0.0\r\n") && !head.contains("upgrade"), "what the application gets: $head")?
         let sent = body_of(talk(door, "${asks("POST /head")}Content-Length: 5\r\n\r\nhello"))
