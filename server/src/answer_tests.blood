@@ -201,6 +201,10 @@ test "an application is asked for what the visitor wants, as this server knows i
 /old/* {
     rewrite ^/old/(.*)$ /fresh/{1}
     app 10.0.0.1:81
+}
+/still/* {
+    app-header -Upgrade
+    app 10.0.0.1:81
 }"#)?
         let more = "Connection: close, X-Own\r\nX-Own: 1\r\nX_Odd: 2\r\nX-Forwarded-For: 9.9.9.9\r\nAccept: a/b\r\n"
         let usual = "X-Forwarded-For: 0.0.0.0|X-Forwarded-Proto: http|X-Forwarded-Host: a.test||"
@@ -216,6 +220,8 @@ test "an application is asked for what the visitor wants, as this server knows i
         assert asked.starts_with("GET /fresh/a%3Fb?c HTTP/1.1|Host: a.test|")
         asked = asker.forward(get("/ws", "Connection: Upgrade\r\nUpgrade: websocket\r\n"), .AsIs)
         assert asked == "GET /ws HTTP/1.1|Host: a.test|connection: upgrade|upgrade: websocket|$usual"
+        asked = asker.forward(get("/still/ws", "Connection: Upgrade\r\nUpgrade: websocket\r\n"), .AsIs)
+        assert asked == "GET /still/ws HTTP/1.1|Host: a.test|$usual"
     }
 }
 

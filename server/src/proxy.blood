@@ -1059,7 +1059,7 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
         }
         at += s.head.used
     }
-    if s.head.status == 101 && (w.jobs[j].visit.wanted_upgrade().is_none() || s.head.upgrade.is_none()) {
+    if s.head.status == 101 && (w.jobs[j].visit.wanted_upgrade(w.setup.ready_for(w.jobs[j].area)).is_none() || s.head.upgrade.is_none()) {
         w.fault(j, 502, "it goes on in another protocol, and nobody has asked for that", mut s)
         return false
     }

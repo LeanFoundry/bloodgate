@@ -32,7 +32,7 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         let names: view Vec<str> = setup.config.sites[visit.site].names
         if names.is_empty() { out.push_str("host: \r\n") } else { push_field("host", http.bare_host(std.bytes.of_str(names[0])), mut out) }
     }
-    let upgrade = visit.wanted_upgrade()
+    let upgrade = visit.wanted_upgrade(ready)
     for number in 0..visit.head.fields.len() {
         let field = visit.head.fields[number]
         // Programs mix up the names that are odd with those that this server writes.
@@ -66,7 +66,9 @@ priv fn usual_name(name: [u8]) -> std.bytes.Bytes {
 }
 
 /// The number of the line that names another protocol, if the request may change to one.
-fn Visit.wanted_upgrade(visit: Visit) -> Option<u64> { if visit.gets || visit.is_beside || !visit.head.is_http11 { .None } else { visit.head.upgrade } }
+fn Visit.wanted_upgrade(visit: Visit, ready: Ready) -> Option<u64> {
+    if visit.gets || visit.is_beside || !visit.head.is_http11 || ready.replaces(b"upgrade") { .None } else { visit.head.upgrade }
+}
 
 /// Copies a line as it came.
 fn push_kept(all: [u8], field: http.Field, mut out: std.bytes.Bytes) {
