@@ -112,3 +112,11 @@ test "a child enters a folder, has room for files, and says how it ended" {
         assert status >> 8 == 7
     }
 }
+
+test "the system knows the addresses of this machine" {
+    provide { Linux } {
+        assert addresses_of("127.0.0.1")[0].text() == "127.0.0.1"
+        assert !addresses_of("localhost").is_empty()
+        assert addresses_of("no such name").is_empty()
+    }
+}

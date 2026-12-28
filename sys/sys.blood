@@ -43,6 +43,7 @@ pub extern service Linux {
     fn become(user: u32, groups: [u32]) -> i32 fails { std.os.Errno } = "bloodgate_become"
     fn enter(folder: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_enter"
     fn room() -> i64 fails { std.os.Errno } = "bloodgate_room"
+    fn addresses(name: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_addresses"
     fn leave(with: i32) -> i32 = "bloodgate_leave"
 }
 
@@ -172,6 +173,24 @@ pub fn end_of(connection: i32, is_other: bool) -> Option<(std.sys.IpAddr, u16)> 
         6 => .Some((.V6(std.sys.Ipv6Addr.from_octets(bytes)), port.to_u16()))
         _ => .None
     }
+}
+
+/// The addresses of a name, as the system knows them. This waits for the answer.
+pub fn addresses_of(name: str) -> Vec<std.sys.IpAddr> needs { Linux } {
+    let room: [u8; 272] = [0; 272]
+    let count = Linux.addresses(std.bytes.of_str(name).view_of(), mut room) catch { std.os.Errno { .. } => 0 }
+    let all: Vec<std.sys.IpAddr> = []
+    for i in 0..count.to_u64() {
+        let at = i * 17
+        if room[at] == 4 {
+            all.push(.V4(std.sys.Ipv4Addr.from_octets([room[at + 1], room[at + 2], room[at + 3], room[at + 4]])))
+        } else {
+            let bytes: [u8; 16] = [0; 16]
+            for k in 0u64..16 { bytes[k] = room[at + 1 + k] }
+            all.push(.V6(std.sys.Ipv6Addr.from_octets(bytes)))
+        }
+    }
+    all
 }
 
 /// Goes through the entries of an open folder, in the order of the disk.

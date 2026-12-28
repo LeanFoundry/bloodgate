@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <netdb.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
@@ -263,3 +264,31 @@ int64_t bloodgate_room(void) {
 
 /* Ends this process at once. */
 int32_t bloodgate_leave(int32_t with) { _exit(with); }
+
+/* Asks the system for the addresses of a name. Each takes 17 bytes of `into`: 4 or 6, and the address. Returns how many there are. */
+int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into, uint64_t room) {
+    char text[4096];
+    struct addrinfo wanted = {.ai_socktype = SOCK_STREAM}, *all = 0;
+    if (name_of(name, length, text) < 0)
+        return -1;
+    if (getaddrinfo(text, 0, &wanted, &all)) {
+        errno = ENOENT;
+        return -1;
+    }
+    int64_t count = 0;
+    for (struct addrinfo *one = all; one && (uint64_t)(count + 1) * 17 <= room; one = one->ai_next) {
+        uint8_t *to = into + count * 17;
+        if (one->ai_family == AF_INET) {
+            to[0] = 4;
+            memcpy(to + 1, &((struct sockaddr_in *)one->ai_addr)->sin_addr, 4);
+        } else if (one->ai_family == AF_INET6) {
+            to[0] = 6;
+            memcpy(to + 1, &((struct sockaddr_in6 *)one->ai_addr)->sin6_addr, 16);
+        } else {
+            continue;
+        }
+        count++;
+    }
+    freeaddrinfo(all);
+    return count;
+}
