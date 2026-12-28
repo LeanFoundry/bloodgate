@@ -1,0 +1,206 @@
+/// Calls of Linux that Blood's library lacks. Descriptors are plain numbers here: they lie in tables of
+/// the server, which closes them itself. A result below zero is an error, and `fails` says which.
+namespace sys
+
+/// What is known about a file or folder.
+@repr(C)
+pub struct Status {
+    pub device: u64 = 0
+    pub inode: u64 = 0
+    pub size: u64 = 0
+    pub modified: i64 = 0
+    pub modified_ns: i64 = 0
+    pub changed: i64 = 0
+    pub changed_ns: i64 = 0
+    pub mode: u32 = 0
+    pub user: u32 = 0
+    pub group: u32 = 0
+    pad: u32 = 0
+}
+
+pub extern service Linux {
+    fn fork() -> i32 fails { std.os.Errno } = "bloodgate_fork"
+    fn ended(mut status: i32) -> i32 fails { std.os.Errno } = "bloodgate_ended"
+    fn kill(process: i32, signal: i32) -> i32 fails { std.os.Errno } = "bloodgate_kill"
+    fn process() -> i32 = "bloodgate_process"
+    fn parent() -> i32 = "bloodgate_parent"
+    fn user() -> u32 = "bloodgate_user"
+    fn signals() -> i32 fails { std.os.Errno } = "bloodgate_signals"
+    fn signal(from: i32) -> i32 fails { std.os.Errno } = "bloodgate_signal"
+    fn deaf() -> i32 fails { std.os.Errno } = "bloodgate_deaf"
+    fn line(mut one: i32, mut other: i32) -> i32 fails { std.os.Errno } = "bloodgate_line"
+    fn tell(line: i32, word: u64, with: i32) -> i32 fails { std.os.Errno } = "bloodgate_tell"
+    fn hear(line: i32, mut word: u64, mut with: i32) -> i32 fails { std.os.Errno } = "bloodgate_hear"
+    fn open(folder: i32, name: [u8], ways: u32) -> i32 fails { std.os.Errno } = "bloodgate_open"
+    fn status(of: i32, mut to: Status) -> i32 fails { std.os.Errno } = "bloodgate_status"
+    fn status_at(folder: i32, name: [u8], follows: i32, mut to: Status) -> i32 fails { std.os.Errno } = "bloodgate_status_at"
+    fn entries(folder: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_entries"
+    fn write(to: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_write"
+    fn read_at(from: i32, mut into: [u8], at: u64) -> i64 fails { std.os.Errno } = "bloodgate_read_at"
+    fn close(what: i32) -> i32 = "bloodgate_close"
+    fn instead(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bloodgate_instead"
+    fn end(of: i32, is_other: i32, mut address: [u8], mut port: u32) -> i32 fails { std.os.Errno } = "bloodgate_end"
+    fn become(user: u32, groups: [u32]) -> i32 fails { std.os.Errno } = "bloodgate_become"
+}
+
+/// Numbers of signals.
+pub const HUP: i32 = 1
+pub const INT: i32 = 2
+pub const QUIT: i32 = 3
+pub const KILL: i32 = 9
+pub const USR1: i32 = 10
+pub const USR2: i32 = 12
+pub const TERM: i32 = 15
+pub const CHLD: i32 = 17
+
+/// Where a name begins that no folder is given for.
+pub const HERE: i32 = -1
+
+/// How [[Linux.open]] opens: to read, unless one of the first two is among them.
+pub const TO_WALK: u32 = 1
+pub const TO_ADD: u32 = 2
+pub const NO_LINK: u32 = 4
+pub const ONLY_FOLDER: u32 = 8
+
+pub fn Status.is_file(status: Status) -> bool { status.mode & 0o170000 == 0o100000 }
+pub fn Status.is_folder(status: Status) -> bool { status.mode & 0o170000 == 0o040000 }
+pub fn Status.is_link(status: Status) -> bool { status.mode & 0o170000 == 0o120000 }
+
+/// Whether somebody with these numbers may enter this folder.
+pub fn Status.lets_in(status: Status, user: u32, groups: [u32]) -> bool {
+    if user == 0 { return true }
+    let shift: u32 = 0
+    if status.user == user {
+        shift = 6
+    } else {
+        for group in groups {
+            if group == status.group { shift = 3 }
+        }
+    }
+    status.mode >> shift & 1 == 1
+}
+
+/// Which links on the way to a file are followed.
+@derive(Copy, Eq)
+pub enum Rule {
+    /// All of them.
+    Followed,
+    /// Those that belong to the user of what they lead to.
+    OfOneOwner,
+    None,
+}
+
+/// Why a file is not opened.
+@derive(Copy, Eq)
+pub enum Closed {
+    /// A link lies on the way that the rule keeps out.
+    Link,
+    Error { code: i32 },
+}
+
+/// Opens `path` to read. The first `free` bytes of it may lead through any link, and the rule holds for what follows.
+pub fn open(path: [u8], free: u64, rule: Rule) -> i32 needs { Linux } fails { Closed } {
+    if rule is .Followed {
+        return Linux.open(HERE, path, 0) catch { std.os.Errno { code } => fail Closed.Error { code } }
+    }
+    let at = if free < path.len { free } else { path.len }
+    let start: [u8] = if at > 0 { path[0..at] } else if path.len > 0 && path[0] == '/' { b"/" } else { b"." }
+    let folder = Linux.open(HERE, start, TO_WALK | ONLY_FOLDER) catch { std.os.Errno { code } => fail Closed.Error { code } }
+    while true {
+        while at < path.len && path[at] == '/' { at += 1 }
+        let end = at
+        while end < path.len && path[end] != '/' { end += 1 }
+        let rest = end
+        while rest < path.len && path[rest] == '/' { rest += 1 }
+        let is_last = rest == path.len
+        let name: [u8] = if at == end { b"." } else { path[at..end] }
+        let next = step(folder, name, rule, is_last) catch {
+            closed => {
+                let _ = Linux.close(folder)
+                fail closed
+            }
+        }
+        let _ = Linux.close(folder)
+        if is_last { return next }
+        folder = next
+        at = rest
+    }
+    fail Closed.Error { code: std.os.ENOENT }
+}
+
+/// Opens one name in a folder, without following a link that the rule keeps out.
+priv fn step(folder: i32, name: [u8], rule: Rule, is_last: bool) -> i32 needs { Linux } fails { Closed } {
+    let ways: u32 = if is_last { 0 } else { TO_WALK }
+    let found = Status {}
+    let _ = Linux.status_at(folder, name, 0, mut found) catch { std.os.Errno { code } => fail Closed.Error { code } }
+    let follows = false
+    if found.is_link() {
+        if rule is .None { fail .Link }
+        follows = true
+    }
+    let next = Linux.open(folder, name, if follows { ways } else { ways | NO_LINK }) catch {
+        // Somebody has put a link there since then.
+        std.os.Errno { code } => if code == LOOP { fail .Link } else { fail .Error { code } }
+    }
+    if !follows {
+        // With `TO_WALK`, a link is opened itself instead of refused.
+        let now = Status {}
+        let is_known = (try Linux.status(next, mut now)) is .Ok(_)
+        if is_known && !now.is_link() { return next }
+        let _ = Linux.close(next)
+        fail .Link
+    }
+    let target = Status {}
+    let is_known = (try Linux.status(next, mut target)) is .Ok(_)
+    if is_known && target.user == found.user { return next }
+    let _ = Linux.close(next)
+    fail .Link
+}
+
+const LOOP: i32 = 40
+
+/// The address at one end of a connection, and its port. Nothing for a local socket.
+pub fn end_of(connection: i32, is_other: bool) -> Option<(std.sys.IpAddr, u16)> needs { Linux } {
+    let bytes: [u8; 16] = [0; 16]
+    let port: u32 = 0
+    let kind = Linux.end(connection, if is_other { 1 } else { 0 }, mut bytes, mut port) catch { std.os.Errno { .. } => 0 }
+    match kind {
+        4 => .Some((.V4(std.sys.Ipv4Addr.from_octets([bytes[0], bytes[1], bytes[2], bytes[3]])), port.to_u16()))
+        6 => .Some((.V6(std.sys.Ipv6Addr.from_octets(bytes)), port.to_u16()))
+        _ => .None
+    }
+}
+
+/// Goes through the entries of an open folder, in the order of the disk.
+pub struct Entries {
+    folder: i32
+    room: std.bytes.Bytes
+    at: u64 = 0
+    end: u64 = 0
+}
+
+pub fn Entries.new(folder: i32) -> Entries { Entries { folder, room: std.bytes.Bytes.zeroed(32768) } }
+
+/// The place of the next name in [[Entries.name]], without `.` and `..`.
+pub fn Entries.next(mut entries: Entries) -> Option<(u64, u64)> needs { Linux } fails { std.os.Errno } {
+    while true {
+        if entries.at >= entries.end {
+            let length = entries.room.len()
+            let read = Linux.entries(entries.folder, mut entries.room.slice_mut(0, length))?
+            if read <= 0 { return .None }
+            entries.at = 0
+            entries.end = read.to_u64()
+        }
+        let all = entries.room.view_of()
+        let start = entries.at
+        let size = all[start + 16].to_u64() | all[start + 17].to_u64() << 8
+        entries.at = start + size
+        let from = start + 19
+        let to = std.bytes.find_byte(all, from, start + size, 0)
+        let name = all[from..to]
+        if !(name.eq(b".") || name.eq(b"..")) { return .Some((from, to)) }
+    }
+    .None
+}
+
+pub fn Entries.name(entries: Entries, place: (u64, u64)) -> [u8] from { entries } { entries.room.view_of()[place.0..place.1] }

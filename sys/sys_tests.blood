@@ -1,0 +1,97 @@
+namespace sys
+
+priv fn said(result: Result<i32, Closed>) -> str needs { Linux } {
+    match result {
+        .Ok(file) => {
+            let text = std.bytes.Bytes.zeroed(16)
+            let n = Linux.read_at(file, mut text.slice_mut(0, 16), 0) catch { std.os.Errno { code } => { assert code == 21; 0 } }
+            let _ = Linux.close(file)
+            text.truncate(n.to_u64())
+            text.to_str() ?? "?"
+        }
+        .Err(.Link) => "link"
+        .Err(.Error { code }) => "$code"
+    }
+}
+
+test "links are followed as the rule says" {
+    let place = "/proc/self/cwd/local/sys-test-links"
+    provide { Linux, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("$place/a/b")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.Fs.write("$place/a/b/file", std.bytes.of_str("text"))?
+        std.sys.Fs.symlink("b/file", "$place/a/own")?
+        std.sys.Fs.symlink("a/b", "$place/way")?
+        std.sys.Fs.symlink("nowhere", "$place/lost")?
+        let table: Vec<(str, str, str, str)> = [
+            ("/a/b/file", "text", "text", "text"),
+            ("//a//b/file", "text", "text", "text"),
+            ("/a/own", "text", "text", "link"),
+            ("/way/file", "text", "text", "link"),
+            ("/a/none", "2", "2", "2"),
+            ("/a/b/file/more", "20", "20", "20"),
+            ("/lost", "2", "2", "link"),
+            ("/a/b", "", "", ""),
+        ]
+        for row in table {
+            let path = "$place${row.0}"
+            assert said(try open(path, place.len(), .Followed)) == row.1
+            assert said(try open(path, place.len(), .OfOneOwner)) == row.2
+            assert said(try open(path, place.len(), .None)) == row.3
+        }
+        // What lies before the free part may be a link: /proc/self is one.
+        assert said(try open("$place/a/b/file", 0, .None)) == "link"
+        assert said(try open(b"/a\0b", 0, .Followed)) == "22"
+    }
+}
+
+test "a folder says what is in it" {
+    let place = "/proc/self/cwd/local/sys-test-entries"
+    provide { Linux, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        for i in 0u64..2000 { std.sys.Fs.write("$place/a-long-name-of-file-$i", [])? }
+        let folder = Linux.open(HERE, place, ONLY_FOLDER)?
+        defer { let _ = Linux.close(folder) }
+        let entries = Entries.new(folder)
+        let count: u64 = 0
+        while entries.next()? is .Some(found) {
+            assert std.bytes.starts_with(entries.name(found), b"a-long-name-of-file-")
+            count += 1
+        }
+        assert count == 2000
+    }
+}
+
+test "words and descriptors go along a line" {
+    provide { Linux, std.sys.SystemFs } {
+        let (one, other) = (-1i32, -1i32)
+        let _ = Linux.line(mut one, mut other)?
+        let _ = Linux.tell(one, 7, HERE)?
+        let _ = Linux.tell(one, 8, other)?
+        let _ = Linux.close(one)
+        let (word, with) = (0u64, 0i32)
+        assert Linux.hear(other, mut word, mut with)? == 1 && word == 7 && with == -1
+        assert Linux.hear(other, mut word, mut with)? == 1 && word == 8 && with >= 0 && with != other
+        let _ = Linux.close(with)
+        assert Linux.hear(other, mut word, mut with)? == 0
+        let _ = Linux.close(other)
+    }
+}
+
+test "a child ends and says how" {
+    provide { Linux, std.sys.SystemFs } {
+        let signals = Linux.signals()?
+        let status: i32 = -1
+        assert Linux.ended(mut status)? == 0
+        assert Linux.signal(signals)? == 0
+        let _ = Linux.close(signals)
+        let _ = Linux.deaf()?
+    }
+}
+
+test "who may enter" {
+    let folder = Status { mode: 0o040750, user: 5, group: 6 }
+    assert folder.lets_in(5, [9]) && folder.lets_in(7, [9, 6]) && folder.lets_in(0, []) && !folder.lets_in(7, [9])
+    assert !(Status { mode: 0o040077, user: 5, group: 6 }).lets_in(5, [6])
+}
