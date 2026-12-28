@@ -1,0 +1,103 @@
+/// Paths and addresses.
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+/// What a path is without `//`, `/./`, `/../` and `%XX`.
+pub enum Cleaned {
+    /// It was like that.
+    Same,
+    Other(std.bytes.Bytes),
+    /// It leads out of the site, or has something in it that no path may have.
+    Bad,
+}
+
+pub fn clean(path: [u8]) -> Cleaned {
+    let is_clean = for i in 0..path.len() {
+        let c = path[i]
+        if c == '%' || c == '/' && i + 1 < path.len() && (path[i + 1] == '/' || path[i + 1] == '.') { break false }
+    } else {
+        true
+    }
+    if is_clean { return .Same }
+    let decoded = std.bytes.Bytes.with_capacity(path.len())
+    let at: u64 = 0
+    while at < path.len() {
+        let c = path[at]
+        at += 1
+        if c == '%' {
+            if at + 2 > path.len() { return .Bad }
+            let (.Some(high), .Some(low)) = (hex(path[at]), hex(path[at + 1])) else { return .Bad }
+            c = (high * 16 + low).to_u8()
+            at += 2
+        }
+        if c == 0 { return .Bad }
+        decoded.push_byte(c)
+    }
+    let out = std.bytes.Bytes.with_capacity(decoded.len() + 1)
+    let is_folder = false
+    // The first part is what stands before the first slash.
+    at = std.bytes.find_byte(decoded, 0, decoded.len(), '/')
+    while at < decoded.len() {
+        let end = std.bytes.find_byte(decoded, at + 1, decoded.len(), '/')
+        let part = decoded.view_range(at + 1, end)
+        is_folder = part.is_empty() || part.eq(b".") || part.eq(b"..")
+        if !is_folder {
+            out.push_byte('/')
+            out.push_bytes(part)
+        } else if part.len() == 2 {
+            if out.is_empty() { return .Bad }
+            let last = out.len() - 1
+            while out.byte(last) != '/' { last -= 1 }
+            out.truncate(last)
+        }
+        at = end
+    }
+    if is_folder || out.is_empty() { out.push_byte('/') }
+    .Other(out)
+}
+
+priv fn push_percent(mut out: std.bytes.Bytes, c: u8) {
+    out.push_byte('%')
+    out.push_hex(c.to_u64(), 2, .Upper)
+}
+
+/// Writes a path so that it can stand in a request or a header.
+pub fn encode(path: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..path.len() { push_encoded(mut out, path[i]) }
+}
+
+priv fn push_encoded(mut out: std.bytes.Bytes, c: u8) {
+    let is_odd = c <= ' ' || c >= 0x7f || (match c {
+        '%' | '?' | '#' | '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => true,
+        _ => false,
+    })
+    if is_odd { push_percent(mut out, c) } else { out.push_byte(c) }
+}
+
+/// The same for what a decoded path has written into an address. In a query, two more signs would mean something else.
+pub fn escape(part: [u8], is_query: bool, mut out: std.bytes.Bytes) {
+    for i in 0..part.len() {
+        let c = part[i]
+        if is_query && (c == '&' || c == '+') { push_percent(mut out, c) } else { push_encoded(mut out, c) }
+    }
+}
+
+/// Writes an address in which nothing can end its line. All else in it stays as it is.
+pub fn keep_in_line(address: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..address.len() {
+        let c = address[i]
+        if c <= ' ' || c >= 0x7f { push_percent(mut out, c) } else { out.push_byte(c) }
+    }
+}
+
+/// The name in `Host`: without its port and the dot at its end.
+pub fn bare_host(host: [u8]) -> [u8] from { host } {
+    let end = host.len()
+    if end > 0 && host[0] == '[' {
+        let close = std.bytes.find_byte(host, 0, end, ']')
+        return if close < end { host[0..close + 1] } else { host }
+    }
+    end = std.bytes.find_byte(host, 0, end, ':')
+    if end > 0 && host[end - 1] == '.' { end -= 1 }
+    host[0..end]
+}

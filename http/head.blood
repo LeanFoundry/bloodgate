@@ -1,0 +1,430 @@
+/// Reads the heads of requests and answers in place. Strict: anything ambiguous is refused.
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+/// More header lines than this are refused.
+pub const MOST_FIELDS: u64 = 100
+/// So many further headers may end here because `Connection` names them. Nobody names more than two or three.
+priv const MOST_NOMINATED: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// More bytes have to come.
+    Partial,
+    Bad,
+    Whole,
+}
+
+/// How the end of a body is found.
+@derive(Copy, Eq, Show)
+pub enum Body {
+    Length(u64),
+    Chunked,
+    UntilClose,
+}
+
+/// Where the parts of a header line are.
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub name: u32
+    pub name_end: u32
+    pub value: u32
+    pub value_end: u32
+    /// It says something about the connection, so it is not passed on.
+    pub ends: bool = false
+    /// `Connection` names it. The other side does not get it, so nothing here may count on it.
+    pub gone: bool = false
+    /// Its name has more than letters, digits and hyphens.
+    pub odd: bool = false
+}
+
+/// A head, as places in the bytes it was read from. Reading the next one reuses its memory.
+pub struct Head {
+    pub state: State = .Partial
+    /// The length of the head with its empty line.
+    pub used: u64 = 0
+    /// Where the method ends, which starts at 0.
+    pub method: u64 = 0
+    /// Path and query.
+    pub target: u64 = 0
+    pub target_end: u64 = 0
+    /// Where the first line ends.
+    pub first: u64 = 0
+    pub is_http11: bool = true
+    /// Only of an answer.
+    pub status: u16 = 0
+    pub fields: Vec<Field> = []
+    /// Not every line has the form in which headers are passed on.
+    pub is_unusual: bool = false
+    pub keeps_alive: bool = false
+    pub body: Body = .Length(0)
+    /// The client waits for permission before it sends the body.
+    pub expects: bool = false
+    /// The number of the field that names another protocol, if `Connection` asks for it too.
+    pub upgrade: Option<u64> = .None
+    /// The number of the field `Host`.
+    pub host: Option<u64> = .None
+    priv hosts: u64 = 0
+    priv lengths: u64 = 0
+    priv length: u64 = 0
+    priv is_chunked: bool = false
+    priv closes: bool = false
+    priv keeps: bool = false
+    priv wants_upgrade: bool = false
+    priv nominated: u64 = 0
+}
+
+pub fn is_control(c: u8) -> bool { c < 0x20 && c != '\t' || c == 0x7f }
+
+/// Whether it is a letter, a digit or a hyphen.
+priv fn is_plain(c: u8) -> bool {
+    let small = c | 0x20
+    small >= 'a' && small <= 'z' || c >= '0' && c <= '9' || c == '-'
+}
+
+/// Whether it may be part of a name.
+pub fn is_token(c: u8) -> bool {
+    is_plain(c) || (match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    })
+}
+
+/// The first control character from `at` on, or the end. A tab is none.
+@overflow(wrap)
+priv fn next_control(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at + 8 <= b.len() {
+        let word = std.bytes.load_u64_le(b, at)
+        let odd = word ^ 0x7f7f7f7f7f7f7f7fu64
+        // The lowest mark is always right. Those above it may not be, and are not used.
+        let low = (word - 0x2020202020202020u64) & ~word
+        let marks = (low | (odd - 0x0101010101010101u64) & ~odd) & 0x8080808080808080u64
+        if marks == 0 {
+            at += 8
+            continue
+        }
+        at += marks.trailing_zeros() / 8
+        if b[at] != '\t' { return at }
+        at += 1
+    }
+    while at < b.len() && !is_control(b[at]) { at += 1 }
+    at
+}
+
+/// Whether a part of the bytes is this word, whose letters are small.
+priv fn is(b: [u8], from: u64, to: u64, word: str) -> bool { std.bytes.eq_ignore_ascii_case(b, from, to, word) }
+
+/// Whether these bytes are this word in large or small letters.
+pub fn same(b: [u8], word: str) -> bool { is(b, 0, b.len(), word) }
+
+/// A number of digits only, if it is short enough for one.
+pub fn number(b: [u8]) -> Option<u64> {
+    if b.is_empty() || b.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Goes through the words between the commas of a list. Returns where the next one is, or nothing at the end. `at` moves behind it.
+pub fn next_word(b: [u8], mut at: u64, to: u64) -> Option<(u64, u64)> {
+    while at < to {
+        let end = std.bytes.find_byte(b, at, to, ',')
+        let (from, till) = trimmed(b, at, end)
+        at = end + 1
+        if from < till { return .Some((from, till)) }
+    }
+    .None
+}
+
+/// The same part without spaces and tabs around it.
+pub fn trimmed(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (start, end) = (from, to)
+    while start < end && (b[start] == ' ' || b[start] == '\t') { start += 1 }
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t') { end -= 1 }
+    (start, end)
+}
+
+/// Whether one of the words of a list is this one.
+pub fn has_word(list: [u8], word: str) -> bool {
+    let at: u64 = 0
+    while next_word(list, mut at, list.len()) is .Some((from, to)) {
+        if is(list, from, to, word) { return true }
+    }
+    false
+}
+
+/// Whether a header says something about the connection, so it ends here.
+pub fn is_hop(name: [u8]) -> bool {
+    match name.len() {
+        2 => same(name, "te"),
+        6 => same(name, "expect"),
+        7 => same(name, "trailer") || same(name, "upgrade"),
+        10 => same(name, "connection") || same(name, "keep-alive"),
+        16 => same(name, "proxy-connection"),
+        17 => same(name, "transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// Reads a request. Its places are good for `b` as it is now.
+pub fn Head.read_request(mut head: Head, b: [u8]) {
+    head.reset()
+    head.lines(b)
+    if head.state == .Whole && !head.request_line(b) { head.state = .Bad }
+}
+
+/// Reads an answer. One to `HEAD` has no body, whatever it says.
+pub fn Head.read_answer(mut head: Head, b: [u8], to_head: bool) {
+    head.reset()
+    head.lines(b)
+    if head.state == .Whole && !head.status_line(b, to_head) { head.state = .Bad }
+}
+
+priv fn Head.reset(mut head: Head) {
+    let fields = std.mem.take(mut head.fields)
+    fields.clear()
+    head = Head { fields }
+}
+
+/// Reads all lines, and the headers in them.
+priv fn Head.lines(mut head: Head, b: [u8]) {
+    let start: u64 = 0
+    while true {
+        let end = next_control(b, start)
+        if end >= b.len() { return }
+        if b[end] != '\r' {
+            head.state = .Bad
+            return
+        }
+        if end + 1 == b.len() { return }
+        if b[end + 1] != '\n' {
+            head.state = .Bad
+            return
+        }
+        if start == 0 {
+            head.first = end
+        } else if start == end {
+            head.used = end + 2
+            // Both framings at once is how requests are smuggled.
+            head.state = if head.is_chunked && head.lengths > 0 { .Bad } else { .Whole }
+            if head.nominated > 0 { head.nominate(b) }
+            return
+        } else if !head.header(b, start, end) {
+            head.state = .Bad
+            return
+        }
+        start = end + 2
+    }
+}
+
+/// Reads a header line. Returns whether it is good.
+priv fn Head.header(mut head: Head, b: [u8], start: u64, end: u64) -> bool {
+    let colon = start
+    let odd = false
+    while colon < end && b[colon] != ':' {
+        let c = b[colon]
+        if !is_plain(c) {
+            if !is_token(c) { return false }
+            odd = true
+        }
+        colon += 1
+    }
+    if colon == start || colon == end || head.fields.len() == MOST_FIELDS { return false }
+    let (from, to) = trimmed(b, colon + 1, end)
+    if from != colon + 2 || to != end || b[colon + 1] != ' ' { head.is_unusual = true }
+    let field = Field { name: start.to_u32(), name_end: colon.to_u32(), value: from.to_u32(), value_end: to.to_u32(), odd }
+    if !head.own(b, mut field) { return false }
+    head.fields.push(field)
+    true
+}
+
+/// Looks closer at a header that may say something about the message itself. Returns whether it is good.
+priv fn Head.own(mut head: Head, b: [u8], mut field: Field) -> bool {
+    let (from, to) = (field.name.to_u64(), field.name_end.to_u64())
+    let value = b[field.value.to_u64()..field.value_end.to_u64()]
+    match to - from {
+        4 => {
+            if is(b, from, to, "host") {
+                head.hosts += 1
+                head.host = .Some(head.fields.len())
+            }
+        }
+        14 => {
+            if is(b, from, to, "content-length") {
+                let .Some(length) = number(value) else { return false }
+                if head.lengths > 0 && head.length != length { return false }
+                head.lengths += 1
+                head.length = length
+            }
+        }
+        10 => {
+            if is(b, from, to, "connection") {
+                field.ends = true
+                return head.connection(value)
+            }
+            field.ends = is(b, from, to, "keep-alive")
+        }
+        17 => {
+            if is(b, from, to, "transfer-encoding") {
+                // Nothing else is needed, and what others read differently is how requests are smuggled.
+                if head.is_chunked || !same(value, "chunked") { return false }
+                head.is_chunked = true
+                field.ends = true
+            }
+        }
+        2 | 6 | 7 | 16 => {
+            field.ends = is_hop(b[from..to])
+            if field.ends && to - from == 6 && same(value, "100-continue") { head.expects = true }
+            if field.ends && is(b, from, to, "upgrade") { head.upgrade = .Some(head.fields.len()) }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Reads what `Connection` says.
+priv fn Head.connection(mut head: Head, value: [u8]) -> bool {
+    let at: u64 = 0
+    while next_word(value, mut at, value.len()) is .Some((from, to)) {
+        if is(value, from, to, "close") {
+            head.closes = true
+        } else if is(value, from, to, "keep-alive") {
+            head.keeps = true
+        } else if is(value, from, to, "upgrade") {
+            head.wants_upgrade = true
+        } else if head.nominated == MOST_NOMINATED || is(value, from, to, "content-length") || is(value, from, to, "host") {
+            // Without its length, a body would be read as the start of somebody else's request.
+            return false
+        } else {
+            head.nominated += 1
+        }
+    }
+    true
+}
+
+/// Marks the headers that `Connection` names.
+priv fn Head.nominate(mut head: Head, b: [u8]) {
+    for i in 0..head.fields.len() {
+        let name = head.name(b, i)
+        let is_named = for k in 0..head.fields.len() {
+            if same(head.name(b, k), "connection") && names(head.value(b, k), name) { break true }
+        } else {
+            false
+        }
+        if is_named {
+            head.fields[i].gone = true
+            head.fields[i].ends = true
+        }
+    }
+}
+
+/// Whether a list has this name in it.
+priv fn names(list: [u8], name: [u8]) -> bool {
+    let at: u64 = 0
+    while next_word(list, mut at, list.len()) is .Some((from, to)) {
+        if same_bytes(list[from..to], name) { return true }
+    }
+    false
+}
+
+/// Whether both are the same but for large and small letters.
+pub fn same_bytes(one: [u8], other: [u8]) -> bool {
+    if one.len() != other.len() { return false }
+    for i in 0..one.len() {
+        if small(one[i]) != small(other[i]) { return false }
+    }
+    true
+}
+
+pub fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 0x20 } else { c } }
+
+/// Reads the first line of a request, once its headers are known. Returns whether all of it is good.
+priv fn Head.request_line(mut head: Head, b: [u8]) -> bool {
+    let end = head.first
+    let space = std.bytes.find_byte(b, 0, end, ' ')
+    // `GET / HTTP/1.1` is the shortest one with this method.
+    if space == 0 || end < space + 11 || b[end - 9] != ' ' { return false }
+    for i in 0..space {
+        if !is_token(b[i]) { return false }
+    }
+    let version = b[end - 8..end]
+    head.is_http11 = version.eq(b"HTTP/1.1")
+    if !head.is_http11 && (!version.eq(b"HTTP/1.0") || head.is_chunked) { return false }
+    head.method = space
+    head.target = space + 1
+    head.target_end = end - 9
+    for i in head.target..head.target_end {
+        // What follows a # is not part of a request, and others may not look behind it.
+        if b[i] <= ' ' || b[i] >= 0x7f || b[i] == '#' { return false }
+    }
+    if head.hosts > 1 || head.lengths > 1 || head.is_http11 && head.hosts == 0 { return false }
+    if !head.short_target(b) { return false }
+    head.keeps_alive = !head.closes && (head.is_http11 || head.keeps)
+    head.body = if head.is_chunked { .Chunked } else { .Length(head.length) }
+    if !head.wants_upgrade || !head.is_http11 { head.upgrade = .None }
+    head.expects = head.expects && head.is_http11
+    true
+}
+
+/// A proxy can be asked with a whole address, whose host has to be the one in `Host`. Only its path and query are kept.
+priv fn Head.short_target(mut head: Head, b: [u8]) -> bool {
+    let (from, to) = (head.target, head.target_end)
+    if b[from] == '/' || to - from == 1 && b[from] == '*' && b[0..head.method].eq(b"OPTIONS") { return true }
+    let after = if to - from > 7 && is(b, from, from + 7, "http://") {
+        from + 7
+    } else if to - from > 8 && is(b, from, from + 8, "https://") {
+        from + 8
+    } else {
+        return false
+    }
+    let path = std.bytes.find_byte(b, after, to, '/')
+    let .Some(host) = head.host else { return false }
+    if path == to || !same_bytes(b[after..path], head.value(b, host)) { return false }
+    head.target = path
+    true
+}
+
+/// Reads the first line of an answer. Returns whether it is good.
+priv fn Head.status_line(mut head: Head, b: [u8], to_head: bool) -> bool {
+    if head.first < 12 || !b[0..7].eq(b"HTTP/1.") || b[8] != ' ' { return false }
+    let .Some(status) = number(b[9..12]) else { return false }
+    head.is_http11 = b[7] == '1'
+    head.status = status.to_u16()
+    if to_head || status < 200 || status == 204 || status == 304 {
+        head.body = .Length(0)
+    } else if head.is_chunked {
+        if !head.is_http11 { return false }
+        head.body = .Chunked
+    } else if head.lengths > 0 {
+        head.body = .Length(head.length)
+    } else {
+        head.body = .UntilClose
+    }
+    head.keeps_alive = !head.closes && head.is_http11 && head.body != .UntilClose
+    if status != 101 { head.upgrade = .None }
+    true
+}
+
+pub fn Head.name(head: Head, b: [u8], i: u64) -> [u8] from { b } {
+    let field = head.fields[i]
+    b[field.name.to_u64()..field.name_end.to_u64()]
+}
+
+pub fn Head.value(head: Head, b: [u8], i: u64) -> [u8] from { b } {
+    let field = head.fields[i]
+    b[field.value.to_u64()..field.value_end.to_u64()]
+}
+
+/// The number of the next header with this name, whose letters are small, from number `at` on.
+pub fn Head.find(head: Head, b: [u8], name: str, at: u64) -> Option<u64> {
+    for i in at..head.fields.len() {
+        let field = head.fields[i]
+        if !field.gone && (field.name_end - field.name).to_u64() == name.len() && same(head.name(b, i), name) { return .Some(i) }
+    }
+    .None
+}

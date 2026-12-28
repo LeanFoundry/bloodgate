@@ -1,0 +1,102 @@
+/// Reads a body that comes in chunks.
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+@derive(Copy, Eq)
+priv enum At {
+    Size,
+    Extension,
+    SizeEnd,
+    Content,
+    ContentReturn,
+    ContentEnd,
+    /// The start of a line after the last chunk.
+    Line,
+    Trailer,
+    TrailerEnd,
+    LastEnd,
+    Done,
+    Bad,
+}
+
+/// So long may be what says nothing of use.
+priv const MOST_WASTE: u64 = 8192
+
+/// How far a body is read.
+@derive(Copy)
+pub struct Chunks {
+    priv at: At = .Size
+    /// How much of the chunk is still to come.
+    priv left: u64 = 0
+    priv digits: u64 = 0
+    priv waste: u64 = 0
+}
+
+/// A part of the content, and where to read on.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub from: u64
+    pub to: u64
+    pub next: u64
+}
+
+pub fn Chunks.is_done(chunks: Chunks) -> bool { chunks.at == .Done }
+pub fn Chunks.is_bad(chunks: Chunks) -> bool { chunks.at == .Bad }
+
+/// Reads on from `from` to the end of the next part of the content. The part is empty if there is none in these bytes, or if the body is
+/// over or breaks the rules.
+pub fn Chunks.next(mut chunks: Chunks, b: [u8], from: u64) -> Run {
+    let at = from
+    while at < b.len() && chunks.at != .Done && chunks.at != .Bad {
+        if chunks.at == .Content {
+            let end = at + (if chunks.left < b.len() - at { chunks.left } else { b.len() - at })
+            chunks.left -= end - at
+            if chunks.left == 0 { chunks.at = .ContentReturn }
+            return Run { from: at, to: end, next: end }
+        }
+        chunks.at = chunks.step(b[at])
+        at += 1
+    }
+    Run { from: at, to: at, next: at }
+}
+
+priv fn hex(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { return .Some((low - 'a').to_u64() + 10) }
+    .None
+}
+
+/// What comes after this byte, which is none of the content.
+priv fn Chunks.step(mut chunks: Chunks, c: u8) -> At {
+    match chunks.at {
+        .Size => {
+            if hex(c) is .Some(digit) {
+                // A chunk of 2^60 bytes never ends anyway.
+                if chunks.digits == 15 { return .Bad }
+                chunks.left = chunks.left * 16 + digit
+                chunks.digits += 1
+                return .Size
+            }
+            if chunks.digits == 0 { return .Bad }
+            if c == '\r' { .SizeEnd } else if c == ';' || c == ' ' || c == '\t' { .Extension } else { .Bad }
+        }
+        .Extension => { if c == '\r' { .SizeEnd } else { chunks.wasted(c, .Extension) } }
+        .SizeEnd => {
+            chunks.digits = 0
+            if c != '\n' { .Bad } else if chunks.left == 0 { .Line } else { .Content }
+        }
+        .ContentReturn => { if c == '\r' { .ContentEnd } else { .Bad } }
+        .ContentEnd => { if c == '\n' { .Size } else { .Bad } }
+        .Line => { if c == '\r' { .LastEnd } else { chunks.wasted(c, .Trailer) } }
+        .Trailer => { if c == '\r' { .TrailerEnd } else { chunks.wasted(c, .Trailer) } }
+        .TrailerEnd => { if c == '\n' { .Line } else { .Bad } }
+        .LastEnd => { if c == '\n' { .Done } else { .Bad } }
+        .Content | .Done | .Bad => .Bad,
+    }
+}
+
+priv fn Chunks.wasted(mut chunks: Chunks, c: u8, then: At) -> At {
+    chunks.waste += 1
+    if is_control(c) || chunks.waste > MOST_WASTE { .Bad } else { then }
+}

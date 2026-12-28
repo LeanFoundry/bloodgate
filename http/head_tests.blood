@@ -1,0 +1,166 @@
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+/// The method, the target, and the headers that are passed on.
+priv fn read(text: str) -> Option<str> {
+    let head = Head {}
+    head.read_request(text)
+    if head.state != .Whole { return .None }
+    let out = "${lossy(text[0..head.method])} ${lossy(text[head.target..head.target_end])}"
+    for i in 0..head.fields.len() {
+        if !head.fields[i].ends { out.push("|${lossy(head.name(text, i))}: ${lossy(head.value(text, i))}") }
+    }
+    .Some(out)
+}
+
+priv fn lossy(b: [u8]) -> str { std.bytes.to_str(b) catch { std.Malformed { .. } => "?" } }
+
+priv fn may_name(names: str) -> bool {
+    read("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: $names\r\n\r\n").is_some()
+}
+
+test "headers about the connection end here, and those that Connection names" {
+    assert read("GET /a?b=1 HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, X-Secret\r\nX-Secret: 1\r\nAccept: */*\r\n\r\n")
+        == .Some("GET /a?b=1|Host: x|Accept: */*")
+    assert may_name("close, X-A") && may_name("a,".repeat(10))
+    for wrong in ["Content-Length", "close,CONTENT-length", "host", "X-A , Host,", "a,".repeat(11)] { assert !may_name(wrong) }
+}
+
+test "what Connection names is not there for anybody" {
+    let text = "GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nConnection: a, b\r\nC: 2\r\nB: 3\r\na: 4\r\nD: 5\r\n\r\n"
+    let head = Head {}
+    head.read_request(text)
+    assert head.find(text, "a", 0).is_none() && head.find(text, "b", 0).is_none()
+    assert head.find(text, "d", 0) == .Some(6) && head.find(text, "d", 7).is_none()
+}
+
+test "values are read without the space around them" {
+    let text = "GET / HTTP/1.1\r\nHost:x\r\nA:  1 \r\nTE: trailers\r\nB:\t2\r\nC:\r\nKeep-Alive: 5\r\nD: 3 4\r\n\r\n"
+    assert read(text) == .Some("GET /|Host: x|A: 1|B: 2|C: |D: 3 4")
+    let head = Head {}
+    head.read_request(text)
+    assert head.is_unusual
+    head.read_request("GET / HTTP/1.1\r\nHost: x\r\nA_b: 1 2\r\n\r\n")
+    assert !head.is_unusual && head.fields[1].odd && !head.fields[0].odd
+}
+
+test "a head is read once all of it is there" {
+    let whole = "GET /${"a".repeat(70)} HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n"
+    let head = Head {}
+    for length in 0..whole.len() {
+        head.read_request(whole[0..length])
+        assert head.state == .Partial
+    }
+    head.read_request("${whole}rest")
+    assert head.state == .Whole && head.used == whole.len()
+}
+
+test "every control character is found" {
+    for c in 0u64..256 {
+        for at in [0u64, 1, 6, 7, 8, 15, 62, 99] {
+            let bytes = std.bytes.Bytes.zeroed(100)
+            for i in 0u64..100 { bytes.set(i, 'x') }
+            bytes.set(at, c.to_u8())
+            assert next_control(bytes, 0) == (if is_control(c.to_u8()) { at } else { 100 })
+            // A strange byte in front does not hide or move it.
+            bytes.set(at, 0x01)
+            if at > 0 {
+                bytes.set(at - 1, if is_control(c.to_u8()) { 0x80 } else { c.to_u8() })
+                assert next_control(bytes, 0) == at
+            }
+        }
+    }
+}
+
+test "ambiguous requests are refused" {
+    for bad in [
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +0\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\nX: b\r\n\r\n",
+        "GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /a#?b HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\n folded: b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nX: b\0c\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nX: b\rc\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nX: b\r\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\n: b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nX\r\n\r\n",
+        "GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
+        "GET / a HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /ä HTTP/1.1\r\nHost: a\r\n\r\n",
+        "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        " / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+    ] {
+        let head = Head {}
+        head.read_request(bad)
+        assert head.state == .Bad
+    }
+    assert read("GET / HTTP/1.1\r\nHost: a\r\n${"b: c\r\n".repeat(99)}\r\n").is_some()
+    assert read("GET / HTTP/1.1\r\nHost: a\r\n${"b: c\r\n".repeat(100)}\r\n").is_none()
+}
+
+priv fn body_name(body: Body) -> str {
+    match body {
+        .Length(length) => "Length($length)",
+        .Chunked => "Chunked",
+        .UntilClose => "UntilClose",
+    }
+}
+
+priv fn request_framing(more: str) -> str {
+    let text = "POST / HTTP/1.1\r\nHost: a\r\n$more\r\n"
+    let head = Head {}
+    head.read_request(text)
+    if head.state == .Whole { "${body_name(head.body)} ${head.expects} ${head.upgrade.is_some()}" } else { "bad" }
+}
+
+test "a head says what belongs to its body" {
+    assert request_framing("") == "Length(0) false false"
+    assert request_framing("Content-Length: 7\r\nExpect: 100-Continue\r\n") == "Length(7) true false"
+    assert request_framing("Transfer-Encoding: Chunked\r\n") == "Chunked false false"
+    assert request_framing("Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n") == "Length(0) false true"
+    assert request_framing("Upgrade: websocket\r\n") == "Length(0) false false"
+    for bad in ["gzip, chunked", "chunked, chunked", "identity", "", "chunked\r\nTransfer-Encoding: chunked", " chunked;x"] {
+        assert request_framing("Transfer-Encoding: $bad\r\n") == "bad"
+    }
+    assert read("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n").is_none()
+}
+
+priv fn keeps(version: str, more: str) -> bool {
+    let head = Head {}
+    head.read_request("GET / HTTP/$version\r\nHost: a\r\n$more\r\n")
+    head.keeps_alive
+}
+
+test "a connection stays open as its version says" {
+    assert keeps("1.1", "") && !keeps("1.1", "Connection: close\r\n") && !keeps("1.0", "") && keeps("1.0", "Connection: Keep-Alive\r\n")
+}
+
+test "whole addresses are read" {
+    assert read("GET http://a.example/x?y HTTP/1.1\r\nHost: A.example\r\n\r\n") == .Some("GET /x?y|Host: A.example")
+    assert read("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").is_some()
+    for bad in ["GET *", "GET http://b/x", "GET ftp://a/x", "GET http://a", "GET a", "CONNECT a:443", "GET //a/x#"] {
+        assert read("$bad HTTP/1.1\r\nHost: a\r\n\r\n").is_none()
+    }
+}
+
+priv fn answer_framing(text: str, to_head: bool) -> str {
+    let head = Head {}
+    head.read_answer(text, to_head)
+    if head.state == .Whole { "${head.status} ${body_name(head.body)} ${head.keeps_alive}" } else { "bad" }
+}
+
+test "an answer says how its body ends" {
+    assert answer_framing("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false) == "200 Length(5) true"
+    assert answer_framing("HTTP/1.1 200\r\nContent-Length: 5\r\n\r\n", true) == "200 Length(0) true"
+    assert answer_framing("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", false) == "304 Length(0) true"
+    assert answer_framing("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", false) == "200 Chunked true"
+    assert answer_framing("HTTP/1.0 200 OK\r\n\r\n", false) == "200 UntilClose false"
+    assert answer_framing("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", false) == "bad"
+    for bad in ["HTTP/2 200 OK", "HTTP/1.1 2x0 OK", "HTTP/1.1", "HTTQ/1.1 200 OK"] { assert answer_framing("$bad\r\n\r\n", false) == "bad" }
+}

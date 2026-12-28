@@ -1,0 +1,57 @@
+/// Nothing that a visitor sends may stop the program.
+namespace http
+
+priv const PIECES: [str; 36] = [
+    "GET ", "POST ", "/", "/a?b=c", " HTTP/1.1", " HTTP/1.0", "\r\n", "\r\n\r\n", "\r", "\n", "Host: a", "Host: b", "Content-Length: ", "5", "0",
+    "Transfer-Encoding: chunked", "Connection: ", "close", "keep-alive", "upgrade", ", ", ":", ": ", "\t", " ", "\0", "é", "http://a", "%2e", "%2F", "..",
+    "%", ";", "a", "bytes=", "-",
+]
+
+priv fn piece(mut t: std.Tape) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if t.bool() { out.push_str("GET / HTTP/1.1\r\nHost: a\r\n") }
+    for _ in 0u64..t.pick(30) {
+        if t.pick(8) == 0 { out.push_byte(t.pick(256).to_u8()) } else { out.push_str(PIECES[t.pick(PIECES.len())]) }
+    }
+    out
+}
+
+test "every message has an answer" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let head = Head {}
+    for _ in 0..50 {
+        let text = piece(mut t)
+        head.read_request(text)
+        if head.state == .Whole {
+            assert head.used <= text.len() && head.target < head.target_end
+            for i in 0..head.fields.len() { assert !head.name(text, i).is_empty() && head.value(text, i).len() < text.len() }
+            // The same bytes one by one end at the same place.
+            let other = Head {}
+            other.read_request(text.view_range(0, head.used - 1))
+            assert other.state == .Partial
+        }
+        head.read_answer(text, t.bool())
+        assert head.state != .Whole || head.used >= 16
+        // A clean path stays as it is, and leads nowhere else.
+        if clean(text) is .Other(path) {
+            assert path.byte(0) == '/' && std.bytes.find_byte(path, 0, path.len(), 0) == path.len()
+            let out = std.bytes.Bytes.new()
+            encode(path, mut out)
+            match clean(out) {
+                .Same => { assert std.bytes.eq(out, path) }
+                .Other(again) => { assert std.bytes.eq(again, path) }
+                .Bad => { assert false }
+            }
+        }
+        if range(text, 100) is .Part(from, to) { assert from < to && to <= 100 }
+        let _ = read_date(text)
+        let _ = bare_host(text)
+        let chunks = Chunks {}
+        let at: u64 = 0
+        while at < text.len() && !chunks.is_done() && !chunks.is_bad() {
+            let run = chunks.next(text, at)
+            assert run.next > at && run.to <= text.len()
+            at = run.next
+        }
+    }
+}

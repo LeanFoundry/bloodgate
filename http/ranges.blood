@@ -1,0 +1,43 @@
+/// Which bytes of a content are asked for.
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+@derive(Copy, Eq, Show)
+pub enum Wanted {
+    /// Also for what cannot be read, and for several parts at once.
+    All,
+    /// From the first byte to the one behind the last.
+    Part(u64, u64),
+    /// The content is not that long.
+    None,
+}
+
+/// Reads the header `Range` for a content of this length.
+pub fn range(text: [u8], length: u64) -> Wanted {
+    if text.len() < 6 || !is(text, 0, 6, "bytes=") { return .All }
+    let (start, end) = trimmed(text, 6, text.len())
+    let hyphen = std.bytes.find_byte(text, start, end, '-')
+    if hyphen == end { return .All }
+    if hyphen == start {
+        let .Some(last) = long_number(text[hyphen + 1..end]) else { return .All }
+        if last == 0 || length == 0 { return .None }
+        return .Part(if last < length { length - last } else { 0 }, length)
+    }
+    let .Some(from) = long_number(text[start..hyphen]) else { return .All }
+    let to = length
+    if hyphen + 1 < end {
+        let .Some(last) = long_number(text[hyphen + 1..end]) else { return .All }
+        if last < from { return .All }
+        if last < length { to = last + 1 }
+    }
+    if from >= length { .None } else { .Part(from, to) }
+}
+
+/// A number of digits only, up to the largest one of 64 bits.
+priv fn long_number(text: [u8]) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let at: u64 = 0
+    let n: Option<u64> = try std.bytes.parse_u64(text, 10, mut at)
+    if at != text.len() || text[0] == '+' { return .None }
+    n
+}

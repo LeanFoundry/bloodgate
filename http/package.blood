@@ -1,0 +1,4 @@
+/// HTTP/1.1 as bytes: heads, chunked bodies, paths, dates and ranges. It opens nothing and allocates little.
+Package {
+    name: "http"
+}

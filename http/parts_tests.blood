@@ -1,0 +1,99 @@
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+/// The content of a body that comes in pieces, and how much was used, or nothing if it is bad.
+priv fn content(pieces: Vec<str>) -> Option<(str, u64, bool)> {
+    let chunks = Chunks {}
+    let out = ""
+    let used: u64 = 0
+    for piece in pieces {
+        let at: u64 = 0
+        while at < piece.len() && !chunks.is_done() {
+            let run = chunks.next(piece, at)
+            if chunks.is_bad() { return .None }
+            out.push(piece[run.from..run.to])
+            at = run.next
+        }
+        used += at
+    }
+    .Some((out, used, chunks.is_done()))
+}
+
+test "chunks are read wherever they are cut" {
+    let whole = "5\r\nhello\r\n1;name=\"value\"\r\n \r\n00a\r\n0123456789\r\n000\r\nX-Sum: 1\r\n\r\nNEXT"
+    for first in 0..whole.len() {
+        for second in first..whole.len() {
+            assert content([whole[0..first].clone(), whole[first..second].clone(), whole[second..].clone()])
+                == .Some(("hello 0123456789", whole.len() - 4, true))
+        }
+    }
+    for bad in [
+        "\r\n", "g\r\n", "5\nhello", "5\r\nhelloX", "5\r\nhello\n", "-1\r\n", "0x5\r\n", " 5\r\n", "1111111111111111\r\n", "5;a\0\r\n",
+        "0\r\n\n", "0\r\na\n", ";a\r\n", "5;${"a".repeat(9000)}",
+    ] {
+        assert content([bad.clone()]).is_none()
+    }
+}
+
+priv fn cleaned(path: str) -> str {
+    match clean(path) {
+        .Same => "same",
+        .Bad => "bad",
+        .Other(new) => new.to_str() catch { std.Malformed { .. } => "not a text" },
+    }
+}
+
+test "paths are cleaned" {
+    for path in ["/", "/a/b.html", "/a.b/c"] { assert cleaned(path) == "same" }
+    for (path, expected) in [
+        ("/a//b", "/a/b"), ("/a/./b/", "/a/b/"), ("/a/b/../c", "/a/c"), ("/a/b/..", "/a/"), ("/%61%2Fb", "/a/b"), ("/a/%2e%2e/b", "/b"),
+        ("/.well-known/x", "/.well-known/x"), ("//", "/"), ("/caf%C3%A9 ", "/café "), ("/a/..", "/"),
+    ] {
+        assert cleaned(path) == expected
+    }
+    for path in ["/..", "/a/../../b", "/%2e%2e/etc/passwd", "/a%", "/a%4", "/%zz", "/a%00b"] { assert cleaned(path) == "bad" }
+}
+
+test "paths and addresses are encoded" {
+    let out = std.bytes.Bytes.new()
+    encode("/a b/é?#%\r\n~", mut out)
+    assert out.to_str()? == "/a%20b/%C3%A9%3F%23%25%0D%0A~"
+    out.clear()
+    escape("a&b+c d", true, mut out)
+    escape("&+", false, mut out)
+    assert out.to_str()? == "a%26b%2Bc%20d&+"
+    out.clear()
+    keep_in_line("/a?b=%20\r\nc é", mut out)
+    assert out.to_str()? == "/a?b=%20%0D%0Ac%20%C3%A9"
+}
+
+test "the name of a host has no port" {
+    for (host, name) in [("a.test:8080", "a.test"), ("[::1]:80", "[::1]"), ("a.test.", "a.test"), ("a.test.:80", "a.test"), ("", ""), ("[", "[")] {
+        assert std.bytes.eq(bare_host(host), name)
+    }
+}
+
+test "ranges are read" {
+    for (text, expected) in [
+        ("bytes=0-4", Wanted.Part(0, 5)), ("Bytes=3-", .Part(3, 10)), ("bytes=-3", .Part(7, 10)), ("bytes=-30", .Part(0, 10)),
+        ("bytes=8-100", .Part(8, 10)), ("bytes=10-", .None), ("bytes=-0", .None), ("bytes=5-4", .All), ("bytes=0-1,3-4", .All),
+        ("bytes=+1-2", .All), ("bytes=", .All), ("lines=1-2", .All), ("bytes=99999999999999999999999-", .All),
+        ("bytes=0-18446744073709551615", .Part(0, 10)),
+    ] {
+        assert range(text, 10) == expected
+    }
+    assert range("bytes=0-", 0) == .None && range("bytes=-1", 0) == .None
+}
+
+test "dates are written and read" {
+    for (seconds, text) in [
+        (0u64, "Thu, 01 Jan 1970 00:00:00 GMT"), (951_782_400, "Tue, 29 Feb 2000 00:00:00 GMT"),
+        (1_798_286_399, "Sat, 26 Dec 2026 11:59:59 GMT"), (4_102_444_800, "Fri, 01 Jan 2100 00:00:00 GMT"),
+    ] {
+        assert date(seconds) == text && read_date(text) == .Some(seconds)
+    }
+    for text in ["", "Sat, 26 Dec 2026", "Sat, 26 Foo 2026 12:39:59 GMT", "Sat, 99 Dec 2026 12:39:59 GMT", "Sat, 26 Dec 2026 12:39:59 WIB"] {
+        assert read_date(text).is_none()
+    }
+    assert date(std.u64.MAX).ends_with("GMT")
+}

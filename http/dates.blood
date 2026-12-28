@@ -1,0 +1,37 @@
+/// Dates as HTTP writes them.
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+/// The date in seconds since 1970, such as `Sat, 26 Dec 2026 11:59:59 GMT`.
+pub fn date(seconds: u64) -> str {
+    // The largest time that std can count is in the year 2262.
+    let most = 9_223_372_036u64
+    let ns = (if seconds < most { seconds } else { most }).to_i64() * 1_000_000_000
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns }), "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Reads a date in the form that `date` writes.
+pub fn read_date(text: [u8]) -> Option<u64> {
+    if text.len() != 29 || !text[3..5].eq(b", ") || !text[25..29].eq(b" GMT") { return .None }
+    if text[7] != ' ' || text[11] != ' ' || text[16] != ' ' || text[19] != ':' || text[22] != ':' { return .None }
+    let day = number(text[5..7]) ?? { return .None }
+    let year = number(text[12..16]) ?? { return .None }
+    let hour = number(text[17..19]) ?? { return .None }
+    let minute = number(text[20..22]) ?? { return .None }
+    let second = number(text[23..25]) ?? { return .None }
+    let month: u64 = for i in 0..MONTHS.len() {
+        if text[8..11].eq(MONTHS[i]) { break i }
+    } else {
+        return .None
+    }
+    if year < 1970 || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
+    // Counted from March on, the leap day is the last of the year.
+    let (y, m) = if month < 2 { (year - 1, month + 10) } else { (year, month - 2) }
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1
+    // The day 0 of 1970.
+    let first = 719_468u64
+    if days < first { return .None }
+    .Some((days - first) * 86_400 + hour * 3600 + minute * 60 + second)
+}
