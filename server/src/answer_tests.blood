@@ -121,6 +121,28 @@ test "lines of the configuration are in the answer" {
     }
 }
 
+test "a block does not believe those that only its neighbours trust" {
+    let place = "/proc/self/cwd/local/server-test-trust"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let asker = Asker.new(place, "trust 0.0.0.0/8 from X-Forwarded-For\nrespond 200 {client}\n/own/* { trust 10.0.0.0/8 from X-Forwarded-For }")?
+        assert asker.ask(get("/", "X-Forwarded-For: 192.0.2.7\r\n")).ends_with("||192.0.2.7")
+        assert asker.ask(get("/own/x", "X-Forwarded-For: 192.0.2.7\r\n")).ends_with("||0.0.0.0")
+    }
+}
+
+test "a list shows names, and nothing in them becomes a part of the page" {
+    let place = "/proc/self/cwd/local/server-test-list"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/www/<b>&\"{x}", "1")?
+        let asker = Asker.new(place, "files $place/www\nlist on")?
+        assert asker.ask(get("/", "")).contains(r#"<span>&lt;b&gt;&amp;&quot;&#123;x}</span>"#)
+    }
+}
+
 test "a link without a good signature is let in only where the configuration says so" {
     let place = "/proc/self/cwd/local/server-test-signed"
     provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {

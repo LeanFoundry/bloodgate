@@ -198,6 +198,8 @@ priv fn push_shown(name: [u8], mut out: std.bytes.Bytes) {
             out.push_str("&gt;")
         } else if c == '"' {
             out.push_str("&quot;")
+        } else if c == '{' {
+            out.push_str("&#123;")
         } else {
             out.push_byte(c)
         }

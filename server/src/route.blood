@@ -76,6 +76,7 @@ fn begin(setup: Setup, mut desk: Desk, mut visit: Visit, https: Option<u16>) -> 
 priv fn believe(setup: Setup, mut visit: Visit) {
     visit.client = visit.came.from
     visit.client_port = visit.came.from_port
+    visit.believed = setup.config.areas[visit.area].settings
     let settings = setup.settings_of(visit.area)
     if settings.trust.is_empty() { return }
     let .Some(name) = settings.trust_header else { return }
@@ -167,7 +168,7 @@ priv fn enter(setup: Setup, mut desk: Desk, mut visit: Visit) -> Turn needs { st
 
 /// Has a block answer as it is in one of its cases.
 priv fn stand(setup: Setup, mut visit: Visit, block: u64, case: u64) {
-    let before = setup.config.areas[visit.area].settings
+    let before = visit.believed
     visit.area = setup.config.in_case(block, case)
     visit.case = case
     // It may trust others than the one before.

@@ -101,6 +101,8 @@ struct Visit {
 
     client: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
     client_port: u16 = 0
+    /// The settings that `client` was believed by.
+    believed: u64 = 0
     groups: Groups = Groups {}
     slots: Vec<Slot> = []
     /// The same for names that only a table knows, which is asked while a text is written.
