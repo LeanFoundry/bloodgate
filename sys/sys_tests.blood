@@ -95,3 +95,20 @@ test "who may enter" {
     assert folder.lets_in(5, [9]) && folder.lets_in(7, [9, 6]) && folder.lets_in(0, []) && !folder.lets_in(7, [9])
     assert !(Status { mode: 0o040077, user: 5, group: 6 }).lets_in(5, [6])
 }
+
+test "a child enters a folder, has room for files, and says how it ended" {
+    provide { Linux } {
+        let child = Linux.fork()?
+        if child == 0 {
+            let _ = Linux.enter("/proc/self") ?? -1
+            let own = Status {}
+            let is_there = (try Linux.status_at(HERE, b"cmdline", 1, mut own)) is .Ok(_)
+            let room = Linux.room() ?? 0
+            let is_away = (try Linux.enter("/no/such/folder")) is .Err(_)
+            let _ = Linux.leave(if is_there && room > 0 && is_away { 7 } else { 1 })
+        }
+        let status: i32 = 0
+        while Linux.ended(mut status)? != child {}
+        assert status >> 8 == 7
+    }
+}

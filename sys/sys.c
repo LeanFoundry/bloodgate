@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -242,3 +243,23 @@ int32_t bloodgate_become(uint32_t user, const uint32_t *groups, uint64_t count) 
         return -1;
     return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 }
+
+/* Relative names start in this folder from now on. */
+int32_t bloodgate_enter(const uint8_t *name, uint64_t length) {
+    char text[4096];
+    return name_of(name, length, text) < 0 ? -1 : chdir(text);
+}
+
+/* Allows as many open files as the system lets this process have. Returns how many. */
+int64_t bloodgate_room(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) < 0)
+        return -1;
+    limit.rlim_cur = limit.rlim_max;
+    if (setrlimit(RLIMIT_NOFILE, &limit) < 0)
+        return -1;
+    return limit.rlim_cur > INT32_MAX ? INT32_MAX : (int64_t)limit.rlim_cur;
+}
+
+/* Ends this process at once. */
+int32_t bloodgate_leave(int32_t with) { _exit(with); }

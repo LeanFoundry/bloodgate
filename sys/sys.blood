@@ -41,6 +41,9 @@ pub extern service Linux {
     fn instead(from: i32, to: i32) -> i32 fails { std.os.Errno } = "bloodgate_instead"
     fn end(of: i32, is_other: i32, mut address: [u8], mut port: u32) -> i32 fails { std.os.Errno } = "bloodgate_end"
     fn become(user: u32, groups: [u32]) -> i32 fails { std.os.Errno } = "bloodgate_become"
+    fn enter(folder: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_enter"
+    fn room() -> i64 fails { std.os.Errno } = "bloodgate_room"
+    fn leave(with: i32) -> i32 = "bloodgate_leave"
 }
 
 /// Numbers of signals.
