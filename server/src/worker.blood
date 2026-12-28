@@ -147,6 +147,7 @@ struct Worker {
     freed_ups: Vec<u64> = []
     ups_of: Upstream
     lookup: Lookup = Lookup {}
+    checks: Vec<Check> = []
     jobs: Vec<Job> = []
     free_jobs: Vec<u64> = []
     ups: Vec<Up> = []
@@ -805,6 +806,8 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
                 w.on_client(id, event, mut s)
             } else if id < DOORS {
                 w.on_up(id - UPS, event, mut s)
+            } else if id >= CHECKS && id < LOOKUP {
+                w.hear_check(id - CHECKS, mut s)
             } else if id == LOOKUP {
                 w.hear_names(mut s)
             } else if id == LINE {
@@ -827,6 +830,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             w.answer_all(i, mut s)
         }
         w.look_up()
+        w.check_passwords()
         if w.now.steady >= w.soonest { w.look_around(mut s) }
         while !w.freed.is_empty() { w.free.push(w.freed.pop() ?? NONE) }
         while !w.freed_ups.is_empty() { w.free_ups.push(w.freed_ups.pop() ?? NONE) }

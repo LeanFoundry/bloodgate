@@ -130,6 +130,10 @@ struct Visit {
     depth: u64 = 0
     /// What came of the last look at the signature of the link, and the block whose settings asked for it.
     signed: Option<(u64, Signature)> = .None
+    /// What came of the last look at its password, and the settings that asked for it: 0, or the status for somebody who does not get in.
+    login: Option<(u64, u16)> = .None
+    /// Stands for the password that is looked at.
+    sum: Sum = Sum {}
     /// The limits that it counts for until it is over.
     counted: Vec<Counted> = []
 }
@@ -183,6 +187,7 @@ fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
     if visit.reply.status > 0 || !visit.reply.address.is_empty() { visit.reply = Reply {} }
     visit.depth = 0
     visit.signed = .None
+    visit.login = .None
     visit.counted.clear()
 }
 

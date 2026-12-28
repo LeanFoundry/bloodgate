@@ -186,11 +186,54 @@ fn Ready.replaces(ready: Ready, name: [u8]) -> bool {
     false
 }
 
+/// The settings of all blocks of a site.
+priv fn settings_in(model: config.Config, site: config.Site) -> Vec<u64> {
+    let blocks: Vec<u64> = [site.area]
+    for named in site.named.values() { blocks.push(named) }
+    let all: Vec<u64> = []
+    let is_seen: Vec<bool> = Vec.filled(model.areas.len(), false)
+    while !blocks.is_empty() {
+        let number: u64 = blocks.pop() ?? NONE
+        if number >= is_seen.len() || is_seen[number] { continue }
+        is_seen[number] = true
+        let area: view config.Area = model.areas[number]
+        all.push(area.settings)
+        for one in area.cases { blocks.push(one) }
+        for one in area.exact.values() { blocks.push(one) }
+        for one in area.starts { blocks.push(one.1) }
+        for one in area.patterns { blocks.push(one.1) }
+    }
+    all
+}
+
+/// The headers that say to an application who is logged in, in small letters.
+priv fn of_logins(model: config.Config, settings: [u64]) -> Vec<str> {
+    let is_of_login: fn(config.Value) -> bool = { value: config.Value => value == .Plain(.User) }
+    let names: Vec<str> = []
+    for number in settings {
+        for line in model.settings[number].app_headers {
+            match line.change {
+                .Set(text) | .Add(text) => { if has_value(model, text, 4, is_of_login) { names.push(line.name.ascii_lower_str()) } }
+                .Remove => ()
+            }
+        }
+    }
+    names
+}
+
 fn Setup.new(move model: config.Config, machine: str) -> Setup needs { std.sys.Random } fails { std.os.Errno } {
     let ready: Vec<Ready> = []
     for settings in model.settings { ready.push(Ready.new(model, settings)) }
     let shows_hidden: Vec<bool> = []
     for area in model.areas { shows_hidden.push(area.title.contains("/.") || area.title.contains("/\\.")) }
+    // An application believes these headers, so nobody brings one along, also where no login stands in front of it.
+    for site in model.sites {
+        let own = settings_in(model, site)
+        let names = of_logins(model, own)
+        for number in own {
+            for name in names { if !ready[number].replaced.contains(name) { ready[number].replaced.push(name.clone()) } }
+        }
+    }
     let setup = Setup {
         ready
         kinds: config.known_types()

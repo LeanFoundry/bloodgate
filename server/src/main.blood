@@ -6,7 +6,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     if served(args, folder ?? "/") is .Some(path) {
         provide { sys.Linux } { return keep(path) }
     }
-    let answered = answer(args, folder ?? "/")
+    let answered = Answered {}
+    provide { sys.Linux } { answered = answer(args, folder ?? "/") }
     // Somebody who closes the other end, like `head`, has read enough.
     let _: Option<()> = try std.sys.Stdio.write_out(answered.out)
     let _: Option<()> = try std.sys.Stdio.write_err_bytes(answered.err)

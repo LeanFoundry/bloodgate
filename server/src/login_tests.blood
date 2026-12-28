@@ -1,0 +1,99 @@
+/// Who comes in with a name and a password, on a server with one worker.
+namespace bloodgate
+
+/// The numbers of the answers for these, each `name:password` in base64.
+priv fn comes_in(door: str, path: str, who: [str]) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let all = ""
+    for one in who {
+        let answer = talk(door, "${asks("GET $path")}Authorization: Basic $one\r\n\r\n")
+        if answer.len() < 12 { all.push("? ") } else { all.push("${answer[9..12]} ") }
+    }
+    all
+}
+
+test "only a right password lets in, and nobody else waits for its check" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-login"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        // alice has the password "secret", and slow has it too, with a check that takes four times as long. bob has "bobs".
+        let users = "# staff\nalice:$$2y$$10$$abcdefghijklmnopqrstuuqflPDzB6gcMhKa1rZqKiun2YGL5sa2u\nbob:{PLAIN}bobs\ncarol:rl0uE5lhgmpEQ\nslow:$$2y$$12$$abcdefghijklmnopqrstuuT1Iwu6o8Wx7BoOyIMHfgVJq6JO/IJhW\n"
+        std.sys.write_text("$place/users", users)?
+        let lines = " login users \"The \\\"staff\\\"\"\n app unix:$place/app\n app-header X-User {user}\n /some/* login users \"Some\" for bob\n /open/* login off\n /own/* { login off; app-header X-User nobody }\n /none/* login nowhere \"None\"\n /any/* { need any; allow 127.0.0.2; deny all }\n /both/* { deny all }\n"
+        std.sys.write_text("$place/a.conf", "workers 1\nuser root\nhttp://a.test {\n listen unix:$door\n$lines}\n")?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let is_there = comes(door, "${asks("GET /open/x")}\r\n", "200 OK")
+        expect(is_there.ends_with("ok"), "it is there: $is_there")?
+
+        let (alice, bob, slow) = ("YWxpY2U6c2VjcmV0", "Ym9iOmJvYnM=", "c2xvdzpzZWNyZXQ=")
+        // alice:Secret, alice:, mallory:secret, bob:secret, carol:secret
+        let wrong: Vec<str> = ["YWxpY2U6U2VjcmV0", "YWxpY2U6", "bWFsbG9yeTpzZWNyZXQ=", "Ym9iOnNlY3JldA==", "Y2Fyb2w6c2VjcmV0"]
+        let nobody = talk(door, "${asks("GET /x")}\r\n")
+        expect(nobody.starts_with("HTTP/1.1 401 ") && nobody.contains("\r\nwww-authenticate: Basic realm=\"The \\\"staff\\\"\", charset=\"UTF-8\"\r\n"), "it asks: $nobody")?
+        let bad = comes_in(door, "/x", wrong)
+        expect(bad == "401 401 401 401 401 ", "wrong ones: $bad")?
+        let good = comes_in(door, "/x", [alice.clone(), bob.clone(), alice.clone()])
+        expect(good == "200 200 200 ", "right ones: $good")?
+        let other = talk(door, "${asks("GET /x")}Authorization: Bearer $alice\r\n\r\n")
+        expect(other.starts_with("HTTP/1.1 401 "), "something else than a password: $other")?
+        let two = talk(door, "${asks("GET /x")}Authorization: Basic $alice\r\nAuthorization: Basic $bob\r\n\r\n")
+        expect(two.starts_with("HTTP/1.1 400 "), "two at once: $two")?
+        let some = comes_in(door, "/some/x", [alice.clone(), bob.clone()])
+        expect(some == "401 200 ", "only some names: $some")?
+        let none = "${statuses(door, 1, "GET /none/x", "")}${comes_in(door, "/none/x", [alice.clone()])}"
+        expect(none == "401 403 ", "without the file: $none")?
+        let any = "${statuses(door, 1, "GET /any/x", "")}${comes_in(door, "/any/x", [bob.clone()])}"
+        expect(any == "401 200 ", "the address or the password: $any")?
+        let both = comes_in(door, "/both/x", [bob.clone()])
+        expect(both == "403 ", "the address and the password: $both")?
+
+        // The application learns who it is, and nobody can say it themselves.
+        let head = body_of(talk(door, "${asks("GET /head")}X-User: mallory\r\nAuthorization: Basic $alice\r\n\r\n")).ascii_lower_str()
+        expect(head.contains("x-user: alice\r\n") && !head.contains("mallory"), "who it is: $head")?
+        let open = talk(door, "${asks("GET /open/x")}X-User: mallory\r\n\r\n")
+        expect(open.starts_with("HTTP/1.1 200 "), "without a login: $open")?
+
+        // A body in chunks comes along while the password is checked, and the others go on.
+        let form = "${asks("$FORM /x")}Authorization: Basic $slow\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let waiting = std.sys.Unix.connect(door)?
+        std.sys.Net.send(waiting, std.bytes.of_str("${form}2\r\nhi\r\n")) ?? ()
+        std.sys.Net.send(waiting, b"0\r\n\r\n") ?? ()
+        let before = std.sys.Clock.now()
+        let others = statuses(door, 5, "GET /open/x", "")
+        let took = (std.sys.Clock.now() - before) / 1_000_000
+        let first = std.sys.Clock.now()
+        let heard = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(waiting, mut heard, 65536) ?? 0) > 0 {}
+        std.sys.Net.close_quiet(move waiting)
+        let slowly = (std.sys.Clock.now() - first) / 1_000_000
+        expect(others == "200 200 200 200 200 " && slowly > took, "the others took $took, and then the check $slowly: $others")?
+        let answer = std.text.from_utf8_lossy(heard.into_vec())
+        expect(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("ok"), "with a body: $answer")?
+        // It is known now.
+        let again = std.sys.Clock.now()
+        let known = comes_in(door, "/x", [slow.clone(), slow.clone(), slow.clone()])
+        let quickly = (std.sys.Clock.now() - again) / 1_000_000
+        expect(known == "200 200 200 " && quickly < slowly, "three more took $quickly, one took $slowly: $known")?
+
+        // The file counts as it is now, without a word to the server.
+        std.sys.write_text("$place/users", "alice:{PLAIN}two\n")?
+        let line = "${asks("GET /x")}Authorization: Basic YWxpY2U6dHdv\r\n\r\n"
+        let new = comes(door, line, "200 OK")
+        expect(new.ends_with("ok"), "a new password: $new")?
+        let old = comes_in(door, "/x", [alice.clone(), bob.clone()])
+        expect(old == "401 401 ", "the old ones: $old")?
+        std.sys.Fs.remove("$place/users")?
+        let gone = comes(door, line, " 403 ")
+        expect(gone.starts_with("HTTP/1.1 403 "), "the file is gone: $gone")?
+    }
+}

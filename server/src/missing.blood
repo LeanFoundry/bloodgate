@@ -26,7 +26,6 @@ fn missing(model: config.Config) -> Vec<str> {
     }
     for area in model.areas {
         let settings: view config.Settings = model.settings[area.settings]
-        if settings.login.is_some() { add(mut all, "login", area.title) }
         if settings.ask.is_some() { add(mut all, "ask", area.title) }
         if !settings.replace.is_empty() { add(mut all, "replace", area.title) }
         if !settings.copies.is_empty() { add(mut all, "copy", area.title) }

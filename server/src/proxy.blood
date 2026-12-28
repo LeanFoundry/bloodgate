@@ -271,6 +271,7 @@ priv fn Worker.wait_for(mut w: Worker, j: u64, pending: Pending) needs { std.sys
             w.jobs[j].until = w.now.steady + time
             w.jobs[j].patience = milliseconds(w.setup.settings_of(w.jobs[j].visit.area).times.answer)
         }
+        .Check => { w.jobs[j].until = w.now.steady + CHECKED_IN }
     }
     w.tend(j)
 }
@@ -1480,9 +1481,16 @@ priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sy
 fn Worker.is_late(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     let j = w.clients[i].job
     w.clients[i].due = NEVER
-    if w.jobs[j].pending.is_some() {
-        w.take_turn(j, mut s)
-        return
+    match w.jobs[j].pending {
+        .Some(.Turn(_)) => {
+            w.take_turn(j, mut s)
+            return
+        }
+        .Some(.Check) => {
+            w.has_checked(j, 503, mut s)
+            return
+        }
+        .None => ()
     }
     if w.jobs[j].rest is .Tunnel {
         w.end_tunnel(j)

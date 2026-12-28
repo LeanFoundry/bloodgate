@@ -2,7 +2,7 @@
 namespace bloodgate
 
 test "commands say what they found" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, sys.Linux } {
         std.sys.Fs.make_dir_all("/etc/bloodgate")?
         std.sys.Fs.make_dir_all("/home/a")?
         std.sys.write_text("/etc/bloodgate/bloodgate.conf", "http://a.test respond 200\n")?
@@ -22,8 +22,23 @@ test "commands say what they found" {
     }
 }
 
+test "a check names the lines of passwords that let nobody in" {
+    let place = "/proc/self/cwd/local/server-test-check"
+    provide { std.sys.SystemFs, sys.Linux } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/a.conf", "http://a.test {\n login users \"Staff\"\n respond 200 in\n /b/* login nowhere \"Staff\"\n}\n")?
+        std.sys.write_text("$place/users", "bob:{PLAIN}x\ncarol:rl0uE5lhgmpEQ\n")?
+        let found = answer(["check", "a.conf"], place)
+        assert found.code == 0
+        assert found.out.contains("$place/users:2: nobody gets in with this line, because this server does not know this kind of hash. Make a new one with: htpasswd -B $place/users \"carol\"\n")
+        assert found.out.contains("$place/nowhere: nobody gets in with a password of this file, because it cannot be read: No such file or directory. Make it with: htpasswd -B -c $place/nowhere NAME\n")
+        assert !found.out.contains("bob")
+    }
+}
+
 test "words and values are shown" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, sys.Linux } {
         assert answer(["words", "listen"], "/").out.contains("    listen 8443 tls\n")
         assert !answer(["words"], "/").out.contains("jetgate")
         assert answer(["values", "host"], "/").out == "The name that the visitor asked for, in small letters.\n    {host}\n\n"
@@ -32,7 +47,7 @@ test "words and values are shown" {
 }
 
 test "wrong commands say so" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, sys.Linux } {
         for case in [
             ("bogus", "There is no command \"bogus\"."),
             ("check --jsn", "\"check\" has no option --jsn."),

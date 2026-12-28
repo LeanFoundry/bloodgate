@@ -32,6 +32,8 @@ enum Next {
 enum Pending {
     /// So many thousandths of a second, until it is its turn.
     Turn(u64),
+    /// Until its password is checked.
+    Check,
 }
 
 /// What steps have led to.
@@ -47,10 +49,11 @@ enum Turn {
 /// What a worker keeps from one request to the next.
 struct Desk {
     files: Files
+    books: Books
     said: Said = Said {}
 }
 
-fn Desk.new() -> Desk needs { std.sys.Random } fails { std.sys.IoError } { Desk { files: Files.new()? } }
+fn Desk.new() -> Desk needs { std.sys.Random } fails { std.sys.IoError } { Desk { files: Files.new()?, books: Books.new()? } }
 
 /// Looks at a request for the first time and finds out what answers it. `https` is the port to which everybody is sent.
 fn begin(setup: Setup, mut desk: Desk, mut visit: Visit, https: Option<u16>) -> Next needs { std.sys.Fs, sys.Linux } {
@@ -348,7 +351,7 @@ fn links_from(setup: Setup, mut visit: Visit, area: u64) -> std.bytes.Bytes need
 }
 
 /// Whether the visitor may come in here. If not, what is answered instead.
-priv fn allowed(setup: Setup, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
+priv fn allowed(setup: Setup, mut desk: Desk, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
     let settings = setup.settings_of(visit.area)
     if settings.internal && !visit.is_inside { return .Some(.Refuse(404)) }
     let is_signed = settings.signed is .Some(rule) && !rule.lets_pass
@@ -367,7 +370,22 @@ priv fn allowed(setup: Setup, mut visit: Visit) -> Option<Next> needs { std.sys.
         }
         if !is_listed && says(access, visit.client) == .Some(false) { return .Some(.Refuse(403)) }
     }
-    if says(settings.access, visit.client) == .Some(false) { return .Some(.Refuse(403)) }
+    let said = says(settings.access, visit.client)
+    // Everybody may see the page for an error, but not with a site like nginx.
+    let number = setup.config.areas[visit.area].settings
+    let has_login = (settings.like_nginx || !visit.is_page) && setup.asks_for_password(mut visit, number)
+    if said == .Some(false) && !(settings.any && has_login) { return .Some(.Refuse(403)) }
+    let is_enough = settings.any && said == .Some(true)
+    if has_login && !is_enough {
+        match knock(setup, mut desk, mut visit, number) {
+            .In => { is_enough = settings.any }
+            .Unknown => { return .Some(.Hold(.Check)) }
+            .Out(status) => {
+                if status == 401 { want_password(setup, mut visit, number) }
+                return .Some(.Refuse(status))
+            }
+        }
+    }
     .None
 }
 
@@ -402,7 +420,7 @@ priv fn named(setup: Setup, mut desk: Desk, mut visit: Visit, name: [u8]) -> Nex
 
 /// Goes on in the block that was found, if the visitor may come in there.
 fn come_in(setup: Setup, mut desk: Desk, mut visit: Visit) -> Next needs { std.sys.Fs, sys.Linux } {
-    if allowed(setup, mut visit) is .Some(next) { return next }
+    if move allowed(setup, mut desk, mut visit) is .Some(next) { return next }
     let area = visit.area
     let settings = setup.settings_of(area)
     let .Some((tries, otherwise)) = settings.tries else { return by(setup, mut desk, mut visit, area, false) }

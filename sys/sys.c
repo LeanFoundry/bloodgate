@@ -346,6 +346,9 @@ int32_t bloodgate_reach(const uint8_t *path, uint64_t length) {
     return line;
 }
 
+/* From now on, the others go first. */
+int32_t bloodgate_yield(void) { return setpriority(PRIO_PROCESS, 0, 10); }
+
 /* Closes everything but the first three descriptors and this one. */
 int32_t bloodgate_only(int32_t keep) {
     if (keep > 3 && syscall(SYS_close_range, 3u, (unsigned)keep - 1, 0u) < 0)

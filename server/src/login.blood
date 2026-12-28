@@ -1,0 +1,309 @@
+// Translated from jetgate (Apache-2.0).
+/// Checks the names and passwords of visitors. That takes as long as hundreds of requests with a good hash, so processes of their own do
+/// it, and once for all files of a page.
+namespace bloodgate
+
+/// Tokens of `epoll` for those processes.
+const CHECKS: u64 = 0xffff_ffff_ff00
+/// So long a visitor waits for the check at most.
+const CHECKED_IN: u64 = 30_000
+/// So many processes check at a time for one worker, and so many questions wait for them.
+priv const AT_ONCE: u64 = 2
+priv const QUEUED: u64 = 256
+/// For so long a right password is not checked again.
+priv const REMEMBERED: u64 = 300_000
+/// So many lines of a file are named that let nobody in.
+priv const NAMED: u64 = 10
+
+/// A file with passwords, as it was at the last look.
+priv struct Book {
+    path: str
+    looked: Option<u64> = .None
+    /// When it was changed, its size and its number.
+    state: Option<(i64, i64, u64, u64)> = .None
+    passwords: Option<passwords.Passwords> = .None
+    /// What the log says about it already.
+    said: str = ""
+}
+
+/// Stands for a password and the line that it has to fit.
+@derive(Copy, Eq, Hash)
+struct Sum { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+
+priv fn Sum.of(bytes: [u8; 32]) -> Sum {
+    let parts: [u64; 4] = [0; 4]
+    for at in 0u64..32 { parts[at / 8] = parts[at / 8] << 8 | bytes[at].to_u64() }
+    Sum { a: parts[0], b: parts[1], c: parts[2], d: parts[3] }
+}
+
+/// Everything that a check needs.
+priv struct Question {
+    book: u64
+    name: Vec<u8>
+    password: Vec<u8>
+    /// These settings let the name in. If not, a right password is of no use.
+    is_listed: bool
+    sum: Sum
+}
+
+struct Books {
+    all: Vec<Book> = []
+    /// The passwords that were right in the last minutes, and until when they count. Of each there is only a sum, which nobody can make
+    /// without the key.
+    right: Map<Sum, u64> = Map.new()
+    key: Vec<u8>
+    waiting: Vec<Question> = []
+}
+
+/// A process that checks a password.
+struct Check {
+    /// Where it says what it has found, or -1 if there is none.
+    line: i32 = -1
+    sum: Sum = Sum {}
+}
+
+/// Whether somebody comes in. If not, this is the status.
+enum Knock { In, Unknown, Out(u16) }
+
+fn Books.new() -> Books needs { std.sys.Random } fails { std.sys.IoError } {
+    let key = std.sys.Random.bytes(32) catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
+    Books { key }
+}
+
+/// Why nobody gets in with a password of this file.
+priv fn unread(path: str, code: i32) -> str {
+    let cure = if code == std.os.ENOENT {
+        "Make it with: htpasswd -B -c $path NAME"
+    } else if code == std.os.EACCES {
+        "Let the user that runs ${config.Options {}.product} read it"
+    } else {
+        "Write the path of a file with a line NAME:HASH for everybody"
+    }
+    "$path: nobody gets in with a password of this file, because it cannot be read: ${std.os.Errno { code }.message()}. $cure"
+}
+
+/// Names the lines that let nobody in.
+priv fn unfit_lines(path: str, mistakes: Vec<passwords.Mistake>) -> str {
+    let all: Vec<str> = []
+    for mistake in mistakes {
+        if all.len() == NAMED {
+            all.push("$path: nobody gets in with ${mistakes.len() - NAMED} more lines of this file")
+            break
+        }
+        let name = std.bytes.Bytes.new()
+        push_escaped(std.bytes.of_str(mistake.name), false, mut name)
+        all.push("$path:${mistake.line}: nobody gets in with this line, because ${mistake.why}. Make a new one with: htpasswd -B $path \"${name.into_str_lossy()}\"")
+    }
+    std.text.join(all, "\n")
+}
+
+/// Reads the file again if it has changed. What is wrong with it is in `said` then.
+priv fn Book.look(mut book: Book) needs { std.sys.Fs, sys.Linux } {
+    let status = sys.Status {}
+    let code: i32 = 0
+    let _ = sys.Linux.status_at(sys.HERE, std.bytes.of_str(book.path).view_of(), 1, mut status) catch { std.os.Errno { code: why } => {
+        code = why
+        0i32
+    } }
+    let state = (status.modified, status.modified_ns, status.size, status.inode)
+    if code == 0 {
+        if book.state == .Some(state) { return }
+        if status.is_folder() { code = std.os.EISDIR }
+    }
+    if code == 0 {
+        match (try std.sys.Fs.read(book.path)) {
+            .Ok(text) => {
+                let (all, mistakes) = passwords.read(text)
+                book.state = .Some(state)
+                book.passwords = .Some(all)
+                book.said = unfit_lines(book.path, mistakes)
+                return
+            }
+            .Err(e) => { code = if failure_code(e) > 0 { failure_code(e) } else { std.os.EIO } }
+        }
+    }
+    book.state = .None
+    book.passwords = .None
+    book.said = unread(book.path, code)
+}
+
+/// The place of a file whose passwords are as they are now. A change counts within a second.
+priv fn Desk.book(mut desk: Desk, setup: Setup, path: str, now: u64) -> u64 needs { std.sys.Fs, sys.Linux } {
+    let place: u64 = 0
+    while place < desk.books.all.len() && desk.books.all[place].path != path { place += 1 }
+    if place == desk.books.all.len() { desk.books.all.push(Book { path: path.clone() }) }
+    let looked = desk.books.all[place].looked
+    if looked is .Some(last) && now < last + 1000 { return place }
+    desk.books.all[place].looked = .Some(now)
+    let before = desk.books.all[place].said.clone()
+    desk.books.all[place].look()
+    // What was wrong at the start is said already.
+    if looked.is_some() && desk.books.all[place].said != "" && desk.books.all[place].said != before {
+        let line = std.bytes.Bytes.new()
+        line.push_str(desk.books.all[place].said)
+        desk.said.note(setup, line)
+    }
+    place
+}
+
+/// What somebody should know about the files with passwords before anybody comes. Their names begin in this folder.
+fn no_logins(model: config.Config, folder: str) -> Vec<str> needs { std.sys.Fs, sys.Linux } {
+    let (seen, all): (Vec<str>, Vec<str>) = ([], [])
+    for settings in model.settings {
+        let .Some(login) = settings.login else { continue }
+        if seen.contains(login.file) { continue }
+        seen.push(login.file.clone())
+        let book = Book { path: whole(login.file, folder) }
+        book.look()
+        if book.said != "" { all.push(book.said.clone()) }
+    }
+    all
+}
+
+/// Whether these settings want a password. In a site like nginx, a value can say that some visitors need none.
+fn Setup.asks_for_password(setup: Setup, mut visit: Visit, number: u64) -> bool needs { std.sys.Fs, sys.Linux } {
+    let settings: view config.Settings = setup.config.settings[number]
+    if settings.login is .Some(login) { !settings.like_nginx || !visit.filled(setup, login.realm).view_of().eq(b"off") } else { false }
+}
+
+/// Whether the visitor comes in with the password for these settings. If nobody knows yet, it will be checked.
+fn knock(setup: Setup, mut desk: Desk, mut visit: Visit, number: u64) -> Knock needs { std.sys.Fs, sys.Linux } {
+    let settings: view config.Settings = setup.config.settings[number]
+    let .Some(login) = settings.login else { return .In }
+    if visit.login is .Some((own, status)) && setup.config.settings[own].login == settings.login {
+        return if status == 0 { .In } else { .Out(status) }
+    }
+    let all = visit.bytes.view_of()
+    let count: u64 = 0
+    let who: Option<(Vec<u8>, Vec<u8>)> = .None
+    for line in 0..visit.head.fields.len() {
+        if visit.head.fields[line].gone || !http.same(visit.head.name(all, line), "authorization") { continue }
+        count += 1
+        who = passwords.credentials(visit.head.value(all, line))
+    }
+    // The application could read the other one.
+    if count > 1 { return .Out(400) }
+    let .Some((name, password)) = who else { return .Out(401) }
+    let book = desk.book(setup, login.file, visit.now.steady)
+    let is_listed = login.names.is_empty()
+    for one in login.names { if std.bytes.of_str(one).view_of().eq(name) { is_listed = true } }
+    let is_right = false
+    let sum = std.crypto.HmacSha256.new(desk.books.key)
+    if desk.books.all[book].passwords is .Some(all) {
+        // Without a line that lets the name in, the check takes as long, and nothing comes of it.
+        let line: Option<Vec<u8>> = if is_listed { all.line(name) } else { .None }
+        let start = line ?? name.clone()
+        let length = std.bytes.Bytes.new()
+        length.push_hex(start.len(), 16, .Lower)
+        sum.update(if line.is_some() { b"+" } else { b"-" })
+        sum.update(length.view_of())
+        sum.update(start)
+        sum.update(password)
+        visit.sum = Sum.of(sum.finish())
+        if desk.books.right.lookup(visit.sum) is .Some(until) && visit.now.steady < until {
+            is_right = true
+        } else if all.is_quick(name) {
+            if !all.check(name, password) || !is_listed { return .Out(401) }
+            is_right = true
+        }
+    } else {
+        return .Out(403)
+    }
+    if is_right {
+        visit.user = name
+        visit.login = .Some((number, 0))
+        return .In
+    }
+    for one in desk.books.waiting { if one.sum == visit.sum { return .Unknown } }
+    if desk.books.waiting.len() >= QUEUED { return .Out(503) }
+    let sum = visit.sum
+    desk.books.waiting.push(Question { book, name, password, is_listed, sum })
+    .Unknown
+}
+
+/// Has the browser ask for a name and a password.
+fn want_password(setup: Setup, mut visit: Visit, number: u64) needs { std.sys.Fs, sys.Linux } {
+    let settings: view config.Settings = setup.config.settings[number]
+    let .Some(login) = settings.login else { return }
+    // The page for the error comes with what was said before.
+    if visit.is_page { return }
+    let how = std.bytes.Bytes.new()
+    how.push_str("Basic realm=\"")
+    for c in visit.filled(setup, login.realm).view_of() {
+        // nginx writes it as it is.
+        if (c == '"' || c == '\\') && !settings.like_nginx { how.push_byte('\\') }
+        how.push_byte(if http.is_control(c) { ' ' } else { c })
+    }
+    how.push_str(if settings.like_nginx { "\"" } else { "\", charset=\"UTF-8\"" })
+    push_field("www-authenticate", how.view_of(), mut visit.extra)
+}
+
+/// Whether a request still waits for this.
+priv fn Worker.is_wanted(w: Worker, sum: Sum) -> bool {
+    for job in w.jobs { if job.pending is .Some(.Check) && job.visit.sum == sum { return true } }
+    false
+}
+
+/// Starts as many checks as there may be at a time.
+fn Worker.check_passwords(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+    while !w.desk.books.waiting.is_empty() {
+        let place: u64 = 0
+        while place < w.checks.len() && w.checks[place].line >= 0 { place += 1 }
+        if place == AT_ONCE { return }
+        let next: Option<Question> = w.desk.books.waiting.try_remove(0)
+        let .Some(question) = move next else { return }
+        let is_running = false
+        for check in w.checks { if check.line >= 0 && check.sum == question.sum { is_running = true } }
+        if is_running || !w.is_wanted(question.sum) { continue }
+        if place == w.checks.len() { w.checks.push(Check {}) }
+        let (own, other) = (-1i32, -1i32)
+        // Whoever waits for this gets an answer when the time for it is over.
+        let _ = sys.Linux.line(mut own, mut other) catch { std.os.Errno { .. } => { return } }
+        let process = sys.Linux.fork() catch { std.os.Errno { .. } => -1 }
+        if process == 0 {
+            // No connection may stay open because of this process, and every other request goes first.
+            let _ = sys.Linux.only(other) ?? 0
+            let _ = sys.Linux.yield() ?? 0
+            let is_right = w.desk.books.all[question.book].passwords is .Some(all) && all.check(question.name, question.password) && question.is_listed
+            let _ = sys.Linux.write(other, if is_right { b"1" } else { b"0" }) ?? 0
+            let _ = sys.Linux.leave(0)
+        }
+        let _ = sys.Linux.close(other)
+        w.checks[place] = Check { line: own, sum: question.sum }
+        if process < 0 || (try std.sys.Poll.register(mut w.poll, own, std.sys.Token { raw: CHECKS + place }, wants(R))) is .Err(_) {
+            let _ = sys.Linux.close(own)
+            w.checks[place].line = -1
+        }
+    }
+}
+
+/// Hears what a check has found, and goes on with the requests that wait for it.
+fn Worker.hear_check(mut w: Worker, place: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    if place >= w.checks.len() || w.checks[place].line < 0 { return }
+    s.rx.clear()
+    let came = receive(w.checks[place].line, mut s.rx, 1)
+    if came == BLOCKED { return }
+    // A process that says nothing has fallen.
+    let status: u16 = if came <= 0 { 503 } else if s.rx.byte(0) == '1' { 0 } else { 401 }
+    hang_up(w.checks[place].line)
+    w.checks[place].line = -1
+    reap()
+    let sum = w.checks[place].sum
+    if status == 0 {
+        let now = w.now.steady
+        w.desk.books.right.retain({ _, until => now < until })
+        w.desk.books.right.insert(sum, now + REMEMBERED)
+    }
+    for j in 0..w.jobs.len() {
+        if w.jobs[j].pending is .Some(.Check) && w.jobs[j].visit.sum == sum { w.has_checked(j, status, mut s) }
+    }
+}
+
+/// Goes on with a request whose password was right, or for which this is the status.
+fn Worker.has_checked(mut w: Worker, j: u64, status: u16, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let number = w.setup.config.areas[w.jobs[j].visit.area].settings
+    w.jobs[j].visit.now = w.now
+    if status > 0 { w.jobs[j].visit.login = .Some((number, status)) }
+    let next = come_in(w.setup, mut w.desk, mut w.jobs[j].visit)
+    w.settle(j, move next, mut s)
+}

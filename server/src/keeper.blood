@@ -52,9 +52,12 @@ fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$lin
 priv fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// The folder that the names in a configuration begin in.
-priv fn folder_for(path: str) -> str needs { std.sys.Fs } {
+fn folder_for(path: str) -> str needs { std.sys.Fs } {
     if (try std.sys.Fs.stat(path)) is .Ok(found) && found.kind == .Dir { path.clone() } else { folder_of(path) }
 }
+
+/// The folder of this process.
+priv fn here() -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/self/cwd") ?? "." }
 
 /// Reads a configuration. It says everything that is wrong with it, or that this server cannot do.
 priv fn read_configuration(path: str) -> config.Config needs { std.sys.Fs } fails { Unfit } {
@@ -144,13 +147,18 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     let _ = sys.Linux.close(k.signals)
     for mate in k.mates { let _ = sys.Linux.close(mate.line) }
     let may = true
+    // The next user may not be allowed to ask.
+    let folder = here()
     if k.rights is .Some(rights) { may = (try sys.Linux.become(rights.user, rights.groups.view_of())) is .Ok(_) }
     if !may {
         announce("a worker cannot become the user that it should be, so it ends")
     } else if (std.mem.take(mut k.setup)) is .Some(held) {
         let setup = move held
         // One of the workers says it for all, because the keeper may write everywhere.
-        if place == 0 && setup.no_files() is .Some(line) { announce(line) }
+        if place == 0 {
+            if setup.no_files() is .Some(line) { announce(line) }
+            for line in no_logins(setup.config, folder) { announce(line) }
+        }
         match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other)) {
             .Ok(_) => { code = 0 }
             .Err(e) => { announce("a worker cannot go on: ${e.kind.message()}") }

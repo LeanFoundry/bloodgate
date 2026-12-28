@@ -66,6 +66,12 @@ fn Worker.look_up(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux } 
     }
 }
 
+/// Lets go of the processes that have ended.
+fn reap() needs { sys.Linux } {
+    let status: i32 = 0
+    while (sys.Linux.ended(mut status) ?? 0) > 0 {}
+}
+
 /// Hears what has been found, and goes on with the requests that wait for it.
 fn Worker.hear_names(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     while w.lookup.line >= 0 {
@@ -75,8 +81,7 @@ fn Worker.hear_names(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys
         if came <= 0 {
             hang_up(w.lookup.line)
             w.lookup.line = -1
-            let status: i32 = 0
-            let _ = sys.Linux.ended(mut status) ?? 0
+            reap()
             // Whatever it did not say is as good as unknown.
             for number in 0..w.ups_of.names.len() { if !w.ups_of.is_new { w.ups_of.names[number].is_known = true } }
             break

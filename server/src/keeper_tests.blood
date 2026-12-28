@@ -57,7 +57,7 @@ test "what this server cannot do yet is named" {
             return
         }
         let all = std.text.join(missing(model), "; ")
-        assert all == "dns; login, in \"/b/*\"; replace, in \"/c/*\"; HTTPS to an application, in \"/d/* app https://127.0.0.1:1\""
+        assert all == "dns; replace, in \"/c/*\"; HTTPS to an application, in \"/d/* app https://127.0.0.1:1\""
     }
 }
 
