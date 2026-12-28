@@ -1,0 +1,73 @@
+// Translated from jetgate (Apache-2.0).
+namespace http
+
+test "names of contents are compared" {
+    for (list, own, copy, exact) in [
+        ("\"a\"", "\"a\"", true, true),
+        ("\"b\", W/\"a\"", "\"a\"", true, false),
+        ("\"a\"", "W/\"a\"", true, false),
+        ("W/\"a\"", "W/\"a\"", true, false),
+        ("\"b\"", "\"a\"", false, false),
+        ("*", "\"a\"", true, true),
+        // There can be commas in a name, and not everything is one.
+        ("\"b\", \"x,y\"", "\"x,y\"", true, true),
+        ("\"b,\"a\"", "\"a\"", false, false),
+        ("a, W/, \"b", "\"a\"", false, false),
+        (" , ", "\"a\"", false, false),
+        ("", "\"a\"", false, false),
+    ] {
+        assert lists_tag(std.bytes.of_str(list), .Some(std.bytes.of_str(own)), true) == copy
+        assert lists_tag(std.bytes.of_str(list), .Some(std.bytes.of_str(own)), false) == exact
+    }
+    assert !lists_tag(b"\"a\"", .None, true)
+    // There is something, whatever its name is.
+    assert lists_tag(b"*", .None, true)
+}
+
+priv fn wanted(lines: [str], has_brotli: bool, has_zstd: bool, has_gzip: bool) -> str {
+    let text = "GET / HTTP/1.1\r\nHost: x\r\n"
+    for line in lines { text.push("Accept-Encoding: $line\r\n") }
+    text.push("\r\n")
+    let head = Head {}
+    head.read_request(text)
+    assert head.state == .Whole
+    let all = codings(head, std.bytes.of_str(text), has_brotli, has_zstd, has_gzip)
+    let out = ""
+    if all.zstd > 0 { out.push("zstd ") }
+    if all.brotli > 0 { out.push("br ") }
+    if all.gzip > 0 { out.push("gzip ") }
+    out
+}
+
+test "visitors get what they want most" {
+    for (accept, expected) in [
+        ("gzip, deflate, br, zstd", "zstd br gzip "),
+        ("gzip, deflate, br", "br gzip "),
+        ("gzip", "gzip "),
+        ("GZIP ; Q=0.5 , Br;q=0.4", "gzip "),
+        ("zstd;q=0.9, gzip;q=1.0", "gzip "),
+        ("x-gzip", "gzip "),
+        ("*", "zstd br gzip "),
+        ("*;q=0.1, br", "br "),
+        ("zstd;q=0, *", "br gzip "),
+        ("identity;q=1, *;q=0", ""),
+        ("identity;q=0.5, gzip;q=0.5", "gzip "),
+        ("identity, gzip;q=0.5", ""),
+        ("identity;q=0, gzip;q=0.1", "gzip "),
+        ("identity", ""),
+        ("", ""),
+        ("gzip;q=0", ""),
+        ("gzip;q=0.000", ""),
+        ("gzip;q=0.001", "gzip "),
+        ("gzip;q=2, br;q=0.1", "br "),
+        ("gzip;q=, br;q=x", ""),
+        ("gzipp, brr", ""),
+        ("deflate, gzip;level=1;q=0.3", "gzip "),
+    ] {
+        assert wanted([accept.clone()], true, true, true) == expected
+    }
+    assert wanted([], true, true, true) == ""
+    assert wanted(["gzip", "br"], true, true, true) == "br gzip "
+    assert wanted(["gzip, br, zstd"], false, false, true) == "gzip "
+    assert wanted(["gzip, br, zstd"], false, false, false) == ""
+}

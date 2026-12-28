@@ -1,0 +1,30 @@
+// Translated from jetgate (Apache-2.0).
+/// The names of contents, which come as `ETag`, and how visitors ask with them.
+namespace http
+
+priv fn bare(tag: [u8], weak_too: bool) -> [u8] from { tag } {
+    if weak_too && std.bytes.starts_with(tag, "W/") { tag[2..] } else { tag }
+}
+
+/// Whether a list has this very content in it. A copy may have a name that is marked as weak.
+pub fn lists_tag(list: [u8], own: Option<[u8]>, weak_too: bool) -> bool {
+    let at: u64 = 0
+    while true {
+        while at < list.len() && (list[at] == ',' || list[at] == ' ' || list[at] == '\t') { at += 1 }
+        if at >= list.len() { return false }
+        let quote = if std.bytes.starts_with(list[at..], "W/\"") { at + 2 } else { at }
+        // There may be commas in a name.
+        let end = list.len()
+        if list[quote] == '"' { end = std.bytes.find_byte(list, quote + 1, list.len(), '"') }
+        end = if end < list.len() { end + 1 } else { std.bytes.find_byte(list, at, list.len(), ',') }
+        let (from, to) = trimmed(list, at, end)
+        let tag = list[from..to]
+        if tag.eq(b"*") { return true }
+        if own is .Some(mine) {
+            let known = bare(mine, weak_too)
+            if !std.bytes.starts_with(known, "W/") && bare(tag, weak_too).eq(known) { return true }
+        }
+        at = end
+    }
+    false
+}

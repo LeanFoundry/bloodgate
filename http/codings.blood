@@ -1,0 +1,77 @@
+// Translated from jetgate (Apache-2.0).
+/// Which smaller forms of a content somebody can read.
+namespace http
+
+/// The names that count, and how much somebody wants each of them, in thousandths.
+@derive(Copy)
+pub struct Codings {
+    pub brotli: u64 = 0
+    pub zstd: u64 = 0
+    pub gzip: u64 = 0
+}
+
+/// Reads `q=0.8` in thousandths. What cannot be read is not wanted.
+priv fn quality(part: [u8]) -> Option<u64> {
+    if part.is_empty() || small(part[0]) != 'q' { return .None }
+    let (from, _) = trimmed(part, 1, part.len())
+    if from >= part.len() || part[from] != '=' { return .None }
+    let (start, end) = trimmed(part, from + 1, part.len())
+    let value = part[start..end]
+    if value.is_empty() || value.len() > 1 && value[1] != '.' { return .Some(0) }
+    let sum: u64 = 0
+    let worth: u64 = 1000
+    for at in 0..value.len() {
+        if at == 1 { continue }
+        if value[at] < '0' || value[at] > '9' { return .Some(0) }
+        if at > 4 { break }
+        sum += (value[at] - '0').to_u64() * worth
+        worth /= 10
+    }
+    .Some(if sum <= 1000 { sum } else { 0 })
+}
+
+/// Reads all lines `Accept-Encoding` of a request. Whoever names a coding can read it, and wants it unless the plain text is said to be
+/// better. Only those that are wanted most keep a number other than 0.
+pub fn codings(head: Head, bytes: [u8], has_brotli: bool, has_zstd: bool, has_gzip: bool) -> Codings {
+    // One more than was said, so that 0 says that nothing was.
+    let (brotli, zstd, gzip, any, plain) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let from: u64 = 0
+    while head.find(bytes, "accept-encoding", from) is .Some(line) {
+        let list = head.value(bytes, line)
+        let at: u64 = 0
+        while at < list.len() {
+            let end = std.bytes.find_byte(list, at, list.len(), ',')
+            let part = std.bytes.find_byte(list, at, end, ';')
+            let (start, stop) = trimmed(list, at, part)
+            let name = list[start..stop]
+            let wanted: u64 = 1001
+            while part < end {
+                let next = std.bytes.find_byte(list, part + 1, end, ';')
+                let (one, other) = trimmed(list, part + 1, next)
+                if quality(list[one..other]) is .Some(found) {
+                    wanted = found + 1
+                    break
+                }
+                part = next
+            }
+            if name.eq(b"*") { if wanted > any { any = wanted } }
+            if same(name, "identity") { if wanted > plain { plain = wanted } }
+            if same(name, "br") { if wanted > brotli { brotli = wanted } }
+            if same(name, "zstd") { if wanted > zstd { zstd = wanted } }
+            if same(name, "gzip") || same(name, "x-gzip") { if wanted > gzip { gzip = wanted } }
+            at = end + 1
+        }
+        from = line + 1
+    }
+    let best: u64 = if plain > 2 { plain } else { 2 }
+    let all = Codings {
+        brotli: if !has_brotli { 0 } else if brotli > 0 { brotli } else { any }
+        zstd: if !has_zstd { 0 } else if zstd > 0 { zstd } else { any }
+        gzip: if !has_gzip { 0 } else if gzip > 0 { gzip } else { any }
+    }
+    for one in [all.brotli, all.zstd, all.gzip] { if one > best { best = one } }
+    if all.brotli < best { all.brotli = 0 }
+    if all.zstd < best { all.zstd = 0 }
+    if all.gzip < best { all.gzip = 0 }
+    all
+}

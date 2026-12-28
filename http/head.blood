@@ -74,6 +74,9 @@ pub struct Head {
     priv nominated: u64 = 0
 }
 
+/// A head of which nothing has been read.
+pub fn Head.new() -> Head { Head {} }
+
 pub fn is_control(c: u8) -> bool { c < 0x20 && c != '\t' || c == 0x7f }
 
 /// Whether it is a letter, a digit or a hyphen.
