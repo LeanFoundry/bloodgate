@@ -1,0 +1,198 @@
+// Translated from jetgate (Apache-2.0).
+/// The addresses that visitors come in through. The keeper holds them open, so nobody is turned away while workers change.
+namespace bloodgate
+
+/// How often a port is tried that another server is just giving up.
+priv const TRIES: u64 = 10
+priv const EACH_TRY: i64 = 50_000_000
+/// So many connections wait at a door until a worker takes them. The system may allow fewer.
+priv const WAITING: i32 = 4096
+
+struct Door {
+    /// What the configuration asks for, and which of its addresses this is.
+    wanted: str
+    /// The number of the listener in the configuration that is used now.
+    listener: u64
+    /// Nothing for a local socket.
+    address: Option<std.sys.SocketAddr>
+    /// How people call it.
+    name: str
+    /// One for each worker.
+    sockets: Vec<i32>
+    path: Option<str> = .None
+}
+
+/// Why a door cannot be opened.
+struct Shut { why: str }
+
+priv fn code_of(e: std.sys.IoError) -> i32 {
+    match e.kind {
+        .Other { code } => code
+        .Denied | .NotPermitted => std.os.EACCES
+        .NotFound => std.os.ENOENT
+        .Invalid => std.os.EINVAL
+        _ => 0
+    }
+}
+
+/// `port` is 0 for a socket in a folder.
+fn advice(code: i32, port: u16) -> str {
+    if code == std.os.EADDRINUSE {
+        if port == 0 { return "Another program answers there. See which one with: ss -lxp\nStop it, or write another path in the configuration." }
+        return "Another program has this port. See which one with: ss -ltnp 'sport = :$port'\nStop it, or write another port in the configuration."
+    }
+    if code == std.os.EACCES && port == 0 { return "bloodgate may not write in that folder. Start it as another user, or write another path in the configuration." }
+    if code == std.os.EACCES {
+        return "Ports below 1024 need more rights. Start bloodgate as root, or give it the capability NET_BIND_SERVICE."
+    }
+    if code == std.os.EADDRNOTAVAIL { return "This machine does not have this address. See those that it has with: ip address" }
+    if code == std.os.ENOENT { return "The folder does not exist. Make it first." }
+    ""
+}
+
+priv fn shut(name: str, e: std.sys.IoError, port: u16) -> Shut {
+    let code = code_of(e)
+    let said = if code > 0 { said_by_system(code) } else { e.kind.message() }
+    Shut { why: std.text.trim_end("cannot listen on $name: $said\n${advice(code, port)}") }
+}
+
+priv fn open_one(address: std.sys.SocketAddr, is_shared: bool) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { reuse_port: is_shared, backlog: WAITING, v6_only: if address.is_v6() { .Some(true) } else { .None } }
+    let socket = std.sys.Net.listen(address, options)?
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    std.os.into_raw(move socket)
+}
+
+/// One socket for each worker at the same address. Another server of ours would share the port without a word, so one is tried alone first.
+priv fn open_all(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, sys.Linux } fails { std.sys.IoError } {
+    hang_up(open_one(address, false)?)
+    let sockets: Vec<i32> = [open_one(address, true)?]
+    let own = address
+    if address.port() == 0 && sys.end_of(sockets[0], false) is .Some((_, port)) { own = address.with_port(port) }
+    for _ in 1..workers {
+        match (try open_one(own, true)) {
+            .Ok(socket) => { sockets.push(socket) }
+            .Err(e) => {
+                for socket in sockets { hang_up(socket) }
+                fail e
+            }
+        }
+    }
+    (own, sockets)
+}
+
+priv fn patiently(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, std.sys.Clock, sys.Linux } fails { std.sys.IoError } {
+    for _ in 1..TRIES {
+        match (try open_all(address, workers)) {
+            .Ok(found) => { return move found }
+            .Err(e) => { if code_of(e) != std.os.EADDRINUSE { fail e } }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: EACH_TRY })
+    }
+    open_all(address, workers)?
+}
+
+/// The addresses that a listener stands for.
+priv fn addresses(address: config.Address) -> Vec<std.sys.SocketAddr> needs { sys.Linux } fails { Shut } {
+    match address {
+        .Ip(ip, port) => [std.sys.SocketAddr.from_ip(ip, port)]
+        .Name(name, port) => {
+            let all: Vec<std.sys.SocketAddr> = []
+            for ip in sys.addresses_of(name) { all.push(std.sys.SocketAddr.from_ip(ip, port)) }
+            if all.is_empty() { fail Shut { why: "cannot listen on $name:$port: this machine knows no address with this name" } }
+            all
+        }
+        .Unix(_) => []
+    }
+}
+
+/// Opens a local socket, which all workers share. One that a server has left behind is replaced, and one that somebody answers is not.
+priv fn open_local(path: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    match (try std.sys.Unix.connect(path)) {
+        .Ok(other) => {
+            std.sys.Net.close_quiet(move other)
+            fail std.sys.IoError { kind: .Other { code: std.os.EADDRINUSE }, path: path.clone() }
+        }
+        .Err(_) => {
+            let own = sys.Status {}
+            // Only a socket is taken away, never a file of somebody.
+            if (try sys.Linux.status_at(sys.HERE, std.bytes.of_str(path).view_of(), 0, mut own)) is .Ok(_) && own.mode & 0o170000 == 0o140000 { std.sys.Fs.remove(path) ?? () }
+        }
+    }
+    let socket = std.sys.Unix.listen_with_mode(path, WAITING, 0o666)?
+    std.sys.Net.set_nonblocking(socket, true) ?? ()
+    std.os.into_raw(move socket)
+}
+
+/// Opens what a configuration wants. Doors that are open already stay so, and those that are new have a place behind `before.len()`.
+/// If one cannot be opened, all is as it was.
+fn open_doors(model: config.Config, before: Vec<Door>, workers: u64) -> Vec<Door> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Shut } {
+    let all: Vec<Door> = []
+    match (try add_doors(model, before, workers, mut all)) {
+        .Ok(_) => all
+        .Err(e) => {
+            for door in all { if !has_door(before, door.wanted) { door.close() } }
+            fail e
+        }
+    }
+}
+
+fn has_door(doors: Vec<Door>, wanted: str) -> bool {
+    for door in doors { if door.wanted == wanted { return true } }
+    false
+}
+
+priv fn add_doors(model: config.Config, before: Vec<Door>, workers: u64, mut all: Vec<Door>) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Shut } {
+    for listener in 0..model.listeners.len() {
+        let address: view config.Address = model.listeners[listener].address
+        if address is .Unix(path) {
+            let own = path.clone()
+            let wanted = "unix:$own"
+            if take_known(before, wanted, listener, mut all) { continue }
+            let socket = open_local(own) catch { e => fail shut(wanted, e, 0) }
+            all.push(Door { wanted: wanted.clone(), listener, address: .None, name: wanted, sockets: [socket], path: .Some(own) })
+            continue
+        }
+        for one in addresses(address)? {
+            let wanted = one.text()
+            if take_known(before, wanted, listener, mut all) { continue }
+            match (try patiently(one, workers)) {
+                .Ok(found) => {
+                    let (own, sockets) = move found
+                    all.push(Door { wanted, listener, address: .Some(own), name: own.text(), sockets })
+                }
+                .Err(e) => {
+                    // Many machines have no IPv6, and nobody has asked for it.
+                    let is_any = one.is_v6() && one.ip() == std.sys.SocketAddr.unspecified_v6(0).ip()
+                    if is_any && (code_of(e) == std.os.EAFNOSUPPORT || code_of(e) == std.os.EADDRNOTAVAIL) { continue }
+                    fail shut(wanted, e, one.port())
+                }
+            }
+        }
+    }
+}
+
+priv fn take_known(before: Vec<Door>, wanted: str, listener: u64, mut all: Vec<Door>) -> bool {
+    for door in before {
+        if door.wanted == wanted {
+            let known = door.clone()
+            known.listener = listener
+            all.push(known)
+            return true
+        }
+    }
+    false
+}
+
+/// Nobody comes in here any more.
+fn Door.close(door: Door) needs { std.sys.Net, std.sys.Fs } {
+    for socket in door.sockets { hang_up(socket) }
+    if door.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
+}
+
+/// What a worker gets of the doors.
+fn ears(doors: Vec<Door>, worker: u64) -> Vec<Ear> {
+    let all: Vec<Ear> = []
+    for door in doors { all.push(Ear { descriptor: door.sockets[worker % door.sockets.len()], listener: door.listener }) }
+    all
+}

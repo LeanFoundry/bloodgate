@@ -1,0 +1,84 @@
+// Translated from jetgate (Apache-2.0).
+/// Writes down who has asked for what.
+namespace bloodgate
+
+/// Lines are written together once there is so much of them, and at least every second.
+priv const LINES_TOGETHER: u64 = 32_768
+
+/// An open log.
+struct Log {
+    path: str
+    format: u64
+    descriptor: i32
+    is_json: bool
+    /// What has to be written.
+    lines: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Log.new(setup: config.Config, number: u64, descriptor: i32) -> Log {
+    let own: view config.LogFile = setup.logs[number]
+    let format: view config.Text = setup.formats[own.format].1
+    let is_json = !format.pieces.is_empty() && format.pieces[0] is .Fixed(text) && text.starts_with("{")
+    Log { path: own.path.clone(), format: own.format, descriptor, is_json }
+}
+
+/// What to say about a log that cannot be written.
+fn trouble(path: str, code: i32) -> str {
+    let cure = "Let the user that runs bloodgate write there, or write another path"
+    if code == std.os.ENOENT && path.contains("/") {
+        cure = "Make its folder first: mkdir -p ${folder_of(path)}"
+    }
+    "the log $path cannot be written: ${said_by_system(code)}. $cure"
+}
+
+/// The folder that a file lies in.
+fn folder_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "." } else if end == 1 { "/" } else { path[0..end - 1].clone() }
+}
+
+/// What the system says about one of its errors.
+fn said_by_system(code: i32) -> str { std.os.Errno.message(std.os.Errno { code }) }
+
+/// Adds the line for a request that is over.
+fn Log.add(mut log: Log, setup: Setup, mut visit: Visit) needs { std.sys.Fs, sys.Linux } {
+    for piece in setup.config.formats[log.format].1.pieces {
+        match piece {
+            .Fixed(text) => { log.lines.push_str(text) }
+            .Value(value) => {
+                let from = log.lines.len()
+                visit.value(setup, value, mut log.lines)
+                if log.lines.len() == from {
+                    if !log.is_json { log.lines.push_byte('-') }
+                    continue
+                }
+                let is_plain = true
+                for c in log.lines.view_of()[from..] { if is_odd(c) { is_plain = false } }
+                if !is_plain {
+                    let sent = log.lines.view_of()[from..].to_vec()
+                    log.lines.truncate(from)
+                    push_escaped(sent, log.is_json, mut log.lines)
+                }
+            }
+        }
+    }
+    log.lines.push_byte('\n')
+    if log.lines.len() > LINES_TOGETHER { log.write() }
+}
+
+/// Writes all that is there. A full disk must not stop the server.
+fn Log.write(mut log: Log) needs { sys.Linux } {
+    write_all(log.descriptor, log.lines.view_of())
+    log.lines.clear()
+}
+
+/// Writes as much as the system takes.
+fn write_all(to: i32, bytes: [u8]) needs { sys.Linux } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let written = sys.Linux.write(to, bytes[at..]) catch { std.os.Errno { code } => { if code == std.os.EINTR { 0 } else { -1 } } }
+        if written < 0 { return }
+        at += written.to_u64()
+    }
+}

@@ -1,0 +1,28 @@
+/// What the configuration may ask for and this server cannot do yet. It does not start then, because an ignored line could let somebody in.
+namespace bloodgate
+
+priv fn add(mut all: Vec<str>, what: str, title: str) {
+    let line = if title == "" { what.clone() } else { "$what, in \"$title\"" }
+    if !all.contains(line) { all.push(line) }
+}
+
+/// Everything that is missing, with the block that wants it.
+fn missing(model: config.Config) -> Vec<str> {
+    let all: Vec<str> = []
+    for listener in model.listeners {
+        if listener.tls { add(mut all, "TLS for visitors, at ${listener.address.written()}", "") }
+        if listener.proxy { add(mut all, "the PROXY protocol, at ${listener.address.written()}", "") }
+    }
+    for area in model.areas {
+        let settings: view config.Settings = model.settings[area.settings]
+        if settings.login.is_some() { add(mut all, "login", area.title) }
+        if settings.ask.is_some() { add(mut all, "ask", area.title) }
+        if !settings.limits.is_empty() { add(mut all, "limit", area.title) }
+        if !settings.copies.is_empty() { add(mut all, "copy", area.title) }
+        let is_app = area.answer is .App(_)
+        if settings.tries is .Some(tries) && tries.1 is .Answer(answer) && answer is .App(_) { is_app = true }
+        if is_app { add(mut all, "app", area.title) }
+        if area.answer is .Metrics(_) { add(mut all, "metrics", area.title) }
+    }
+    all
+}

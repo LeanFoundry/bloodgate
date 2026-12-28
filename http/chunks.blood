@@ -40,6 +40,9 @@ pub struct Run {
     pub next: u64
 }
 
+/// A body of which nothing has been read.
+pub fn Chunks.new() -> Chunks { Chunks {} }
+
 pub fn Chunks.is_done(chunks: Chunks) -> bool { chunks.at == .Done }
 pub fn Chunks.is_bad(chunks: Chunks) -> bool { chunks.at == .Bad }
 

@@ -1,0 +1,133 @@
+/// The whole server, as visitors and its operator meet it.
+namespace bloodgate
+
+test "users and groups are found by name or number" {
+    let users = "root:x:0:0::/root:/bin/sh\nweb:x:33:34::/:/bin/false\nnobody:x:65534:65533::/:\n"
+    let groups = "root:x:0:\nweb:x:34:\nlogs:x:4:a,web\n"
+    let found = find_rights(.None, users, groups)?
+    assert found == .Some(Rights { name: "nobody", user: 65534, groups: [65533] })
+    assert find_rights(.Some(("web", .None)), users, groups)? == .Some(Rights { name: "web", user: 33, groups: [34, 4] })
+    assert find_rights(.Some(("web", .Some("4"))), users, groups)? == .Some(Rights { name: "web", user: 33, groups: [4] })
+    assert find_rights(.Some(("1000", .None)), users, groups)? == .Some(Rights { name: "1000", user: 1000, groups: [1000] })
+    assert find_rights(.Some(("root", .None)), users, groups)? == .None
+    assert (try find_rights(.Some(("else", .None)), users, groups)) is .Err(_)
+}
+
+test "processors are counted, and folders found" {
+    assert processors("Name:\tx\nCpus_allowed_list:\t0-3,8\n") == 5
+    assert processors("Cpus_allowed_list:\t2\n") == 1
+    assert folder_of("/a/b.conf") == "/a"
+    assert folder_of("/a") == "/"
+    assert folder_of("a") == "."
+}
+
+test "advice about a socket does not speak of ports" {
+    for code in [std.os.EADDRINUSE, std.os.EACCES] {
+        assert advice(code, 80).contains("ort") && !advice(code, 0).contains("ort")
+    }
+}
+
+test "what this server cannot do yet is named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/etc/a")?
+        std.sys.write_text("/etc/a/x.conf", "http://a.test {\n files /a\n /b/* { login \"b\" /etc/a/users; files /a }\n}\n")?
+        std.sys.write_text("/etc/a/users", "a:{SHA}x\n")?
+        let checked = config.check("/etc/a/x.conf", config.Options {})
+        let .Some(model) = checked.config.clone() else {
+            assert checked.report("x", false) == ""
+            return
+        }
+        assert missing(model) == ["login, in \"/b/*\""]
+    }
+}
+
+/// Sends a request to a local socket and reads until the other end closes.
+priv fn talk(path: str, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..200 {
+        match (try std.sys.Unix.connect(path)) {
+            .Ok(connection) => {
+                std.sys.Net.send(connection, std.bytes.of_str(request)) ?? ()
+                let all = std.bytes.Bytes.new()
+                while (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {}
+                std.sys.Net.close_quiet(move connection)
+                return std.text.from_utf8_lossy(all.into_vec())
+            }
+            .Err(_) => { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+        }
+    }
+    "nobody answers"
+}
+
+/// Asks until an answer has this in it, and gives that answer.
+priv fn comes(path: str, request: str, part: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0..200 {
+        let answer = talk(path, request)
+        if answer.contains(part) { return answer }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    "it does not come"
+}
+
+/// The number in an answer.
+priv fn number_of(answer: str) -> str {
+    let parts = answer.split("\r\n\r\n")
+    parts[parts.len() - 1].split(" ")[0].clone()
+}
+
+/// Gives the server time for what should change nothing.
+priv fn wait_a_moment() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 }) }
+
+/// Unlike `assert`, this lets the test stop its server.
+priv fn expect(is_so: bool, what: str) fails { Wrong } { if !is_so { fail Wrong { why: what.clone() } } }
+
+priv const LAST_ONE: str = "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"
+
+test "a server answers, takes over a new configuration, replaces a worker that falls, and ends" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-keeper"
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        let write: fn(str, str) -> str = { door, text => "workers 1\npid-file number\nhttp://a.test {\n listen unix:$door\n log requests \"{status} {path}\"\n respond 200 \"{id} $text\"\n}\n" }
+        std.sys.write_text("$place/a.conf", write(door, "one"))?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let two = "GET /1 HTTP/1.1\r\nHost: a.test\r\n\r\n$LAST_ONE"
+        let both = talk(door, two)
+        expect(both.starts_with("HTTP/1.1 200 OK\r\n") && both.ends_with(" one"), "two answers")?
+        expect(both.split("HTTP/1.1 200 OK").len() == 3, "no more than two")?
+        expect(talk(door, "GET / HTTP/1.1\r\nHost : a.test\r\n\r\n").starts_with("HTTP/1.1 400 "), "a space before a colon")?
+        // The body of a request that nobody wanted is not taken for the next one.
+        let body = talk(door, "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 5\r\n\r\nGET /$LAST_ONE")
+        expect(body.split("HTTP/1.1 ").len() == 3, "a body nobody wanted")?
+
+        std.sys.write_text("$place/a.conf", "nonsense")?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        wait_a_moment()
+        expect(talk(door, LAST_ONE).ends_with("one"), "a bad configuration changes nothing")?
+        std.sys.write_text("$place/a.conf", write(door, "two"))?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        let first = number_of(comes(door, LAST_ONE, "two"))
+        let written = std.sys.Fs.read_text("$place/number")?
+        expect(std.text.trim(written) == "$keeper", "the number of the keeper")?
+
+        let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
+        for child in std.text.trim(children).split(" ") { let _ = sys.Linux.kill(std.num.parse_i32(child)?, sys.KILL)? }
+        // The new one has the same configuration, and still no number that another request had.
+        let next = number_of(comes(door, LAST_ONE, "two"))
+        expect(first.len() == 32 && next.len() == 32 && first != next, "another number")?
+
+        let _ = sys.Linux.kill(keeper, sys.TERM)?
+        let status: i32 = 1
+        while sys.Linux.ended(mut status)? != keeper { wait_a_moment() }
+        expect(status == 0, "the end")?
+        let told = ""
+        for line in (std.sys.Fs.read_text("$place/requests")?).lines() {
+            let words = line.split(" ")
+            told.push("${words[0]} ${words[1]}, ")
+        }
+        expect(told.starts_with("200 /1, 200 /, 400 "), "the log")?
+        expect((std.sys.Fs.read_text("$place/number") ?? "gone") == "gone", "the number is gone")?
+    }
+}

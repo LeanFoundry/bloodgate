@@ -1,0 +1,65 @@
+/// Socket calls on plain descriptors. A call gives a number of bytes, [[BLOCKED]] or [[FAILED]].
+namespace bloodgate
+
+const BLOCKED: i64 = -1
+const FAILED: i64 = -2
+
+priv fn failure(e: std.sys.IoError) -> i64 {
+    match e.kind {
+        .WouldBlock => BLOCKED
+        .Other { code } if code == std.os.EAGAIN || code == std.os.EINTR => BLOCKED
+        _ => FAILED
+    }
+}
+
+/// Sends both parts with one call.
+fn send(raw: i32, a: [u8], b: [u8]) -> i64 needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.send_vectored2(f, a, b)) {
+        .Ok(n) => n.to_i64()
+        .Err(e) => failure(e)
+    }
+}
+
+/// Adds what has come to `rx`. 0 at the end.
+fn receive(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> i64 needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    match (try std.sys.Net.recv_upto(f, mut rx, most)) {
+        .Ok(n) => n.to_i64()
+        .Err(e) => failure(e)
+    }
+}
+
+fn send_part(raw: i32, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    let g: std.os.Fd = std.os.from_raw(file)
+    defer { let _ = std.os.into_raw(move g) }
+    match (try std.sys.Net.sendfile(f, g, at, len)) {
+        .Ok(n) => n.to_i64()
+        .Err(e) => failure(e)
+    }
+}
+
+/// Nothing more goes out, but what comes in can still be read.
+fn end_sending(raw: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move f) }
+    let _: Option<()> = try std.sys.Net.shutdown_write(f)
+}
+
+fn hang_up(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// The next connection, which never blocks.
+fn accept(listener: i32) -> i64 needs { std.sys.Net } {
+    let l: std.os.Fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move l) }
+    match (try std.sys.Net.accept_nonblocking(l)) {
+        .Ok(fd) => std.os.into_raw(move fd).to_i64()
+        .Err(e) => failure(e)
+    }
+}

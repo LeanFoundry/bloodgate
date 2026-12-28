@@ -1,0 +1,391 @@
+// Translated from jetgate (Apache-2.0).
+/// The first process. It holds the doors open, starts the workers, and starts another one when one of them falls.
+namespace bloodgate
+
+/// How long the last answers may take if somebody wants the server to end soon.
+priv const SOON: u64 = 5000
+/// A worker that has lived for less than this is followed by another one only after the same time, so that a fault at the start does not
+/// keep the machine busy.
+priv const SHORT: u64 = 1000
+/// How long workers may take to end once they have to.
+priv const LAST: u64 = 1000
+
+/// A worker, as its keeper sees it.
+struct Mate {
+    process: i32
+    line: i32
+    /// Which of the sockets of each door it has. None if it belongs to a configuration from before.
+    place: Option<u64>
+    since: u64
+}
+
+struct Keeper {
+    /// Where the configuration is, and the folder that its names begin in.
+    path: str
+    folder: str
+    /// None in a worker, which has taken it.
+    setup: Option<Setup>
+    workers: u64
+    rights: Option<Rights>
+    doors: Vec<Door>
+    logs: Vec<Log>
+    mates: Vec<Mate> = []
+    /// Places that need a worker, and when.
+    empty: Vec<(u64, u64)> = []
+    signals: i32
+    pid_file: Option<str> = .None
+    /// When everybody has to be gone, if the server ends.
+    is_ending: bool = false
+    is_soon: bool = false
+    due: Option<u64> = .None
+    is_last_word: bool = false
+}
+
+/// Why the server does not start, or does not change.
+struct Unfit { why: str }
+
+/// Writes a line for the people who run the server.
+fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$line\n").view_of()) }
+
+priv fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// The folder that the names in a configuration begin in.
+priv fn folder_for(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) && found.kind == .Dir { path.clone() } else { folder_of(path) }
+}
+
+/// Reads a configuration. It says everything that is wrong with it, or that this server cannot do.
+priv fn read_configuration(path: str) -> config.Config needs { std.sys.Fs } fails { Unfit } {
+    let checked = config.check(path, config.Options {})
+    if !checked.is_fine() { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
+    let .Some(model) = checked.config.clone() else { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
+    let absent = missing(model)
+    if !absent.is_empty() {
+        let text = "${config.Options {}.product} cannot do this yet, so it does not start with $path:"
+        for one in absent { text = "$text\n  $one" }
+        fail Unfit { why: text }
+    }
+    model
+}
+
+priv fn open_logs(model: config.Config) -> Vec<Log> needs { sys.Linux } fails { Unfit } {
+    let all: Vec<Log> = []
+    for number in 0..model.logs.len() {
+        let path = model.logs[number].path.clone()
+        let descriptor = sys.Linux.open(sys.HERE, std.bytes.of_str(path).view_of(), sys.TO_ADD) catch { std.os.Errno { code } => {
+            for log in all { let _ = sys.Linux.close(log.descriptor) }
+            fail Unfit { why: trouble(path, code) }
+        } }
+        all.push(Log.new(model, number, descriptor))
+    }
+    all
+}
+
+priv fn number_in(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+
+/// How many processors a process may run on, from a line like `Cpus_allowed_list: 0-3,8`.
+fn processors(status: str) -> u64 {
+    let count: u64 = 0
+    for line in status.lines() {
+        if !line.starts_with("Cpus_allowed_list:") { continue }
+        for part in std.text.trim(line[18..line.len()]).split(",") {
+            let ends = part.split("-")
+            let first = number_in(ends[0]) ?? 0
+            let last = number_in(ends[ends.len() - 1]) ?? first
+            count += if last < first { 1 } else { last - first + 1 }
+        }
+    }
+    count
+}
+
+/// So many processors may this process use: those that it is allowed to run on, or fewer if its group has less time.
+priv fn usual_workers() -> u64 needs { std.sys.Fs } {
+    let count = processors(std.sys.Fs.read_text("/proc/self/status") ?? "")
+    let groups = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    for line in groups.lines() {
+        if !line.starts_with("0::/") { continue }
+        let folder = "/sys/fs/cgroup${line[3..line.len()]}"
+        while folder.starts_with("/sys/fs/cgroup") {
+            let limit = std.sys.Fs.read_text("$folder/cpu.max") ?? ""
+            let parts = std.text.trim(limit).split(" ")
+            if parts.len() == 2 && number_in(parts[0]) is .Some(time) && number_in(parts[1]) is .Some(of) && of > 0 {
+                let whole = time / of + (if time % of > 0 { 1 } else { 0 })
+                if whole < count { count = whole }
+            }
+            folder = folder_of(folder)
+        }
+    }
+    if count == 0 { 1 } else { count }
+}
+
+priv fn machine() -> str needs { std.sys.Fs } { std.text.trim(std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "") }
+
+/// Starts a worker at a place. In the new process this comes back only when the worker has nothing left to do.
+priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+    let own: i32 = -1
+    let other: i32 = -1
+    let _ = sys.Linux.line(mut own, mut other)?
+    let process = sys.Linux.fork() catch { std.os.Errno { code } => {
+        let _ = sys.Linux.close(own)
+        let _ = sys.Linux.close(other)
+        fail std.os.Errno { code }
+    } }
+    if process > 0 {
+        let _ = sys.Linux.close(other)
+        k.mates.push(Mate { process, line: own, place: .Some(place), since: steady() })
+        return
+    }
+    let code: i32 = 1
+    let _ = sys.Linux.deaf() ?? 0
+    // Otherwise another worker would not hear when the keeper is gone.
+    let _ = sys.Linux.close(own)
+    let _ = sys.Linux.close(k.signals)
+    for mate in k.mates { let _ = sys.Linux.close(mate.line) }
+    let may = true
+    if k.rights is .Some(rights) { may = (try sys.Linux.become(rights.user, rights.groups.view_of())) is .Ok(_) }
+    if !may {
+        announce("a worker cannot become the user that it should be, so it ends")
+    } else if (std.mem.take(mut k.setup)) is .Some(held) {
+        let setup = move held
+        match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other)) {
+            .Ok(_) => { code = 0 }
+            .Err(e) => { announce("a worker cannot go on: ${e.kind.message()}") }
+        }
+    }
+    let _ = sys.Linux.leave(code)
+}
+
+priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+    if (try k.start(place)) is .Err(e) {
+        announce("the system has no room for a worker: ${e.message()}. It is tried again in a second")
+        k.empty.push((place, steady() + SHORT))
+    }
+}
+
+priv fn Keeper.tell(k: Keeper, word: u64, with: i32) needs { sys.Linux } {
+    for mate in k.mates { let _ = sys.Linux.tell(mate.line, word, with) ?? 0 }
+}
+
+/// Opens the logs again under their names, because something like logrotate has moved the files away.
+priv fn Keeper.reopen(k: Keeper) needs { sys.Linux } {
+    for number in 0..k.logs.len() {
+        let path = k.logs[number].path.clone()
+        match (try sys.Linux.open(sys.HERE, std.bytes.of_str(path).view_of(), sys.TO_ADD)) {
+            .Ok(new) => {
+                let _ = sys.Linux.instead(new, k.logs[number].descriptor) ?? 0
+                for mate in k.mates { if mate.place.is_some() { let _ = sys.Linux.tell(mate.line, REOPEN + number, new) ?? 0 } }
+                let _ = sys.Linux.close(new)
+            }
+            .Err(e) => { announce("${trouble(path, e.code)}. It goes on in the file that is open") }
+        }
+    }
+}
+
+priv fn Keeper.about(k: Keeper) -> str {
+    let .Some(setup) = k.setup else { return "" }
+    "${count(setup.config.sites.len(), "site", "sites")} on ${count(k.doors.len(), "address", "addresses")}"
+}
+
+fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } else { "$number $more" } }
+
+/// Takes over the configuration as it is now. If something is wrong with it, all stays as it was.
+priv fn Keeper.change(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { Unfit } {
+    let model = read_configuration(k.path)?
+    if (model.workers ?? k.workers) != k.workers { announce("What stands behind \"workers\" counts from the next start on.") }
+    let logs = open_logs(model)?
+    let doors = open_doors(model, k.doors, k.workers) catch { Shut { why } => {
+        for log in logs { let _ = sys.Linux.close(log.descriptor) }
+        fail Unfit { why }
+    } }
+    let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
+    k.logs = move logs
+    k.setup = .Some(move setup)
+    let before = std.mem.replace(mut k.doors, move doors)
+    // Those from before let nobody in any more once there are others, and end with their last answers.
+    let old = k.mates.len()
+    k.empty.clear()
+    for place in 0..k.workers { k.start_at(place) }
+    for i in 0..old {
+        k.mates[i].place = .None
+        let _ = sys.Linux.tell(k.mates[i].line, LEAVE, -1) ?? 0
+    }
+    for door in k.doors { if !has_door(before, door.wanted) { announce("listening on ${door.name}") } }
+    for door in before {
+        if !has_door(k.doors, door.wanted) {
+            door.close()
+            announce("no longer listening on ${door.name}")
+        }
+    }
+    k.write_number() ?? ()
+    announce("${k.path} is in use as it is now: ${k.about()}.")
+}
+
+/// Writes the number of this process where scripts look for it.
+priv fn Keeper.write_number(mut k: Keeper) needs { std.sys.Fs, sys.Linux } fails { Unfit } {
+    let wanted: Option<str> = if k.setup is .Some(setup) { setup.config.pid_file.clone() } else { .None }
+    if wanted == k.pid_file { return }
+    k.remove_number()
+    let .Some(path) = wanted else { return }
+    std.sys.write_text(path, "${sys.Linux.process()}\n") catch { std.sys.IoError { kind, .. } => {
+        let cure = "Start bloodgate as root, or write another path behind \"pid-file\""
+        fail Unfit { why: "the number of the process cannot be written to $path: ${kind.message()}. $cure" }
+    } }
+    k.pid_file = .Some(path.clone())
+}
+
+priv fn Keeper.remove_number(mut k: Keeper) needs { std.sys.Fs, sys.Linux } {
+    let .Some(path) = k.pid_file.clone() else { return }
+    // Another server may have written its own number there since.
+    if std.text.trim(std.sys.Fs.read_text(path) ?? "") == "${sys.Linux.process()}" { std.sys.Fs.remove(path) ?? () }
+    k.pid_file = .None
+}
+
+/// Lets nobody in any more. Answers that have begun may still take this long.
+priv fn Keeper.end(mut k: Keeper, limit: Option<u64>, is_soon: bool, because: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, sys.Linux } {
+    let now = steady()
+    let due: Option<u64> = if limit is .Some(limit) { .Some(now + limit) } else { .None }
+    // Whoever says it twice does not want to wait.
+    if k.is_soon && is_soon { due = .Some(now) }
+    if due is .Some(new) && new < (k.due ?? 0xffff_ffff_ffff_ffff) { k.due = due }
+    k.is_soon = k.is_soon || is_soon
+    if k.is_ending { return }
+    k.is_ending = true
+    k.empty.clear()
+    let time = if limit is .Some(ms) { ", for ${said(std.time.Duration { ns: ms.to_i64() * 1_000_000 })} at most" } else { "" }
+    announce("ending, because $because. Visitors may still get their answers$time")
+    for door in k.doors { door.close() }
+    k.doors.clear()
+    k.tell(LEAVE, -1)
+}
+
+/// Sees who has ended, and starts others in their places.
+priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
+    while true {
+        let status: i32 = 0
+        let ended = sys.Linux.ended(mut status) ?? 0
+        if ended <= 0 { return }
+        for i in 0..k.mates.len() {
+            if k.mates[i].process != ended { continue }
+            let _ = sys.Linux.close(k.mates[i].line)
+            let place = k.mates[i].place
+            let since = k.mates[i].since
+            let _ = k.mates.swap_remove(i) ?? break
+            if status != 0 {
+                let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "status ${status >> 8}" }
+                announce("a worker has ended by a fault ($how)${if k.is_ending || place.is_none() { "" } else { ", and another one takes its place" }}")
+            }
+            if place is .Some(place) && !k.is_ending {
+                let now = steady()
+                k.empty.push((place, if now - since < SHORT { now + SHORT } else { now }))
+            }
+            break
+        }
+    }
+}
+
+/// Runs a server with this configuration. Returns what the program leaves behind.
+fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+    let k = begin_keeper(path) catch { Unfit { why } => {
+        announce(why)
+        return 1
+    } }
+    for place in 0..k.workers { k.start_at(place) }
+    if (try k.write_number()) is .Err(refused) {
+        announce(refused.why)
+        k.end(.Some(0), true, "the file for its number cannot be written")
+        k.tell(STOP, -1)
+        return 1
+    }
+    for door in k.doors { announce("listening on ${door.name}") }
+    let _ = std.mem.trim_heap()
+    k.stay() catch { std.sys.IoError { kind, .. } => {
+        announce("the server cannot go on: ${kind.message()}")
+        k.tell(STOP, -1)
+        return 1
+    } }
+    k.remove_number()
+    0
+}
+
+priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux } fails { Unfit } {
+    let folder = folder_for(path)
+    let _ = sys.Linux.enter(std.bytes.of_str(folder).view_of()) catch { std.os.Errno { code } => {
+        fail Unfit { why: "the folder $folder cannot be entered: ${said_by_system(code)}" }
+    } }
+    let _ = sys.Linux.room() ?? 0
+    let signals = sys.Linux.signals() catch { std.os.Errno { code } => {
+        fail Unfit { why: "the system does not hand over signals: ${said_by_system(code)}" }
+    } }
+    let model = read_configuration(path)?
+    let rights: Option<Rights> = .None
+    if sys.Linux.user() == 0 {
+        rights = find_rights(model.user, std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") catch { Unknown { why } => {
+            fail Unfit { why }
+        } }
+    }
+    let workers = model.workers ?? usual_workers()
+    if workers == 0 { workers = 1 }
+    let logs = open_logs(model)?
+    let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
+    if rights is .Some(own) { for line in own.complain(model) { announce(line) } }
+    let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals }
+}
+
+/// Waits for signals until the server has ended.
+priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, k.signals, std.sys.Token { raw: 0 }, std.sys.Interest.empty().with(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while !k.is_ending || !k.mates.is_empty() {
+        let now = steady()
+        let next: Option<u64> = k.due
+        for one in k.empty { if one.1 < (next ?? 0xffff_ffff_ffff_ffff) { next = .Some(one.1) } }
+        let wait: Option<u64> = .None
+        if next is .Some(next) { wait = .Some((if next > now { next - now } else { 0 }) * 1_000_000 + 1_000_000) }
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, wait)?
+        while true {
+            let signal = sys.Linux.signal(k.signals) ?? 0
+            if signal <= 0 { break }
+            k.obey(signal)
+        }
+        now = steady()
+        if k.due is .Some(due) && now >= due {
+            if k.is_last_word {
+                for mate in k.mates { let _ = sys.Linux.kill(mate.process, sys.KILL) ?? 0 }
+                k.due = .None
+            } else {
+                k.is_last_word = true
+                k.due = .Some(now + LAST)
+                k.tell(STOP, -1)
+            }
+        }
+        let empty = std.mem.take(mut k.empty)
+        for one in empty { if one.1 <= now { k.start_at(one.0) } else { k.empty.push(one) } }
+    }
+}
+
+priv fn Keeper.obey(mut k: Keeper, signal: i32) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+    match signal {
+        sys.HUP => {
+            if k.is_ending {
+                announce("The server ends right now, so nothing new is taken over.")
+                return
+            }
+            if (try k.change()) is .Err(refused) { announce("${refused.why}\nThe server goes on as before.") }
+            let _ = std.mem.trim_heap()
+        }
+        sys.USR1 => { k.reopen() }
+        sys.QUIT => {
+            let limit: Option<u64> = .None
+            if k.setup is .Some(setup) && setup.config.finish is .Some(finish) { limit = .Some(thousandths(finish).to_u64()) }
+            k.end(limit, false, "SIGQUIT has come")
+        }
+        sys.TERM => { k.end(.Some(SOON), true, "SIGTERM has come") }
+        sys.INT => { k.end(.Some(SOON), true, "SIGINT has come") }
+        sys.CHLD => { k.bury() }
+        _ => ()
+    }
+}

@@ -6,6 +6,8 @@ priv const USUAL_PATH: str = "/etc/bloodgate"
 
 priv const HELP: str = "bloodgate, a web server
 
+bloodgate PATH                    Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
+                                  the logs again, QUIT ends after the last answers, and TERM ends soon.
 bloodgate COMMAND
   check [PATH] [--all] [--json]   Says whether a configuration is right, and what to change if it is not.
   explain URL [PATH]              Says which site answers an address, and with what.
@@ -32,6 +34,12 @@ priv fn whole(path: str, folder: str) -> str {
     while own.starts_with("./") { own = own[2..own.len()].clone() }
     if own == "." || own == "" { return folder.clone() }
     if folder.ends_with("/") { "$folder$own" } else { "$folder/$own" }
+}
+
+/// The configuration to serve, if that is what somebody wants. A word with a dot or a slash is a path, and no command has one.
+fn served(args: [str], folder: str) -> Option<str> {
+    if args.len() != 1 || args[0].starts_with("-") || !args[0].contains("/") && !args[0].contains(".") { return .None }
+    .Some(whole(args[0], folder))
 }
 
 /// Does what the words after the name of the program say. The folder is where the program was started.

@@ -1,0 +1,761 @@
+// Translated from jetgate (Apache-2.0).
+/// One worker: a loop over `epoll` that moves each connection from state to state.
+namespace bloodgate
+
+/// Marks a place in a table that nobody has.
+const NONE: u64 = 0xffff_ffff
+/// Tokens of `epoll`: from here on they are doors, and the last one is the line to the keeper. Below, they are places in tables.
+priv const DOORS: u64 = 0xffff_ffff_0000
+priv const LINE: u64 = 0xffff_ffff_ffff
+/// So much is read at once.
+const CHUNK: u64 = 65536
+/// Answers to requests that came together leave together, until there is so much of them.
+priv const GATHERED: u64 = 131_072
+/// A visitor has to take this much in the time of one step.
+priv const STEP: u64 = 262_144
+/// One visitor gets this much before it is the turn of the others.
+priv const TURN: u64 = 4_194_304
+/// So much of a body that nobody wants is read, so that the connection can go on.
+priv const DRAINED: u64 = 65536
+/// How long an answer has time to arrive before the connection is cut.
+priv const LINGER: u64 = 2000
+/// How long somebody who has only just come may take to say something when the server ends.
+priv const MOMENT: u64 = 1000
+/// So often in a second some of an answer with a speed leaves.
+priv const STEPS: u64 = 10
+/// What was asked for is written down at least this often.
+priv const WRITTEN: u64 = 1000
+/// Times are kept at most so much longer.
+priv const GRAIN: u64 = 10
+/// Without anything to wait for, the loop still looks around so often.
+priv const QUIET: u64 = 60_000
+
+/// Words of the keeper. The number of a log is added to the last one.
+const LEAVE: u64 = 1
+const STOP: u64 = 2
+const REOPEN: u64 = 0x1_0000
+
+@derive(Copy, Eq)
+enum Phase {
+    Free,
+    /// Waits for a request.
+    Idle,
+    /// Takes an answer.
+    Sending,
+    /// Nothing leaves now, because the answer has a speed.
+    Paused,
+    /// The rest of a body comes that nobody wants.
+    Draining,
+    /// The answer has left, and the visitor has time to read it.
+    Lingering,
+}
+
+const R: u8 = 1
+const W: u8 = 2
+
+/// How fast an answer may leave.
+@derive(Copy)
+struct Pace {
+    /// The bytes of one step, or 0 if there is no speed.
+    step: u64 = 0
+    /// So many may leave before anybody looks at the clock.
+    open: u64 = 0
+    /// When the last step was due.
+    due: u64 = 0
+}
+
+/// How long a visitor may take, in thousandths of a second.
+@derive(Copy)
+struct Limits {
+    idle: u32 = 60_000
+    head: u32 = 15_000
+    body: u32 = 60_000
+    send: u32 = 60_000
+}
+
+struct Client {
+    fd: i32 = -1
+    phase: Phase = .Free
+    interest: u8 = R
+    /// No other request is answered on this connection.
+    is_last: bool = false
+    /// The visitor may still be sending when the connection ends.
+    lingers: bool = false
+    /// The start of a head is here, and the time for the rest runs.
+    is_partial: bool = false
+    came: Came = Came {}
+    limits: Limits = Limits {}
+    /// When it has to have done something, or 0.
+    due: u64 = 0
+    /// What arrived and is not handled yet.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the socket did not take yet, and how much of it has left since.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    gone: u64 = 0
+    /// The rest of the answer is this part of a file in the table.
+    file: u64 = NONE
+    at: u64 = 0
+    end: u64 = 0
+    /// So much has left since the time for it was set.
+    moved: u64 = 0
+    pace: Pace = Pace {}
+    /// What is still to come of the request's body.
+    left: u64 = 0
+    /// The request, if its answer takes longer.
+    visit: Option<Box<Visit>> = .None
+}
+
+/// Where visitors come in.
+struct Ear {
+    descriptor: i32
+    /// The number of the listener in the configuration.
+    listener: u64
+}
+
+/// What requests use one after the other, so that a connection that waits holds no memory.
+struct Scratch {
+    rx: std.bytes.Bytes
+    out: std.bytes.Bytes
+    visit: Visit = Visit {}
+}
+
+struct Worker {
+    setup: Setup
+    desk: Desk
+    poll: std.sys.Poller
+    ears: Vec<Ear>
+    line: i32
+    logs: Vec<Log>
+    clients: Vec<Client> = []
+    free: Vec<u64> = []
+    /// Connections whose next request is here already.
+    again: Vec<u64> = []
+    now: Moment
+    /// Nobody has to have done anything before this.
+    soonest: u64 = 0xffff_ffff_ffff_ffff
+    /// Requests so far, for their numbers.
+    requests: u64 = 0
+    connections: u64 = 0
+    written: u64 = 0
+    /// The files have been looked through at this time.
+    tidied: u64 = 0
+    is_leaving: bool = false
+    /// Memory for a request whose answer takes longer.
+    spare: Option<Box<Visit>> = .None
+}
+
+priv fn wants(bits: u8) -> std.sys.Interest {
+    let interest: std.sys.Interest = std.sys.Interest.empty()
+    if bits & R != 0 { interest = interest.with(.Readable) }
+    if bits & W != 0 { interest = interest.with(.Writable) }
+    interest
+}
+
+fn Worker.watch(mut w: Worker, i: u64, bits: u8) needs { std.sys.Poll } {
+    if w.clients[i].interest == bits { return }
+    w.clients[i].interest = bits
+    std.sys.Poll.modify(mut w.poll, w.clients[i].fd, std.sys.Token { raw: i }, wants(bits)) ?? ()
+}
+
+/// From now on, a connection has this long for what comes next.
+fn Worker.limit(mut w: Worker, i: u64, time: u64) {
+    let due = w.now.steady + time
+    w.clients[i].due = due
+    if due < w.soonest { w.soonest = due }
+}
+
+priv fn limits_of(times: config.Times) -> Limits {
+    Limits { idle: thousandths(times.idle), head: thousandths(times.head), body: thousandths(times.body), send: thousandths(times.send) }
+}
+
+fn thousandths(time: std.time.Duration) -> u32 {
+    let all = time.ns / 1_000_000
+    if all < 0 { 0 } else if all > 0x7fff_ffff { 0x7fff_ffff } else { all.to_u32() }
+}
+
+/// Writes down a request that is over, wherever the configuration wants it.
+priv fn note(setup: Setup, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
+    let settings: view config.Settings = setup.settings_of(visit.area)
+    if settings.logs.is_empty() { return }
+    visit.now = now
+    for one in settings.logs {
+        if one.1 is .Some(condition) && !visit.holds(setup, condition) { continue }
+        logs[one.0].add(setup, mut visit)
+    }
+}
+
+// A box lends what is in it as a list of one.
+priv fn end_early(mut place: [Visit], missed: u64) {
+    place[0].ending = .Broken
+    place[0].sent = place[0].sent.saturating_sub(missed)
+}
+
+priv fn note_first(setup: Setup, mut logs: Vec<Log>, mut place: [Visit], now: Moment) needs { std.sys.Fs, sys.Linux } {
+    note(setup, mut logs, mut place[0], now)
+}
+
+priv fn swap_first(mut place: [Visit], mut visit: Visit) { std.mem.swap(mut place[0], mut visit) }
+
+/// Ends a connection at once. What was still to be sent of an answer is missed.
+fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, sys.Linux } {
+    if w.clients[i].fd < 0 { return }
+    let missed = w.clients[i].tx.len() - w.clients[i].gone + (w.clients[i].end - w.clients[i].at)
+    if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
+        let place = move held
+        end_early(mut place.view_of_mut(), missed)
+        note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
+    }
+    if w.clients[i].file != NONE { w.desk.files.leave(w.clients[i].file) }
+    hang_up(w.clients[i].fd)
+    w.clients[i] = Client {}
+    w.free.push(i)
+}
+
+/// Sends as much of an answer as may leave now. What follows happens when all of it has left.
+fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let turn: u64 = 0
+    while true {
+        let held = w.clients[i].tx.len() - w.clients[i].gone
+        let filed = w.clients[i].end - w.clients[i].at
+        if held + filed == 0 { break }
+        let most = TURN
+        if w.clients[i].pace.step > 0 {
+            if w.clients[i].pace.open == 0 {
+                w.pause(i)
+                return
+            }
+            most = w.clients[i].pace.open
+        }
+        let sent: i64 = 0
+        if held > 0 {
+            let from = w.clients[i].gone
+            let to = from + (if held < most { held } else { most })
+            sent = send(w.clients[i].fd, w.clients[i].tx.view_of()[from..to], b"")
+        } else {
+            let length = if filed < most { filed } else { most }
+            sent = send_part(w.clients[i].fd, w.desk.files.all[w.clients[i].file].descriptor, w.clients[i].at, length)
+        }
+        if sent == BLOCKED {
+            w.watch(i, W)
+            return
+        }
+        // A file that has become shorter ends too: the visitor sees that something is missing.
+        if sent <= 0 {
+            w.close(i)
+            return
+        }
+        let took = sent.to_u64()
+        if held > 0 { w.clients[i].gone += took } else { w.clients[i].at += took }
+        if w.clients[i].pace.step > 0 { w.clients[i].pace.open -= took }
+        w.clients[i].moved += took
+        if w.clients[i].moved >= STEP {
+            w.clients[i].moved = 0
+            let time = w.clients[i].limits.send.to_u64()
+            w.limit(i, time)
+        }
+        turn += took
+        if turn >= TURN {
+            w.watch(i, W)
+            return
+        }
+    }
+    w.clients[i].tx = std.bytes.Bytes.new()
+    w.clients[i].gone = 0
+    w.over(i)
+}
+
+/// Waits until more of an answer with a speed may leave.
+priv fn Worker.pause(mut w: Worker, i: u64) needs { std.sys.Poll } {
+    // What a slow visitor has missed does not come all at once later.
+    let due = w.clients[i].pace.due + 1000 / STEPS
+    if due < w.now.steady { due = w.now.steady }
+    w.clients[i].pace.due = due
+    w.clients[i].phase = .Paused
+    w.watch(i, 0)
+    w.limit(i, due - w.now.steady)
+}
+
+/// An answer has left. The connection waits for its next request, or ends.
+priv fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
+        let place = move held
+        note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
+        // The next long answer can use its memory.
+        w.spare = .Some(move place)
+    }
+    if w.clients[i].file != NONE {
+        w.desk.files.leave(w.clients[i].file)
+        w.clients[i].file = NONE
+        w.clients[i].at = 0
+        w.clients[i].end = 0
+    }
+    w.clients[i].pace = Pace {}
+    w.clients[i].moved = 0
+    if w.clients[i].lingers {
+        end_sending(w.clients[i].fd)
+        w.clients[i].rx = std.bytes.Bytes.new()
+        w.clients[i].phase = .Lingering
+        w.watch(i, R)
+        w.limit(i, LINGER)
+        return
+    }
+    if w.clients[i].is_last {
+        w.close(i)
+        return
+    }
+    if w.clients[i].left > 0 {
+        w.clients[i].phase = .Draining
+        w.watch(i, R)
+        let time = w.clients[i].limits.body.to_u64()
+        w.limit(i, time)
+        return
+    }
+    w.rest(i)
+}
+
+/// The connection waits for its next request, which may be here already.
+priv fn Worker.rest(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    w.clients[i].phase = .Idle
+    if !w.clients[i].rx.is_empty() {
+        let time = w.clients[i].limits.head.to_u64()
+        w.limit(i, time)
+        w.watch(i, R)
+        w.again.push(i)
+        return
+    }
+    if w.is_leaving {
+        w.close(i)
+        return
+    }
+    let time = w.clients[i].limits.idle.to_u64()
+    w.limit(i, time)
+    w.watch(i, R)
+}
+
+/// The site that a request is for, if there is one with this name.
+priv fn site_for(setup: Setup, listener: u64, visit: Visit) -> Option<config.Target> {
+    let hosts: view config.Hosts = setup.config.listeners[listener].hosts
+    let sent = visit.header("host") ?? b""
+    // Only an old client says no name, and no other site can be mistaken for the first one then.
+    if sent.is_empty() { return hosts.any() }
+    let name = http.bare_host(sent)
+    if name.len() > 255 { return .None }
+    let is_small = true
+    for c in name { if c >= 'A' && c <= 'Z' { is_small = false } }
+    if is_small { return hosts.find(setup.config.engines, name) }
+    let small = std.bytes.Bytes.with_capacity(name.len())
+    for c in name { small.push_byte(http.small(c)) }
+    hosts.find(setup.config.engines, small.view_of())
+}
+
+/// Finds out what answers the request whose head was read into `visit.head`, or what refuses it.
+priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8], refused: u16) -> Next needs { std.sys.Fs, sys.Linux } {
+    let any = w.setup.config.listeners[listener].hosts.any()
+    if refused > 0 {
+        visit.take_nothing()
+        if any is .Some(target) { visit.site = target.site }
+        visit.area = w.setup.config.sites[visit.site].area
+        return .Refuse(refused)
+    }
+    let is_path = visit.take_head(bytes)
+    let found = site_for(w.setup, listener, visit)
+    if (if found.is_some() { found } else { any }) is .Some(target) { visit.site = target.site }
+    if found.is_none() || !is_path {
+        visit.area = w.setup.config.sites[visit.site].area
+        return .Refuse(if found.is_none() { 421 } else { 400 })
+    }
+    begin(w.setup, mut w.desk, mut visit, .None)
+}
+
+/// Answers every whole request in `s.rx`, one after the other, until one takes longer.
+priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    s.out.clear()
+    let at: u64 = 0
+    // Whether the request in `s.visit` still has to be written down.
+    let is_open = false
+    while at < s.rx.len() && !w.clients[i].is_last && s.out.len() < GATHERED {
+        let rest: [u8] = s.rx.view_of()[at..]
+        if is_open { note(w.setup, mut w.logs, mut s.visit, w.now) }
+        is_open = false
+        s.visit.head.read_request(rest)
+        let refused: u16 = 0
+        match s.visit.head.state {
+            .Partial => {
+                if rest.len() < config.REQUEST_HEAD { break }
+                // Not even its first line has an end, and that is the address.
+                refused = if std.bytes.find_byte_opt(rest, '\n').is_none() { 414 } else { 431 }
+            }
+            .Bad => { refused = 400 }
+            .Whole => { if s.visit.head.used > config.REQUEST_HEAD { refused = 431 } }
+        }
+        w.requests += 1
+        w.clients[i].came.requests += 1
+        let listener = w.clients[i].came.listener
+        s.visit.start(w.clients[i].came, w.now)
+        s.visit.id_high = w.setup.first.hash13_le(w.requests, 8)
+        s.visit.id_low = w.setup.second.hash13_le(w.requests, 8)
+        s.visit.starts_at = s.out.len()
+        let first = w.judge(listener, mut s.visit, rest, refused)
+        let given = give(w.setup, mut w.desk, mut s.visit, move first, mut s.out)
+        is_open = true
+        w.clients[i].is_partial = false
+        let speed: u64 = 0
+        let speed_after: u64 = 0
+        {
+            let settings: view config.Settings = w.setup.settings_of(s.visit.area)
+            w.clients[i].limits = limits_of(settings.times)
+            speed = settings.speed
+            speed_after = settings.speed_after
+        }
+        if refused > 0 {
+            // Nobody knows where the next request would start.
+            at = s.rx.len()
+            w.clients[i].is_last = true
+            w.clients[i].lingers = true
+        } else {
+            at += s.visit.head.used
+            at += w.skip_body(i, s.visit.head, s.rx.view_of()[at..])
+            if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving { w.clients[i].is_last = true }
+        }
+        if w.clients[i].lingers { w.clients[i].is_last = true }
+        s.visit.ending = if w.clients[i].is_last { .Closes } else { .Stays }
+        if given is .Drop {
+            s.out.truncate(s.visit.starts_at)
+            w.clients[i].is_last = true
+            w.clients[i].lingers = false
+            break
+        }
+        if w.clients[i].is_last {
+            s.out.push_bytes(b"connection: close\r\n\r\n")
+        } else if refused == 0 && !s.visit.head.is_http11 {
+            s.out.push_bytes(b"connection: keep-alive\r\n\r\n")
+        } else {
+            s.out.push_bytes(b"\r\n")
+        }
+        s.visit.sent_head = s.out.len() - s.visit.starts_at
+        let is_long = false
+        match given {
+            .Text(text) => { s.out.push_bytes(text.view_of()) }
+            .Part { file, from, to } => {
+                if w.desk.files.all[file].is_held {
+                    s.out.push_bytes(w.desk.files.all[file].bytes.view_of()[from..to])
+                } else {
+                    w.desk.files.keep(file)
+                    w.clients[i].file = file
+                    w.clients[i].at = from
+                    w.clients[i].end = to
+                    is_long = true
+                }
+            }
+            _ => ()
+        }
+        s.visit.sent = s.out.len() - s.visit.starts_at + (w.clients[i].end - w.clients[i].at)
+        if speed > 0 {
+            let step = speed / STEPS + (if speed % STEPS > 0 { 1 } else { 0 })
+            // What was there before this answer has no speed of its own.
+            let open = speed_after.saturating_add(step).saturating_add(s.visit.starts_at + s.visit.sent_head)
+            w.clients[i].pace = Pace { step, open }
+            is_long = true
+        }
+        if is_long || w.clients[i].left > 0 { break }
+    }
+    if at < s.rx.len() {
+        if w.clients[i].is_last { w.clients[i].lingers = true } else { w.clients[i].rx.push_bytes(s.rx.view_of()[at..]) }
+    }
+    if !is_open {
+        w.wait_for_more(i)
+        return
+    }
+    w.clients[i].phase = .Sending
+    w.push(i, mut s)
+}
+
+/// The start of a head is here, and the rest has to come soon.
+priv fn Worker.wait_for_more(mut w: Worker, i: u64) needs { std.sys.Poll } {
+    if w.clients[i].phase == .Idle && w.clients[i].is_partial { return }
+    w.clients[i].phase = .Idle
+    w.clients[i].is_partial = true
+    let time = w.clients[i].limits.head.to_u64()
+    w.limit(i, time)
+    w.watch(i, R)
+}
+
+/// Goes past what is here of a body that nobody wants. Returns how much that is, and notes what has to follow it.
+priv fn Worker.skip_body(mut w: Worker, i: u64, head: http.Head, here: [u8]) -> u64 {
+    w.clients[i].left = 0
+    match head.body {
+        .Length(length) => {
+            if length <= here.len() { return length }
+            let left = length - here.len()
+            if head.expects || left > DRAINED { w.clients[i].lingers = true } else { w.clients[i].left = left }
+            here.len()
+        }
+        .Chunked => {
+            let chunks = http.Chunks.new()
+            let at: u64 = 0
+            while at < here.len() && !chunks.is_done() && !chunks.is_bad() { at = chunks.next(here, at).next }
+            if !chunks.is_done() { w.clients[i].lingers = true }
+            at
+        }
+        .UntilClose => 0
+    }
+}
+
+/// Sends the answers in `s.out`, and keeps what the socket does not take.
+priv fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let time = w.clients[i].limits.send.to_u64()
+    w.limit(i, time)
+    let took: u64 = 0
+    if w.clients[i].pace.step == 0 && !s.out.is_empty() {
+        let filed = w.clients[i].end - w.clients[i].at
+        if filed > 0 && w.fill_up(i, filed, mut s.out) { filed = w.clients[i].end - w.clients[i].at }
+        let sent = send(w.clients[i].fd, s.out.view_of(), b"")
+        if sent == FAILED {
+            s.visit.ending = .Broken
+            s.visit.sent = 0
+            note(w.setup, mut w.logs, mut s.visit, w.now)
+            w.close(i)
+            return
+        }
+        if sent > 0 { took = sent.to_u64() }
+    }
+    if took == s.out.len() && w.clients[i].end == w.clients[i].at {
+        note(w.setup, mut w.logs, mut s.visit, w.now)
+        w.over(i)
+        return
+    }
+    w.clients[i].tx.push_bytes(s.out.view_of()[took..])
+    w.clients[i].moved = took
+    let own = move std.mem.take(mut w.spare) ?? Box.new(Visit {})
+    swap_first(mut own.view_of_mut(), mut s.visit)
+    w.clients[i].visit = .Some(move own)
+    if took > 0 && took < s.out.len() { w.watch(i, W) } else { w.go_on(i) }
+}
+
+/// Adds the start of a long file to its head, so that both leave together.
+priv fn Worker.fill_up(mut w: Worker, i: u64, filed: u64, mut out: std.bytes.Bytes) -> bool needs { sys.Linux } {
+    let wanted = if filed < CHUNK { filed } else { CHUNK }
+    let before = out.len()
+    out.resize(before + wanted, 0)
+    let descriptor = w.desk.files.all[w.clients[i].file].descriptor
+    let read = sys.Linux.read_at(descriptor, mut out.slice_mut(before, before + wanted), w.clients[i].at) ?? 0
+    let got: u64 = if read > 0 { read.to_u64() } else { 0 }
+    out.truncate(before + got)
+    w.clients[i].at += got
+    got > 0
+}
+
+/// Reads what a visitor has sent.
+priv fn Worker.take_in(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let before = w.clients[i].rx.len()
+    s.rx.clear()
+    if before > 0 {
+        // A visitor who sends its head in small pieces must not have all of it read again each time.
+        let came = receive(w.clients[i].fd, mut w.clients[i].rx, CHUNK)
+        if came == BLOCKED { return }
+        if came <= 0 {
+            w.close(i)
+            return
+        }
+        let all: [u8] = w.clients[i].rx.view_of()
+        if all.len() < config.REQUEST_HEAD && std.bytes.find_byte_opt(all[before..], '\n').is_none() { return }
+        s.rx.push_bytes(all)
+        w.clients[i].rx = std.bytes.Bytes.new()
+    } else {
+        let came = receive(w.clients[i].fd, mut s.rx, CHUNK)
+        if came == BLOCKED { return }
+        if came <= 0 {
+            w.close(i)
+            return
+        }
+    }
+    w.answer_all(i, mut s)
+}
+
+/// Reads and forgets what a visitor still sends.
+priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    s.rx.clear()
+    let came = receive(w.clients[i].fd, mut s.rx, CHUNK)
+    if came == BLOCKED { return }
+    if came <= 0 {
+        w.close(i)
+        return
+    }
+    if w.clients[i].phase == .Lingering { return }
+    let used = if s.rx.len() < w.clients[i].left { s.rx.len() } else { w.clients[i].left }
+    w.clients[i].left -= used
+    if w.clients[i].left > 0 { return }
+    w.clients[i].rx.push_bytes(s.rx.view_of()[used..])
+    w.rest(i)
+}
+
+priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    if i >= w.clients.len() { return }
+    match w.clients[i].phase {
+        .Free => ()
+        .Idle => { if event.readable { w.take_in(i, mut s) } }
+        .Sending => { if event.writable || event.hangup || event.error { w.go_on(i) } }
+        // It is told only when the visitor has left altogether.
+        .Paused => { if event.hangup || event.error { w.close(i) } }
+        .Draining | .Lingering => { if event.readable { w.drain(i, mut s) } }
+    }
+}
+
+/// Lets in those who wait at a door.
+priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    if door >= w.ears.len() { return }
+    let listener = w.ears[door].listener
+    for _ in 0..64 {
+        let fd = accept(w.ears[door].descriptor)
+        if fd < 0 { return }
+        let raw = fd.to_i32()
+        let i: u64 = w.free.pop() ?? NONE
+        if i == NONE {
+            w.clients.push(Client {})
+            i = w.clients.len() - 1
+        }
+        w.connections += 1
+        let came = Came { listener, number: w.connections }
+        if sys.end_of(raw, true) is .Some((ip, port)) {
+            came.from = ip
+            came.from_port = port
+        }
+        if sys.end_of(raw, false) is .Some((ip, port)) {
+            came.to = ip
+            came.to_port = port
+        }
+        w.clients[i].fd = raw
+        w.clients[i].phase = .Idle
+        w.clients[i].came = came
+        let any = w.setup.config.listeners[listener].hosts.any()
+        if any is .Some(target) {
+            let area = w.setup.config.sites[target.site].area
+            w.clients[i].limits = limits_of(w.setup.settings_of(area).times)
+        }
+        let limits = w.clients[i].limits
+        w.limit(i, if limits.idle > limits.head { limits.idle.to_u64() } else { limits.head.to_u64() })
+        if (try std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: i }, wants(R))) is .Err(_) { w.close(i) }
+    }
+}
+
+/// Does something about everybody who has taken too long, and finds out who is next.
+priv fn Worker.look_around(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    w.soonest = 0xffff_ffff_ffff_ffff
+    for i in 0..w.clients.len() {
+        if w.clients[i].phase == .Free { continue }
+        if w.clients[i].due > w.now.steady {
+            if w.clients[i].due < w.soonest { w.soonest = w.clients[i].due }
+            continue
+        }
+        if w.clients[i].phase == .Paused {
+            w.clients[i].phase = .Sending
+            w.clients[i].pace.open = w.clients[i].pace.step
+            let time = w.clients[i].limits.send.to_u64()
+            w.limit(i, time)
+            w.go_on(i)
+        } else {
+            w.close(i)
+        }
+    }
+}
+
+/// Nobody else comes in, and whoever has an answer leaves.
+priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    if w.is_leaving { return }
+    w.is_leaving = true
+    for ear in w.ears {
+        std.sys.Poll.deregister(mut w.poll, ear.descriptor) ?? ()
+        hang_up(ear.descriptor)
+    }
+    w.ears.clear()
+    for i in 0..w.clients.len() {
+        if w.clients[i].phase != .Idle { continue }
+        if w.clients[i].came.requests > 0 && w.clients[i].rx.is_empty() { w.close(i) } else if w.clients[i].came.requests == 0 { w.limit(i, MOMENT) }
+    }
+}
+
+/// Does what the keeper says. False if it is time to end.
+priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    while true {
+        let word: u64 = 0
+        let with: i32 = -1
+        let heard = sys.Linux.hear(w.line, mut word, mut with) catch { std.os.Errno { code } => {
+            // There is nothing more to hear for now.
+            return code == std.os.EAGAIN || code == std.os.EINTR
+        } }
+        // Without a keeper nobody would ever end this worker.
+        if heard == 0 || word == STOP { return false }
+        if word == LEAVE { w.leave() }
+        if word >= REOPEN && with >= 0 {
+            let number = word - REOPEN
+            if number < w.logs.len() {
+                w.logs[number].write()
+                let _ = sys.Linux.instead(with, w.logs[number].descriptor) ?? 0
+            }
+        }
+        if with >= 0 { let _ = sys.Linux.close(with) }
+    }
+    true
+}
+
+priv fn Worker.write_logs(mut w: Worker) needs { sys.Linux } {
+    w.written = w.now.steady
+    for log in mut w.logs { if !log.lines.is_empty() { log.write() } }
+}
+
+/// Answers visitors until the keeper says that it is enough.
+fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.sys.IoError } {
+    let w = Worker { setup, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
+    // All workers of a configuration begin with the same keys, and would count the same numbers for requests out of them.
+    w.setup.first = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
+    w.setup.second = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
+    let s = Scratch { rx: std.bytes.Bytes.with_capacity(2 * CHUNK), out: std.bytes.Bytes.with_capacity(2 * CHUNK) }
+    std.sys.Poll.register(mut w.poll, line, std.sys.Token { raw: LINE }, wants(R))?
+    for door in 0..w.ears.len() { std.sys.Poll.register(mut w.poll, w.ears[door].descriptor, std.sys.Token { raw: DOORS + door }, wants(R))? }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        events.clear()
+        let time = QUIET
+        let now = w.now.steady
+        if w.soonest < now + time { time = if w.soonest > now + GRAIN { w.soonest - now } else { GRAIN } }
+        for log in w.logs { if !log.lines.is_empty() && time > WRITTEN { time = WRITTEN } }
+        if !w.again.is_empty() { time = 0 }
+        let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(time * 1_000_000))?
+        w.now = look(w.now)
+        for event in events {
+            let id = event.token.raw
+            if id < DOORS {
+                w.on_client(id, event, mut s)
+            } else if id == LINE {
+                if !w.listen() {
+                    w.write_logs()
+                    return
+                }
+            } else {
+                w.welcome(id - DOORS)
+            }
+        }
+        let waiting = std.mem.take(mut w.again)
+        for i in waiting {
+            if w.clients[i].phase != .Idle || w.clients[i].rx.is_empty() { continue }
+            s.rx.clear()
+            s.rx.push_bytes(w.clients[i].rx.view_of())
+            w.clients[i].rx = std.bytes.Bytes.new()
+            w.answer_all(i, mut s)
+        }
+        if w.now.steady >= w.soonest { w.look_around() }
+        if w.now.steady >= w.tidied + 1000 {
+            w.tidied = w.now.steady
+            w.desk.files.tidy(w.now.steady)
+        }
+        if w.now.steady >= w.written + WRITTEN { w.write_logs() }
+        if !w.desk.said.waiting.is_empty() {
+            write_all(2, w.desk.said.waiting.view_of())
+            w.desk.said.waiting.clear()
+        }
+        if w.is_leaving && w.free.len() == w.clients.len() {
+            w.write_logs()
+            return
+        }
+    }
+}
