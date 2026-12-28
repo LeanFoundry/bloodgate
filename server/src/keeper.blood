@@ -33,6 +33,8 @@ struct Keeper {
     /// Places that need a worker, and when.
     empty: Vec<(u64, u64)> = []
     signals: i32
+    /// Turns what is counted into numbers, for all configurations alike.
+    counting: std.crypto.SipKey
     pid_file: Option<str> = .None
     /// When everybody has to be gone, if the server ends.
     is_ending: bool = false
@@ -200,6 +202,8 @@ priv fn Keeper.change(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.
         fail Unfit { why }
     } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.count_by(k.counting)
+    setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     k.setup = .Some(move setup)
@@ -332,7 +336,10 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
     if rights is .Some(own) { for line in own.complain(model) { announce(line) } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals }
+    let counting = std.crypto.SipKey.random() catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.count_by(counting)
+    setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
+    Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting }
 }
 
 /// Waits for signals until the server has ended.

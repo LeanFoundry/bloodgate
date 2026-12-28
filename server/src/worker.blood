@@ -200,6 +200,7 @@ fn thousandths(time: std.time.Duration) -> u32 {
 
 /// Writes down a request that is over, wherever the configuration wants it.
 fn note(setup: Setup, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
+    visit.count_nothing(setup)
     let settings: view config.Settings = setup.settings_of(visit.area)
     if settings.logs.is_empty() { return }
     visit.now = now
@@ -444,14 +445,14 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         is_open = true
         w.clients[i].is_partial = false
         w.clients[i].limits = limits_of(w.setup.settings_of(s.visit.area).times)
-        if given is .Forward { area, is_other } {
+        if given is .Forward { .. } || given is .Hold(_) {
             at += s.visit.head.used
             s.out.truncate(s.visit.starts_at)
             if !w.pass(i, s.out.view_of(), b"") {
                 w.close(i)
                 return
             }
-            w.hand_over(i, area, is_other, mut s, at)
+            w.hand_over(i, move given, mut s, at)
             return
         }
         if refused > 0 {
@@ -486,7 +487,8 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
 }
 
 /// Ends the head in `s.out`, and adds the body. True if the rest of it is not there, or may not leave at once.
-fn Worker.finish(mut w: Worker, i: u64, move given: Given, is_unread: bool, mut s: Scratch) -> bool {
+fn Worker.finish(mut w: Worker, i: u64, move given: Given, is_unread: bool, mut s: Scratch) -> bool needs { sys.Linux } {
+    s.visit.count_status(w.setup)
     s.visit.ending = if w.clients[i].is_last { .Closes } else { .Stays }
     if w.clients[i].is_last {
         s.out.push_bytes(b"connection: close\r\n\r\n")
@@ -539,7 +541,7 @@ priv fn Worker.wait_for_more(mut w: Worker, i: u64) needs { std.sys.Poll } {
 }
 
 /// Goes past what is here of a body that nobody wants. Returns how much that is, and notes what has to follow it.
-priv fn Worker.skip_body(mut w: Worker, i: u64, head: http.Head, here: [u8]) -> u64 {
+fn Worker.skip_body(mut w: Worker, i: u64, head: http.Head, here: [u8]) -> u64 {
     w.clients[i].left = 0
     match head.body {
         .Length(length) => {
@@ -807,6 +809,8 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
                 w.hear_names(mut s)
             } else if id == LINE {
                 if !w.listen() {
+                    // Whatever is not over yet is written down, and gives back what it holds.
+                    for i in 0..w.clients.len() { w.close(i) }
                     w.write_logs()
                     return
                 }

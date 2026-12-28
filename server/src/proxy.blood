@@ -68,6 +68,14 @@ struct Job {
 
     party: u64 = 0
     member: u64 = 0
+    /// What it waits for before anybody answers it, and until when.
+    pending: Option<Pending> = .None
+    until: u64 = NEVER
+    /// How long it waits the next time, and for how long in all.
+    pause: u64 = FIRST_PAUSE
+    patience: u64 = 0
+    /// Nobody has looked at its body yet. What is here of it lies in front of the next request.
+    is_fresh: bool = false
     /// It counts as work of that member.
     is_counted: bool = false
     /// What decides who gets it, if something does.
@@ -180,6 +188,10 @@ fn Client.waits(c: Client) -> u64 { c.tx.len() - c.gone + (c.end - c.at) }
 /// Sets what is waited for at both ends, from what is to be done there.
 fn Worker.tend(mut w: Worker, j: u64) needs { std.sys.Poll } {
     let (i, u) = (w.jobs[j].client, w.jobs[j].up)
+    if w.jobs[j].pending.is_some() {
+        w.tend_waiting(j)
+        return
+    }
     let is_tunnel = w.jobs[j].rest is .Tunnel
     let is_sending = u != NONE && (w.ups[u].gone < w.ups[u].tx.len() || w.jobs[j].file >= 0 && w.jobs[j].file_at < w.jobs[j].filed)
     let waits: u64 = 0
@@ -221,17 +233,74 @@ fn Worker.tend(mut w: Worker, j: u64) needs { std.sys.Poll } {
     }
 }
 
-/// Takes over a request that an application has to answer. `at` is where its body begins in `s.rx`.
-fn Worker.hand_over(mut w: Worker, i: u64, area: u64, is_other: bool, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+/// The same for a visitor whose request waits for something else than an application.
+priv fn Worker.tend_waiting(mut w: Worker, j: u64) needs { std.sys.Poll } {
+    let i = w.jobs[j].client
+    let bits: u8 = if w.clients[i].waits() > 0 { W } else { 0 }
+    if !w.clients[i].is_half && w.clients[i].rx.len() < FURTHER { bits |= R }
+    w.watch(i, bits)
+    w.clients[i].due = w.jobs[j].until
+    if w.jobs[j].until < w.soonest { w.soonest = w.jobs[j].until }
+}
+
+/// Takes over a request that nobody can answer at once. `at` is where its body begins in `s.rx`.
+fn Worker.hand_over(mut w: Worker, i: u64, move given: Given, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     let j = w.new_job()
     std.mem.swap(mut w.jobs[j].visit, mut s.visit)
     w.jobs[j].client = i
-    w.jobs[j].area = area
-    w.jobs[j].is_other = is_other
     w.clients[i].job = j
     w.clients[i].phase = .Waiting
     w.clients[i].due = NEVER
     w.clients[i].is_half = false
+    match move given {
+        .Forward { area, is_other } => { w.take_on(j, area, is_other, mut s, at) }
+        .Hold(pending) => {
+            w.jobs[j].is_fresh = true
+            w.clients[i].rx.push_bytes(s.rx.view_of()[at..])
+            w.wait_for(j, pending)
+        }
+        _ => ()
+    }
+}
+
+/// Has a request wait for something.
+priv fn Worker.wait_for(mut w: Worker, j: u64, pending: Pending) needs { std.sys.Poll } {
+    w.jobs[j].pending = .Some(pending)
+    match pending {
+        .Turn(time) => {
+            w.jobs[j].until = w.now.steady + time
+            w.jobs[j].patience = milliseconds(w.setup.settings_of(w.jobs[j].visit.area).times.answer)
+        }
+    }
+    w.tend(j)
+}
+
+/// Its time has come. It may still have to wait for the end of others.
+priv fn Worker.take_turn(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    w.jobs[j].visit.now = w.now
+    let result = w.jobs[j].visit.take_places(w.setup)
+    if result == 0 && w.jobs[j].patience > 0 {
+        let pause = w.jobs[j].pause
+        w.jobs[j].until = w.now.steady + pause
+        w.jobs[j].patience = w.jobs[j].patience.saturating_sub(pause)
+        w.jobs[j].pause = if pause * 2 < LONGEST_PAUSE { pause * 2 } else { LONGEST_PAUSE }
+        w.tend(j)
+        return
+    }
+    if result < 1 {
+        let next = turn_away(w.setup, mut w.jobs[j].visit)
+        w.settle(j, move next, mut s)
+        return
+    }
+    let next = come_in(w.setup, mut w.desk, mut w.jobs[j].visit)
+    w.settle(j, move next, mut s)
+}
+
+/// Begins with a request that an application has to answer.
+priv fn Worker.take_on(mut w: Worker, j: u64, area: u64, is_other: bool, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let i = w.jobs[j].client
+    w.jobs[j].area = area
+    w.jobs[j].is_other = is_other
     let most: u64 = 0
     let upload = w.most_of(area)
     match w.jobs[j].visit.head.body {
@@ -708,12 +777,29 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
         w.free_job(j)
         return
     }
+    w.jobs[j].pending = .None
+    w.jobs[j].until = NEVER
     std.mem.swap(mut w.jobs[j].visit, mut s.visit)
     s.out.clear()
     s.visit.starts_at = 0
     s.visit.now = w.now
     let given = give(w.setup, mut w.desk, mut s.visit, move next, mut s.out)
+    if given is .Hold(pending) {
+        std.mem.swap(mut w.jobs[j].visit, mut s.visit)
+        w.wait_for(j, pending)
+        return
+    }
     if given is .Forward { area, is_other } {
+        if w.jobs[j].is_fresh {
+            std.mem.swap(mut w.jobs[j].visit, mut s.visit)
+            w.jobs[j].is_fresh = false
+            s.rx.clear()
+            s.rx.push_bytes(w.clients[i].rx.view_of())
+            w.clients[i].rx = std.bytes.Bytes.new()
+            w.clients[i].due = if w.clients[i].is_half && w.jobs[j].visit.head.is_http11 { w.now.steady } else { NEVER }
+            w.take_on(j, area, is_other, mut s, 0)
+            return
+        }
         if w.jobs[j].is_whole || s.visit.gets {
             std.mem.swap(mut w.jobs[j].visit, mut s.visit)
             w.jobs[j].area = area
@@ -734,6 +820,11 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
         given = refuse(w.setup, mut s.visit, mut s.out)
     }
     let is_in = w.jobs[j].is_in
+    if w.jobs[j].is_fresh {
+        let here = std.mem.take(mut w.clients[i].rx)
+        let used = w.skip_body(i, s.visit.head, here.view_of())
+        w.clients[i].rx.push_bytes(here.view_of()[used..])
+    }
     w.clients[i].is_half = false
     w.clients[i].job = NONE
     w.free_job(j)
@@ -1032,6 +1123,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
         in_chunks: w.jobs[j].in_chunks
     }
     push_answer(w.setup, mut w.jobs[j].visit, told, s.head, all, mut s.out)
+    w.jobs[j].visit.count_status(w.setup)
     if !w.jobs[j].is_in { w.clients[i].lingers = true }
     let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving || w.clients[i].lingers || is_open && !is_new
     if is_tunnel {
@@ -1247,6 +1339,10 @@ priv fn Worker.silence(w: Worker, j: u64) -> u64 {
 /// Everything that waited for the visitor has left, and the request is not over yet.
 fn Worker.has_passed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     let j = w.clients[i].job
+    if w.jobs[j].pending.is_some() {
+        w.tend(j)
+        return
+    }
     if w.jobs[j].is_cut {
         w.close(i)
         return
@@ -1313,7 +1409,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
         if came == 0 {
             w.clients[i].is_half = true
             // It may only have stopped sending. Old clients would not understand the question.
-            if !w.jobs[j].is_begun && w.jobs[j].visit.head.is_http11 { w.limit(i, PROBED) }
+            if !w.jobs[j].is_begun && w.jobs[j].pending.is_none() && w.jobs[j].visit.head.is_http11 { w.limit(i, PROBED) }
         }
         w.tend(j)
         return
@@ -1384,6 +1480,10 @@ priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sy
 fn Worker.is_late(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
     let j = w.clients[i].job
     w.clients[i].due = NEVER
+    if w.jobs[j].pending.is_some() {
+        w.take_turn(j, mut s)
+        return
+    }
     if w.jobs[j].rest is .Tunnel {
         w.end_tunnel(j)
         return

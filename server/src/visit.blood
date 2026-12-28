@@ -130,6 +130,8 @@ struct Visit {
     depth: u64 = 0
     /// What came of the last look at the signature of the link, and the block whose settings asked for it.
     signed: Option<(u64, Signature)> = .None
+    /// The limits that it counts for until it is over.
+    counted: Vec<Counted> = []
 }
 
 /// What a signature says.
@@ -181,6 +183,7 @@ fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
     if visit.reply.status > 0 || !visit.reply.address.is_empty() { visit.reply = Reply {} }
     visit.depth = 0
     visit.signed = .None
+    visit.counted.clear()
 }
 
 /// Takes the head over that `visit.head` was read from. Returns whether the path is one. It must not lead out of the site.

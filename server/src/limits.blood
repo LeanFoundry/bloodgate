@@ -1,0 +1,131 @@
+// Translated from jetgate (Apache-2.0).
+/// Counts requests and connections for all workers together, and holds those back that are too many.
+namespace bloodgate
+
+/// So many rows of places all workers share. A row takes memory once somebody in it is counted.
+priv const ROWS: u64 = 16384
+/// Whoever waits for the end of others asks again after so many thousandths of a second, and then after twice as many up to the second one.
+const FIRST_PAUSE: u64 = 5
+const LONGEST_PAUSE: u64 = 200
+
+/// What a request counts as until it is over.
+@derive(Copy)
+struct Counted {
+    key: u64
+    /// Where its limit is: which settings have it, and which of theirs it is.
+    settings: u64
+    limit: u64
+    came: u64
+    /// It changes something, so it needs a place until its end is known. This says whether it has one.
+    is_deed: bool
+    has_place: bool
+}
+
+/// Gives each counter a key of its own. It is the same as before if the counter is.
+fn Setup.count_by(mut setup: Setup, shared: std.crypto.SipKey) {
+    setup.counting.clear()
+    for counter in setup.config.counters {
+        let both: [u8; 16] = [0; 16]
+        for half in 0u64..2 {
+            let number = shared.hash13(std.bytes.of_str("$half ${counter.rate} ${counter.name}"))
+            for i in 0u64..8 { both[half * 8 + i] = (number >> (i * 8).to_u32()).to_u8() }
+        }
+        setup.counting.push(std.crypto.SipKey.from_bytes(both))
+    }
+}
+
+/// Makes the places that all workers share. This counts for those that are started later.
+fn Setup.share_counters(setup: Setup) needs { sys.Linux } fails { std.os.Errno } {
+    if !setup.config.counters.is_empty() { let _ = sys.Linux.share(ROWS)? }
+}
+
+/// Says what stands against a request before its body is here.
+fn hold_back(setup: Setup, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
+    let number = setup.config.areas[visit.area].settings
+    let settings: view config.Settings = setup.config.settings[number]
+    if visit.head.body is .Length(length) && settings.upload > 0 && length > settings.upload { return .Some(.Refuse(413)) }
+    if settings.limits.is_empty() { return .None }
+    let now = visit.now.steady
+    let is_deed = !visit.is_safe()
+    let wait: u64 = 0
+    for at in 0..settings.limits.len() {
+        let limit: view config.Limit = settings.limits[at]
+        let rate = setup.config.counters[limit.counter].rate
+        let name = visit.filled(setup, setup.config.counters[limit.counter].key)
+        // Whoever has no key is not meant.
+        if name.is_empty() { continue }
+        let key = setup.counting[limit.counter].hash13(name.view_of())
+        // Nobody has the number of a place that is free.
+        if key == 0 { key = 1 }
+        let counted = Counted { key, settings: number, limit: at, came: now, is_deed: false, has_place: true }
+        if rate == 0 {
+            if sys.Linux.open_one(key, limit.burst) == 0 { return .Some(turn_away(setup, mut visit)) }
+            visit.counted.push(counted)
+        } else if !limit.statuses.is_empty() {
+            let result = sys.Linux.attempt(key, rate, limit.burst, if is_deed { 1 } else { 0 }, now)
+            if result < 0 { return .Some(turn_away(setup, mut visit)) }
+            counted.is_deed = is_deed
+            counted.has_place = is_deed && result == 1
+            visit.counted.push(counted)
+            if is_deed && result == 0 && wait < FIRST_PAUSE { wait = FIRST_PAUSE }
+        } else {
+            let result = sys.Linux.count(key, rate, limit.burst, limit.waiting, now)
+            if result < 0 { return .Some(turn_away(setup, mut visit)) }
+            if result.to_u64() > wait { wait = result.to_u64() }
+        }
+    }
+    if wait > 0 { .Some(.Hold(.Turn(wait))) } else { .None }
+}
+
+/// Refuses somebody who is over a limit. Nothing has been tried then, so it counts nowhere.
+fn turn_away(setup: Setup, mut visit: Visit) -> Next needs { sys.Linux } {
+    visit.count_end(setup, false, .None)
+    .Refuse(setup.settings_of(visit.area).limit_status)
+}
+
+/// Asks for the places that others had. 1: it has all of them. 0: others still hold them. -1: too many of those ended badly.
+fn Visit.take_places(mut visit: Visit, setup: Setup) -> i32 needs { sys.Linux } {
+    for one in mut visit.counted {
+        if !one.is_deed || one.has_place { continue }
+        let limit: view config.Limit = setup.config.settings[one.settings].limits[one.limit]
+        let result = sys.Linux.attempt(one.key, setup.config.counters[limit.counter].rate, limit.burst, 1, visit.now.steady)
+        if result < 1 { return result }
+        one.has_place = true
+    }
+    1
+}
+
+/// How the request has ended, for limits that count only some ends. Without a status nobody knows, and what might have been a guess counts
+/// as a bad one, unless `is_tried` is false. A connection keeps its place until all of the request is over.
+priv fn Visit.count_end(mut visit: Visit, setup: Setup, is_tried: bool, status: Option<u16>) needs { sys.Linux } {
+    let all = std.mem.take(mut visit.counted)
+    for one in all {
+        let limit: view config.Limit = setup.config.settings[one.settings].limits[one.limit]
+        let rate = setup.config.counters[limit.counter].rate
+        if rate == 0 {
+            visit.counted.push(one)
+            continue
+        }
+        let is_bad = is_tried && one.is_deed && one.has_place
+        if is_tried && status is .Some(status) {
+            is_bad = false
+            for range in limit.statuses { if status >= range.0 && status <= range.1 { is_bad = true } }
+        }
+        if is_bad || one.has_place && one.is_deed {
+            let _ = sys.Linux.judge(one.key, rate, if is_bad { 1 } else { 0 }, if one.is_deed && one.has_place { 1 } else { 0 }, one.came)
+        }
+    }
+}
+
+/// The status of the answer is known. The next guess finds this one counted before the answer leaves.
+fn Visit.count_status(mut visit: Visit, setup: Setup) needs { sys.Linux } {
+    if !visit.counted.is_empty() { visit.count_end(setup, true, .Some(visit.status)) }
+}
+
+/// Nothing is left of the request.
+fn Visit.count_nothing(mut visit: Visit, setup: Setup) needs { sys.Linux } {
+    if visit.counted.is_empty() { return }
+    visit.count_end(setup, true, if visit.status == 0 || visit.status == 499 { .None } else { .Some(visit.status) })
+    for one in visit.counted { let _ = sys.Linux.close_one(one.key) }
+    visit.counted.clear()
+}

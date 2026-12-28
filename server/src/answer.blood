@@ -12,6 +12,8 @@ enum Given {
     Forward { area: u64, is_other: bool },
     /// The connection ends without a word.
     Drop,
+    /// Something else has to happen first. There is no head yet.
+    Hold(Pending),
 }
 
 priv fn is_good(status: u16) -> bool {
@@ -28,6 +30,7 @@ fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut ou
         let status: u16 = 0
         match move next {
             .Forward { area, is_other } => { return .Forward { area, is_other } }
+            .Hold(pending) => { return .Hold(pending) }
             .File(place) => {
                 match (try send_file(setup, desk.files, mut visit, place, mut out)) {
                     .Ok(given) => { return given }

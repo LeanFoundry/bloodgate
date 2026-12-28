@@ -23,6 +23,15 @@ enum Next {
     Refuse(u16),
     /// The connection ends without a word.
     Drop,
+    /// Nobody knows yet.
+    Hold(Pending),
+}
+
+/// What a request waits for before anybody answers it.
+@derive(Copy)
+enum Pending {
+    /// So many thousandths of a second, until it is its turn.
+    Turn(u64),
 }
 
 /// What steps have led to.
@@ -69,7 +78,9 @@ fn begin(setup: Setup, mut desk: Desk, mut visit: Visit, https: Option<u16>) -> 
     let turn = all_steps(setup, mut desk, mut visit, home, setup.config.sites[visit.site].steps)
     visit.site_case = visit.case
     if move turn is .Done(next) { return next }
-    find(setup, mut desk, mut visit)
+    if move find(setup, mut desk, mut visit) is .Some(next) { return next }
+    if move hold_back(setup, mut visit) is .Some(next) { return next }
+    come_in(setup, mut desk, mut visit)
 }
 
 /// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
@@ -126,20 +137,20 @@ priv fn read_address(text: [u8]) -> Option<(std.sys.IpAddr, u16)> {
     if whole is .Some(whole) { .Some((whole.ip(), whole.port())) } else { .None }
 }
 
-/// Finds the block for the path, and what it answers.
-priv fn find(setup: Setup, mut desk: Desk, mut visit: Visit) -> Next needs { std.sys.Fs, sys.Linux } {
+/// Finds the block for the path. If its steps answer already, this is what they say.
+priv fn find(setup: Setup, mut desk: Desk, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
     while true {
-        if visit.turns >= TURNS { return .Refuse(500) }
+        if visit.turns >= TURNS { return .Some(.Refuse(500)) }
         visit.turns += 1
         visit.is_final = false
         find_block(setup, mut visit)
         match move enter(setup, mut desk, mut visit) {
             .Again => ()
-            .Done(next) => { return next }
-            _ => { return come_in(setup, mut desk, mut visit) }
+            .Done(next) => { return .Some(next) }
+            _ => { return .None }
         }
     }
-    .Drop
+    .None
 }
 
 /// Goes from block to block down to the one for the path. The patterns on the way fill in what they have found.
@@ -372,7 +383,7 @@ priv fn says(access: Vec<(bool, Option<config.Net>)>, client: std.sys.IpAddr) ->
 /// Finds the block for another path, and what it answers.
 fn go(setup: Setup, mut desk: Desk, mut visit: Visit) -> Next needs { std.sys.Fs, sys.Linux } {
     visit.is_inside = true
-    find(setup, mut desk, mut visit)
+    find(setup, mut desk, mut visit) ?? come_in(setup, mut desk, mut visit)
 }
 
 /// Goes on in a block that is called by its name.
@@ -390,7 +401,7 @@ priv fn named(setup: Setup, mut desk: Desk, mut visit: Visit, name: [u8]) -> Nex
 }
 
 /// Goes on in the block that was found, if the visitor may come in there.
-priv fn come_in(setup: Setup, mut desk: Desk, mut visit: Visit) -> Next needs { std.sys.Fs, sys.Linux } {
+fn come_in(setup: Setup, mut desk: Desk, mut visit: Visit) -> Next needs { std.sys.Fs, sys.Linux } {
     if allowed(setup, mut visit) is .Some(next) { return next }
     let area = visit.area
     let settings = setup.settings_of(area)

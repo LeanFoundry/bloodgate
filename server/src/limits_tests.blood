@@ -1,0 +1,109 @@
+/// Limits, with all that they count, on a server with two workers.
+namespace bloodgate
+
+priv const FORM: str = "POST"
+
+/// The numbers of the answers to so many equal requests, one after the other.
+priv fn statuses(door: str, times: u64, line: str, more: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let all = ""
+    for _ in 0..times {
+        let answer = talk(door, "${asks(line)}$more\r\n")
+        if answer.len() < 12 { all.push("? ") } else { all.push("${answer[9..12]} ") }
+    }
+    all
+}
+
+/// The numbers of the answers to so many requests at once, the small ones first.
+priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let open: Vec<i32> = []
+    for _ in 0..times {
+        match (try std.sys.Unix.connect(door)) {
+            .Ok(connection) => {
+                std.sys.Net.send(connection, std.bytes.of_str(request)) ?? ()
+                open.push(std.os.into_raw(move connection))
+            }
+            .Err(_) => { return "no way in" }
+        }
+    }
+    let all: Vec<str> = []
+    for raw in open {
+        let connection: std.os.Fd = std.os.from_raw(raw)
+        let heard = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(connection, mut heard, 65536) ?? 0) > 0 {}
+        std.sys.Net.close_quiet(move connection)
+        let answer = std.text.from_utf8_lossy(heard.into_vec())
+        all.push(if answer.len() < 12 { "?" } else { answer[9..12].clone() })
+    }
+    all.sort()
+    std.text.join(all, " ")
+}
+
+test "limits hold for all workers together" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-limits"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        let lines = " /few/* { limit 1/m per client burst 2; respond 200 ok }\n /wait/* { limit 20/s per client burst 5 wait 5; respond 200 ok }\n /key/* { limit 1/m per {header.x-key} as keys; respond 200 ok }\n /one/* { limit 1 connections per client; app unix:$place/app }\n /none/* { limit none; respond 200 ok }\n /bad { limit 5/m per client for 401 403 as login; respond 401 }\n /good { limit 5/m per client for 401 403 as login; respond 200 ok }\n /guess/* { limit 2/m per client for 200; app unix:$place/app }\n /fine/* { limit 2/m per client for 500; app unix:$place/app }\n /left/* { limit 1/m per client for 200; app unix:$place/app }\n /small/* { upload 10; respond 200 ok }\n"
+        std.sys.write_text("$place/a.conf", "workers 2\nhttp://a.test {\n listen unix:$door\n limit-status 503\n$lines}\n")?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let is_there = comes(door, "${asks("GET /none/x")}\r\n", "200 OK")
+        expect(is_there.ends_with("ok"), "it is there: $is_there")?
+
+        let few = statuses(door, 5, "GET /few/x", "")
+        expect(few == "200 200 200 503 503 ", "one, and two more at once: $few")?
+        let before = std.sys.Clock.now()
+        let slow = statuses(door, 6, "GET /wait/x", "")
+        let took = (std.sys.Clock.now() - before) / 1_000_000
+        expect(slow == "200 200 200 200 200 200 " && took > 200, "they wait for each other: $slow in $took")?
+        // What came with a request that waits is not lost, and neither is what follows it.
+        let row = talk(door, "GET /wait/x HTTP/1.1\r\nHost: a.test\r\n\r\nPOST /wait/x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\nabc${asks("GET /none/x")}\r\n")
+        expect(row.split("HTTP/1.1 200").len() == 4, "three in a row: $row")?
+        let keys = "${statuses(door, 3, "GET /key/x", "X-Key: a\r\n")}${statuses(door, 3, "GET /key/x", "X-Key: b\r\n")}${statuses(door, 3, "GET /key/x", "")}"
+        expect(keys == "200 200 503 200 200 503 200 200 200 ", "each key has its own: $keys")?
+
+        // One connection at a time, and the place is free again after each.
+        let one = at_once(door, 3, "${asks("GET /one/soon")}\r\n")
+        expect(one == "200 503 503", "one at a time: $one")?
+        let after = statuses(door, 3, "GET /one/x", "")
+        expect(after == "200 200 200 ", "one after the other: $after")?
+
+        // Good ones cost nothing. After five bad ones, nobody is asked any more.
+        let good = statuses(door, 8, "GET /good", "")
+        expect(good == "200 200 200 200 200 200 200 200 ", "good ones: $good")?
+        let bad = "${statuses(door, 6, "GET /bad", "")}${statuses(door, 1, "GET /good", "")}"
+        expect(bad == "401 401 401 401 401 503 503 ", "bad ones: $bad")?
+        // Many guesses at once get no further than one after the other, and good ones wait for each other.
+        let form = "$FORM /guess/soon HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi"
+        let guesses = at_once(door, 6, form)
+        expect(guesses == "200 200 503 503 503 503", "guesses at once: $guesses")?
+        let fine = at_once(door, 6, form.replace("guess", "fine"))
+        expect(fine == "200 200 200 200 200 200", "good ones at once: $fine")?
+        // Whoever hangs up before the answer has used its only try.
+        let gone = std.sys.Unix.connect(door)?
+        std.sys.Net.send(gone, std.bytes.of_str(form.replace("guess", "left"))) ?? ()
+        wait_a_moment()
+        std.sys.Net.close_quiet(move gone)
+        wait_a_moment()
+        let left = statuses(door, 1, "GET /left/x", "")
+        expect(left == "503 ", "after hanging up: $left")?
+
+        let large = statuses(door, 1, "$FORM /small/x", "Content-Length: 11\r\n")
+        expect(large == "413 ", "a body that is too large for any answer: $large")?
+
+        // A new configuration forgets nothing.
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        for _ in 0..4 { wait_a_moment() }
+        let still = statuses(door, 2, "GET /few/x", "")
+        expect(still == "503 503 ", "after a change: $still")?
+    }
+}

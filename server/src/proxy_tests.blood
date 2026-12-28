@@ -71,6 +71,7 @@ priv fn play_one(connection: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
         let request = std.text.from_utf8_lossy(all.into_vec())
         let path = request.split(" ")[1].clone()
         if path == "/nothing" { return }
+        if path.ends_with("/soon") { std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 }) }
         if path == "/late" { std.sys.Clock.sleep(std.time.Duration { ns: 3_000_000_000 }) }
         std.sys.Net.send(connection, std.bytes.of_str(said_to(path, count, request))) ?? ()
         if path == "/until-close" || path == "/cut" { return }
