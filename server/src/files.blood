@@ -1,0 +1,276 @@
+// Translated from jetgate (Apache-2.0).
+/// What a worker knows about places in the file system. Small files stay in memory, and the system sends the others by itself.
+namespace bloodgate
+
+/// A place is looked at again after so many thousandths of a second.
+priv const FRESH: u64 = 1000
+/// Files up to this size stay in memory,
+const SMALL: u64 = 65536
+/// unless all of them together would need more than this.
+priv const TOGETHER: u64 = 33_554_432
+/// So many places are remembered.
+priv const MANY: u64 = 2048
+
+/// Smaller forms of a file may lie next to it, under its name and one of these endings.
+@derive(Copy, Eq)
+enum Coding { Brotli, Zstd, Gzip }
+
+fn Coding.name(coding: Coding) -> str {
+    match coding { .Brotli => "br", .Zstd => "zstd", .Gzip => "gzip" }
+}
+
+/// What lies at a place. A file is a number in `Files.all`.
+@derive(Copy)
+enum What {
+    File(u64),
+    Folder,
+    /// Something is there that cannot be opened, or that is neither a file nor a folder.
+    Closed,
+    /// The way there leads through a link that may not be followed.
+    Link,
+    Nothing,
+}
+
+struct Place {
+    what: What
+    /// Smaller forms that lie next to the file, the smallest first.
+    lying: Vec<(Coding, u64)>
+    looked: u64
+}
+
+struct File {
+    about: sys.Status
+    is_program: bool
+    length: u64
+    /// Seconds since 1970, and the same as a date.
+    modified: u64
+    date: str
+    /// The name of this very content.
+    etag: str
+    /// The whole content if it is small.
+    bytes: std.bytes.Bytes
+    is_held: bool
+    /// Otherwise the open file.
+    descriptor: i32
+    /// So many places and answers need it.
+    users: u64
+}
+
+struct Files {
+    /// Visitors choose the paths, so nobody may be able to choose where they lie in the table.
+    names: std.SecureMap<Vec<u8>, u64>
+    places: Vec<Place> = []
+    free_places: Vec<u64> = []
+    all: Vec<File> = []
+    free: Vec<u64> = []
+    /// So many bytes are in memory.
+    held: u64 = 0
+}
+
+fn Files.new() -> Files needs { std.sys.Random } fails { std.sys.IoError } { Files { names: std.SecureMap.new()? } }
+
+/// Two files that are the same in all of this have the same content.
+priv fn is_same(one: sys.Status, other: sys.Status) -> bool {
+    one.device == other.device && one.inode == other.inode && one.size == other.size && one.modified == other.modified
+        && one.modified_ns == other.modified_ns && one.changed == other.changed && one.changed_ns == other.changed_ns
+}
+
+priv fn is_not_older(one: sys.Status, other: sys.Status) -> bool {
+    one.modified > other.modified || one.modified == other.modified && one.modified_ns >= other.modified_ns
+}
+
+/// Notes that one more answer needs a file.
+fn Files.keep(mut files: Files, file: u64) { files.all[file].users += 1 }
+
+/// Forgets a file once nobody needs it.
+fn Files.leave(mut files: Files, file: u64) needs { sys.Linux } {
+    files.all[file].users -= 1
+    if files.all[file].users > 0 { return }
+    if files.all[file].is_held { files.held -= files.all[file].length }
+    if files.all[file].descriptor >= 0 { let _ = sys.Linux.close(files.all[file].descriptor) }
+    files.all[file].descriptor = -1
+    files.all[file].bytes = std.bytes.Bytes.new()
+    files.free.push(file)
+}
+
+priv fn Files.leave_place(mut files: Files, place: u64) needs { sys.Linux } {
+    if files.places[place].what is .File(file) { files.leave(file) }
+    for one in std.mem.take(mut files.places[place].lying) { files.leave(one.1) }
+}
+
+/// Takes an open file into the table, and reads it if it is small. Nothing if it is no file.
+priv fn Files.add(mut files: Files, descriptor: i32, about: sys.Status) -> u64 needs { sys.Linux } {
+    let bytes = std.bytes.Bytes.new()
+    let is_held = false
+    if about.size <= SMALL && files.held + about.size <= TOGETHER {
+        // One byte more shows whether it grows right now.
+        bytes.resize(about.size + 1, 0)
+        let length: u64 = 0
+        while length <= about.size {
+            let read = sys.Linux.read_at(descriptor, mut bytes.slice_mut(length, about.size + 1), length) ?? -1
+            if read <= 0 { break }
+            length += read.to_u64()
+        }
+        is_held = length == about.size
+        if is_held { bytes.truncate(length) } else { bytes = std.bytes.Bytes.new() }
+    }
+    let modified: u64 = if about.modified > 0 { about.modified.to_u64() } else { 0 }
+    let etag = std.bytes.Bytes.new()
+    etag.push_byte('"')
+    etag.push_hex(modified, 1, .Lower)
+    etag.push_byte('-')
+    etag.push_hex(about.size, 1, .Lower)
+    etag.push_byte('"')
+    if is_held {
+        files.held += about.size
+        let _ = sys.Linux.close(descriptor)
+    }
+    let file = File {
+        about: about.clone()
+        is_program: about.mode & 0o111 != 0
+        length: about.size
+        modified
+        date: http.date(modified)
+        etag: etag.into_str_lossy()
+        bytes
+        is_held
+        descriptor: if is_held { -1 } else { descriptor }
+        users: 1
+    }
+    if (try files.free.pop()) is .Ok(at) {
+        files.all[at] = file
+        return at
+    }
+    files.all.push(file)
+    files.all.len() - 1
+}
+
+/// Finds out what lies at a path. If a file is the same as the one of these, that one is taken again.
+priv fn Files.find(mut files: Files, path: [u8], rule: sys.Rule, free: u64, mut about: sys.Status, old: Option<u64>) -> What needs { sys.Linux } {
+    if rule is .Followed {
+        let _ = sys.Linux.status_at(sys.HERE, path, 1, mut about) catch {
+            std.os.Errno { code } => { return if code == std.os.EACCES { .Closed } else { .Nothing } }
+        }
+        if about.is_folder() { return .Folder }
+        if !about.is_file() { return .Closed }
+        if old is .Some(file) && is_same(files.all[file].about, about) {
+            files.keep(file)
+            return .File(file)
+        }
+    }
+    let opened = sys.open(path, free, rule) catch {
+        sys.Closed.Link => { return .Link }
+        sys.Closed.Error { code } => {
+            if code != std.os.EACCES { return .Nothing }
+            // A folder that nobody may list can still have an index.
+            let is_known = (try sys.Linux.status_at(sys.HERE, path, 1, mut about)) is .Ok(_)
+            return if is_known && about.is_folder() { .Folder } else { .Closed }
+        }
+    }
+    let is_known = (try sys.Linux.status(opened, mut about)) is .Ok(_)
+    if is_known && about.is_file() && path[path.len() - 1] != '/' {
+        if old is .Some(file) && is_same(files.all[file].about, about) {
+            let _ = sys.Linux.close(opened)
+            files.keep(file)
+            return .File(file)
+        }
+        return .File(files.add(opened, about))
+    }
+    let _ = sys.Linux.close(opened)
+    if !is_known { .Nothing } else if about.is_folder() { .Folder } else if about.is_file() { .Nothing } else { .Closed }
+}
+
+/// The number of what lies at a path. The first `free` bytes of it may lead through any link, and the rule holds for what follows.
+fn Files.look(mut files: Files, path: [u8], rule: sys.Rule, free: u64, now: u64) -> u64 needs { sys.Linux } {
+    let old: Option<u64> = .None
+    let key = std.bytes.Bytes.new()
+    if rule is .Followed {
+        old = files.names.index_of_slice_opt(path)
+    } else {
+        // Behind a zero, which no path has, stands the rule.
+        key.push_bytes(path)
+        key.push_byte(0)
+        key.push_byte(if rule is .None { 1 } else { 2 })
+        key.push_u64(free)
+        old = files.names.index_of_slice_opt(key.view_of())
+    }
+    let known: Option<u64> = if old is .Some(slot) { .Some(files.names.values_view()[slot]) } else { .None }
+    if known is .Some(place) && now < files.places[place].looked + FRESH { return place }
+    let before: Option<u64> = .None
+    if known is .Some(place) && files.places[place].what is .File(file) { before = .Some(file) }
+    let about = sys.Status {}
+    let what = files.find(path, rule, free, mut about, before)
+    let lying: Vec<(Coding, u64)> = []
+    if what is .File(file) {
+        for one in LYING {
+            let beside = std.bytes.Bytes.new()
+            beside.push_bytes(path)
+            beside.push_str(one.0)
+            let same: Option<u64> = .None
+            if known is .Some(place) {
+                for other in files.places[place].lying {
+                    if other.0 == one.1 { same = .Some(other.1) }
+                }
+            }
+            let its = sys.Status {}
+            let .File(found) = files.find(beside.view_of(), rule, free, mut its, same) else { continue }
+            // One that is older than the file was made from something else.
+            if its.size >= files.all[file].length || !is_not_older(its, files.all[file].about) {
+                files.leave(found)
+                continue
+            }
+            let at: u64 = 0
+            while at < lying.len() && files.all[lying[at].1].length <= its.size { at += 1 }
+            lying.insert(at, (one.1, found)) ?? ()
+        }
+    }
+    if known is .Some(place) {
+        files.leave_place(place)
+        files.places[place] = Place { what, lying, looked: now }
+        return place
+    }
+    let place: u64 = files.places.len()
+    if (try files.free_places.pop()) is .Ok(free_place) {
+        place = free_place
+        files.places[place] = Place { what, lying, looked: now }
+    } else {
+        files.places.push(Place { what, lying, looked: now })
+    }
+    files.names.insert(if rule is .Followed { path.to_vec() } else { key.into_vec() }, place)
+    place
+}
+
+priv const LYING: [(str, Coding); 3] = [(".br", .Brotli), (".zst", .Zstd), (".gz", .Gzip)]
+
+/// Forgets places that nobody has asked for lately, with their memory and open files. Not while a request is looked at, because that
+/// counts on its places.
+fn Files.tidy(mut files: Files, now: u64) needs { sys.Linux } {
+    let is_full = files.names.len() >= MANY
+    let limit = if is_full { FRESH } else { 60 * FRESH }
+    let gone: Vec<u64> = []
+    let before = files.names.len()
+    for place in files.names.values_view() {
+        if now >= files.places[place].looked + limit { gone.push(place) }
+    }
+    let clears = is_full && before - gone.len() > MANY / 2
+    if clears {
+        gone.clear()
+        for place in files.names.values_view() { gone.push(place) }
+    }
+    if gone.is_empty() { return }
+    for place in gone {
+        files.leave_place(place)
+        files.places[place].what = .Nothing
+        // Marks it as gone, below.
+        files.places[place].looked = std.u64.MAX
+        files.free_places.push(place)
+    }
+    let places = files.places.view_of()
+    files.names.retain({ _, place => places[place].looked != std.u64.MAX })
+    if files.names.is_empty() {
+        files.places = []
+        files.free_places = []
+    }
+}
+
+fn Files.is_full(files: Files) -> bool { files.names.len() >= MANY }

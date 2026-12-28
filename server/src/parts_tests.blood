@@ -1,0 +1,101 @@
+// Translated from jetgate (Apache-2.0).
+/// The parts of the server that need no connection.
+namespace bloodgate
+
+priv fn text_of(out: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(out.view_of().to_vec()) }
+
+test "a word ends neither itself nor its line" {
+    let long: Vec<u8> = []
+    for _ in 0..201 { long.push('a') }
+    let table: Vec<(Vec<u8>, str)> = [
+        (b"/a\nfirewall: \"b\"\\\xe9".to_vec(), "/a\\x0Afirewall:\\x20\\x22b\\x22\\x5C\\xE9"),
+        ([], "-"),
+        (long.clone(), std.text.from_utf8_lossy(long[0..200].to_vec())),
+    ]
+    for row in table {
+        let out = std.bytes.Bytes.new()
+        push_word(row.0, mut out)
+        assert text_of(out) == row.1
+    }
+}
+
+test "what was sent is escaped" {
+    let table: Vec<(Vec<u8>, bool, str)> = [
+        (b"a\"b\\\nc".to_vec(), false, "a\\x22b\\x5C\\x0Ac"),
+        (std.bytes.of_str("a\"b\\\nc\u{1}é"), true, "a\\\"b\\\\\\nc\\u0001é"),
+        (b"\t\r\xff".to_vec(), true, "\\t\\r\u{fffd}"),
+    ]
+    for row in table {
+        let out = std.bytes.Bytes.new()
+        push_escaped(row.0, row.1, mut out)
+        assert text_of(out) == row.2
+    }
+}
+
+test "a size is short" {
+    for row in [
+        (0u64, "0 B"), (999, "999 B"), (1000, "1.0 kB"), (9949, "9.9 kB"), (9950, "10 kB"), (999_499, "999 kB"),
+        (999_500, "1.0 MB"), (23_400_000, "23 MB"), (4_700_000_000, "4.7 GB"), (5_000_000_000_000_000, "5000 TB"),
+    ] {
+        assert short(row.0) == row.1
+    }
+}
+
+test "a time is written as people and programs read it" {
+    for row in [
+        (1_798_279_200_000u64, 25_200i64, "26/Dec/2026:17:00:00 +0700", "2026-12-26T17:00:00+07:00"),
+        (0, 0, "01/Jan/1970:00:00:00 +0000", "1970-01-01T00:00:00+00:00"),
+        (951_782_400_000, -12_600, "28/Feb/2000:20:30:00 -0330", "2000-02-28T20:30:00-03:30"),
+        (951_782_400_000, 0, "29/Feb/2000:00:00:00 +0000", "2000-02-29T00:00:00+00:00"),
+    ] {
+        let now = Moment { wall: row.0, ahead: row.1 }
+        let plain = std.bytes.Bytes.new()
+        push_time(now, false, mut plain)
+        assert text_of(plain) == row.2
+        let iso = std.bytes.Bytes.new()
+        push_time(now, true, mut iso)
+        assert text_of(iso) == row.3
+    }
+    let out = std.bytes.Bytes.new()
+    push_seconds(12_045, mut out)
+    assert text_of(out) == "12.045"
+    for row in [(1500i64, "1500ms"), (1000, "1s"), (60_000, "60s"), (90_000, "90s"), (300_000, "5m")] {
+        assert said(std.time.Duration { ns: row.0 * 1_000_000 }) == row.1
+    }
+}
+
+test "a signature counts in each form that people write" {
+    let text = b"1700000000/a.pdf my-secret"
+    let md5 = "e804587e19dd8bb262e5268af3f8f20f"
+    let sha = "ae08366057c830ed4325a063f6e7d11d7b41085ec170091eb3f23b88ca66d032"
+    for row in [
+        ("6ARYfhndi7Ji5SaK8/jyDw==", true), ("6ARYfhndi7Ji5SaK8/jyDw", true), ("6ARYfhndi7Ji5SaK8_jyDw", true),
+        ("6ARYfhndi7Ji5SaK8%2FjyDw%3D%3D", true), ("6ARYfhndi7Ji5SaK8%2fjyDw%3d%3d", true), (md5, true),
+        ("E804587E19DD8BB262E5268AF3F8F20F", true), (sha, false), ("rgg2YFfIMO1DJaBj9ufRHXtBCF7BcAkes/I7iMpm0DI=", false),
+        ("rgg2YFfIMO1DJaBj9ufRHXtBCF7BcAkes_I7iMpm0DI", false),
+    ] {
+        assert is_signed(std.bytes.of_str(row.0), text, row.1)
+        assert !is_signed(std.bytes.of_str(row.0), text, !row.1)
+        assert !is_signed(std.bytes.of_str(row.0), b"1700000001/a.pdf my-secret", row.1)
+    }
+    for wrong in ["", "=", "x", "é", "%", "%2", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+        assert !is_signed(std.bytes.of_str(wrong), text, true) && !is_signed(std.bytes.of_str(wrong), text, false)
+    }
+}
+
+test "the same line comes once a minute" {
+    provide { std.sys.MemFs, std.sys.Random.Live, sys.Linux } {
+        std.sys.write_text("/a.conf", "http://a.test respond 200\n")?
+        let model = config.check("/a.conf", config.Options {}).config.clone() ?? config.Config {}
+        assert model.sites.len() == 1
+        let setup = Setup.new(model, "here")?
+        let visit = Visit {}
+        let told = Said {}
+        for at in [0u64, 10, 59_999, 60_000, 60_001] {
+            visit.start(Came {}, Moment { steady: at })
+            visit.take_nothing()
+            told.say(setup, visit, "a.test: it is away")
+        }
+        assert std.text.from_utf8_lossy(told.waiting.clone()) == "a.test: it is away (- a.test)\na.test: it is away (- a.test, and 2 more since the last time)\n"
+    }
+}

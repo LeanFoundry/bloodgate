@@ -1,0 +1,317 @@
+// Translated from jetgate (Apache-2.0).
+/// Puts an answer together: its head, but for the lines about the connection, and where its body comes from.
+namespace bloodgate
+
+/// What follows a head.
+enum Given {
+    /// The body is here, or the visitor does not want it.
+    Text(std.bytes.Bytes),
+    /// This part of a file. Whoever sends it has to keep the file in the table until then.
+    Part { file: u64, from: u64, to: u64 },
+    /// An application has to answer. There is no head yet.
+    Forward { area: u64, is_other: bool },
+    /// The connection ends without a word.
+    Drop,
+}
+
+priv fn is_good(status: u16) -> bool {
+    match status {
+        200 | 201 | 204 | 206 | 301 | 302 | 303 | 304 | 307 | 308 => true
+        _ => false
+    }
+}
+
+/// Goes from one way to answer to the next until one of them works.
+fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
+    let next = first
+    while true {
+        let status: u16 = 0
+        match move next {
+            .Forward { area, is_other } => { return .Forward { area, is_other } }
+            .File(place) => {
+                match (try send_file(setup, desk.files, mut visit, place, mut out)) {
+                    .Ok(given) => { return given }
+                    .Err(refused) => { status = refused.status }
+                }
+            }
+            .Say(status, kind, text) => { return say_text(setup, mut visit, status, .None, kind, text, mut out) }
+            .Move(status, to) => {
+                let address = std.bytes.Bytes.new()
+                http.keep_in_line(to.view_of(), mut address)
+                return say_text(setup, mut visit, status, .Some(address), "", std.bytes.Bytes.new(), mut out)
+            }
+            .Secure(status, to) => {
+                // The headers of the site are for its answers over TLS. Over plain HTTP anybody on the way can write them.
+                visit.status = status
+                push_start(status, mut out)
+                out.push_str("content-length: 0\r\n")
+                if is_value(to.view_of()) { push_field("location", to.view_of(), mut out) }
+                push_date(visit.now, mut out)
+                return .Text(std.bytes.Bytes.new())
+            }
+            .List(path, place) => {
+                match (try list(setup, mut desk, mut visit, path.view_of(), place.view_of())) {
+                    .Ok(made) => {
+                        push_start(200, mut out)
+                        out.push_str("content-length: ${made.text.len()}\r\ncontent-type: ${made.kind}\r\nvary: accept\r\n")
+                        // A program cannot read the line that people see.
+                        if made.is_cut { out.push_str("x-incomplete: true\r\n") }
+                        push_lines(setup, mut visit, 200, true, mut out)
+                        return .Text(if visit.is_head() { std.bytes.Bytes.new() } else { made.text })
+                    }
+                    .Err(refused) => { status = refused.status }
+                }
+            }
+            .Refuse(refused) => { status = refused }
+            .Drop => {
+                visit.status = 444
+                return .Drop
+            }
+        }
+        // The page for an error can fail too, and there may be none.
+        let .Some(other) = page(setup, mut desk, mut visit, status) else { return refuse(setup, mut visit, mut out) }
+        next = other
+    }
+    .Drop
+}
+
+/// Answers with the first error that there was.
+fn refuse(setup: Setup, mut visit: Visit, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
+    let status = visit.status
+    if status < 400 { return say_text(setup, mut visit, status, .None, "", std.bytes.Bytes.new(), mut out) }
+    let text = std.bytes.Bytes.new()
+    let kind = push_error(visit, status, mut text)
+    visit.extra.push_str("vary: accept\r\n")
+    push_start(status, mut out)
+    out.push_str("content-length: ${text.len()}\r\n")
+    if !setup.ready_for(visit.area).drops("content-type", false) { out.push_str("content-type: $kind\r\n") }
+    push_lines(setup, mut visit, status, true, mut out)
+    .Text(if visit.is_head() { std.bytes.Bytes.new() } else { text })
+}
+
+/// Answers with a text, or with nothing but a head.
+priv fn say_text(setup: Setup, mut visit: Visit, status: u16, to: Option<std.bytes.Bytes>, kind: str, move text: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
+    push_start(status, mut out)
+    // These have no body, so nothing says how long it is.
+    if status != 204 && status != 304 && status >= 200 { out.push_str("content-length: ${text.len()}\r\n") }
+    if !text.is_empty() && !setup.ready_for(visit.area).drops("content-type", is_good(status)) {
+        push_kind(setup, visit.area, visit.path_now(), kind, mut out)
+    }
+    if to is .Some(address) && is_value(address.view_of()) { push_field("location", address.view_of(), mut out) }
+    push_lines(setup, mut visit, status, true, mut out)
+    .Text(if visit.is_head() || status == 204 || status == 304 { std.bytes.Bytes.new() } else { text })
+}
+
+fn push_start(status: u16, mut out: std.bytes.Bytes) {
+    if status == 200 {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+        return
+    }
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(http.reason(status))
+    out.push_str("\r\n")
+}
+
+fn push_field(name: str, value: [u8], mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+/// Whether this may stand behind the name of a header.
+fn is_value(value: [u8]) -> bool {
+    for c in value { if http.is_control(c) { return false } }
+    true
+}
+
+fn push_date(now: Moment, mut out: std.bytes.Bytes) {
+    out.push_str("date: ")
+    out.push_bytes(now.date)
+    out.push_str("\r\n")
+}
+
+/// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
+fn push_lines(setup: Setup, mut visit: Visit, status: u16, is_own: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    let ready = setup.ready_for(visit.area)
+    let good = is_good(status)
+    visit.status = status
+    if is_own {
+        out.push_bytes(visit.extra.view_of())
+        push_date(visit.now, mut out)
+    }
+    if ready.wants_answer { keep_lines(mut visit, out) }
+    out.push_bytes(ready.every.view_of())
+    if good {
+        out.push_bytes(ready.good.view_of())
+        if setup.settings_of(visit.area).expires is .Some(expires) { push_expires(expires, visit.now.wall / 1000, mut out) }
+    }
+    for line in ready.later {
+        if good || line.always { visit.push_header(setup, line.name, line.text, mut out) }
+    }
+    if ready.wants_answer { keep_lines(mut visit, out) }
+}
+
+/// Notes the lines of the answer for those who ask for them. The head is the last thing that was written.
+priv fn keep_lines(mut visit: Visit, out: std.bytes.Bytes) {
+    let all = out.view_of()
+    let start = visit.starts_at
+    let first = std.bytes.find_byte(all, start, all.len(), '\n')
+    visit.lines.clear()
+    if first < all.len() { visit.lines.push_bytes(all[first + 1..]) }
+}
+
+/// Writes how long an answer may be kept.
+fn push_expires(expires: config.Expires, now: u64, mut out: std.bytes.Bytes) {
+    match expires {
+        .In(seconds) if seconds >= 0 => {
+            out.push_str("expires: ${http.date(now + seconds.to_u64())}\r\ncache-control: max-age=$seconds\r\n")
+        }
+        .In(seconds) => {
+            let back = (-seconds).to_u64()
+            out.push_str("expires: ${http.date(if back < now { now - back } else { 0 })}\r\ncache-control: no-cache\r\n")
+        }
+        .Never => { out.push_str("expires: ${http.date(now + 315_360_000)}\r\ncache-control: max-age=315360000\r\n") }
+        .Always => { out.push_str("expires: ${http.date(1)}\r\ncache-control: no-cache\r\n") }
+    }
+}
+
+/// The time that a visitor names, which is mostly the one of the file.
+priv fn moment(file: File, text: [u8]) -> Option<u64> {
+    if text.eq(std.bytes.of_str(file.date)) { .Some(file.modified) } else { http.read_date(text) }
+}
+
+/// What a visitor who knows something of a file already gets of it: the status, and the part.
+priv fn wanted(mut visit: Visit, file: File) -> (u16, u64, u64) fails { Refused } {
+    let length = file.length
+    let all = visit.bytes.view_of()
+    let head: view http.Head = visit.head
+    if !has_wishes(head, all) { return (200, 0, length) }
+    let etag = std.bytes.of_str(file.etag)
+    if head.find(all, "if-match", 0).is_some() && !is_named(head, all, "if-match", etag, false) { fail Refused { status: 412 } }
+    if head.find(all, "if-unmodified-since", 0) is .Some(at) && moment(file, head.value(all, at)) is .Some(since) && since < file.modified { fail Refused { status: 412 } }
+    let is_known = if head.find(all, "if-none-match", 0).is_some() {
+        is_named(head, all, "if-none-match", etag, true)
+    } else if head.find(all, "if-modified-since", 0) is .Some(at) {
+        moment(file, head.value(all, at)) == .Some(file.modified)
+    } else {
+        false
+    }
+    if is_known { return (304, 0, 0) }
+    let .Some(range) = head.find(all, "range", 0) else { return (200, 0, length) }
+    if !visit.method().eq(b"GET") { return (200, 0, length) }
+    // Whoever has a part of another content gets the whole.
+    if head.find(all, "if-range", 0) is .Some(at) && !http.lists_tag(head.value(all, at), .Some(etag), false) && moment(file, head.value(all, at)) != .Some(file.modified) {
+        return (200, 0, length)
+    }
+    match http.range(head.value(all, range), length) {
+        .All => (200, 0, length)
+        .Part(from, to) => (206, from, to)
+        .None => {
+            visit.extra.push_str("content-range: bytes */$length\r\n")
+            fail Refused { status: 416 }
+        }
+    }
+}
+
+/// Whether a request may name what the visitor has already, or a part that it wants. Most name neither.
+priv fn has_wishes(head: http.Head, all: [u8]) -> bool {
+    for number in 0..head.fields.len() {
+        let name = head.name(all, number)
+        if name.len() >= 5 && (http.small(name[0]) == 'i' && http.small(name[1]) == 'f' || http.same(name, "range")) { return true }
+    }
+    false
+}
+
+/// Whether one of the lines with this name has the content in its list.
+priv fn is_named(head: http.Head, all: [u8], name: str, etag: [u8], weak_too: bool) -> bool {
+    let from: u64 = 0
+    while head.find(all, name, from) is .Some(at) {
+        if http.lists_tag(head.value(all, at), .Some(etag), weak_too) { return true }
+        from = at + 1
+    }
+    false
+}
+
+/// Whether the answer may have its own line with this name.
+priv fn is_free(ready: Ready, visit: Visit, name: str) -> bool {
+    if ready.drops(name, true) { return false }
+    visit.extra.is_empty() || !has_line(visit.extra.view_of(), name)
+}
+
+/// Whether one of these header lines has this name in small letters.
+fn has_line(lines: [u8], name: str) -> bool {
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end && http.same(lines[at..colon], name) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Finds out what is sent of a file, and writes the head for it.
+priv fn send_file(setup: Setup, files: Files, mut visit: Visit, place: u64, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } fails { Refused } {
+    let .File(number) = files.places[place].what else { fail Refused { status: 404 } }
+    if !visit.is_page && !visit.is_get_or_head() {
+        visit.extra.push_str("allow: GET, HEAD\r\n")
+        fail Refused { status: 405 }
+    }
+    let ready = setup.ready_for(visit.area)
+    let coding: Option<Coding> = .None
+    let has_forms = false
+    if setup.settings_of(visit.area).compress.ready_made && !files.places[place].lying.is_empty() {
+        has_forms = true
+        let (has_brotli, has_zstd, has_gzip) = (false, false, false)
+        for lying in files.places[place].lying {
+            match lying.0 { .Brotli => { has_brotli = true }, .Zstd => { has_zstd = true }, .Gzip => { has_gzip = true } }
+        }
+        let wants = http.codings(visit.head, visit.bytes.view_of(), has_brotli, has_zstd, has_gzip)
+        for lying in files.places[place].lying {
+            let is_wanted = match lying.0 { .Brotli => wants.brotli > 0, .Zstd => wants.zstd > 0, .Gzip => wants.gzip > 0 }
+            if is_wanted {
+                coding = .Some(lying.0)
+                number = lying.1
+                break
+            }
+        }
+    }
+    let file: view File = files.all[number]
+    let status = visit.page_status ?? 200
+    let (from, to) = (0u64, file.length)
+    if status == 200 {
+        let (now, start, end) = wanted(mut visit, file)?
+        status = now
+        from = start
+        to = end
+    }
+    push_start(status, mut out)
+    if status != 304 {
+        if is_free(ready, visit, "content-type") { push_kind(setup, visit.area, visit.path_now(), "", mut out) }
+        out.push_str("content-length: ")
+        out.push_u64(to - from)
+        out.push_str("\r\n")
+        if coding is .Some(one) { out.push_str("content-encoding: ${one.name()}\r\n") }
+    }
+    if status == 206 { out.push_str("content-range: bytes $from-${to - 1}/${file.length}\r\n") }
+    if visit.page_status.is_none() {
+        if is_free(ready, visit, "last-modified") {
+            out.push_str("last-modified: ")
+            out.push_str(file.date)
+            out.push_str("\r\n")
+        }
+        if is_free(ready, visit, "etag") {
+            out.push_str("etag: ")
+            out.push_str(file.etag)
+            out.push_str("\r\n")
+        }
+        out.push_str("accept-ranges: bytes\r\n")
+    }
+    if has_forms && !ready.tells_vary_if_good { out.push_str("vary: accept-encoding\r\n") }
+    push_lines(setup, mut visit, status, true, mut out)
+    if visit.is_head() || to == from { return .Text(std.bytes.Bytes.new()) }
+    .Part { file: number, from, to }
+}

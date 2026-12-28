@@ -1,0 +1,246 @@
+// Translated from jetgate (Apache-2.0).
+/// What somebody gets who opens a folder without an index: a page that shows what is in it, or JSON for a program.
+namespace bloodgate
+
+priv const LIST_PAGE: str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<title>Files in {path}</title>
+<style>
+:root{--ink:#16181d;--quiet:#5a6170;--line:#e4e7ec;--paper:#fff}
+@media(prefers-color-scheme:dark){:root{--ink:#eceef2;--quiet:#9ba2af;--line:#2a2e36;--paper:#121417}}
+body{margin:0;padding:clamp(24px,6vw,5rem) max(clamp(24px,6vw,5rem),50vw - 28rem);background:var(--paper);color:var(--ink);font:1.0625rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+h1{margin:0 0 1.5rem;font-size:clamp(1.5rem,1.2rem + 1.5vw,2.25rem);font-weight:650;line-height:1.15;letter-spacing:-.02em}
+p{margin:0 0 1.5rem}
+ul{margin:0 -.75rem;padding:0;list-style:none}
+li{border-top:1px solid var(--line)}
+a{display:grid;grid-template-columns:minmax(0,1fr) 5rem 10rem;gap:0 1.5rem;align-items:baseline;padding:.7rem .75rem;color:inherit;text-decoration:none}
+a:hover{background:var(--line)}
+a:hover>:first-child{text-decoration:underline;text-underline-offset:.25em}
+a:focus-visible{outline:2px solid;outline-offset:-2px}
+b{font-weight:650}
+a>*+*{color:var(--quiet);font-size:.9375rem;text-align:right;font-variant-numeric:tabular-nums}
+a>*+:last-child{grid-column:3}
+footer{margin-top:1.5rem;color:var(--quiet);font-size:.9375rem}
+@media(max-width:40rem){a{grid-template-columns:1fr auto}a>:first-child{grid-column:1/-1}a>*+*{grid-area:2/2}a>*+:last-child{grid-area:2/1;text-align:left}}
+</style>
+<main><h1>Files in {path}</h1>{note}
+<ul role="list">
+{rows}</ul></main>
+{end}
+"#
+/// Nobody reads more than this, and all of it is in memory at once.
+priv const MOST_THINGS: u64 = 10_000
+
+/// A list that is ready to be sent.
+struct Made {
+    kind: str
+    text: std.bytes.Bytes
+    /// There is more in the folder than the list says.
+    is_cut: bool
+}
+
+priv struct Thing {
+    name: Vec<u8>
+    small: Vec<u8>
+    is_folder: bool
+    size: u64
+    changed: u64
+}
+
+/// The list of the folder with this path, which lies at this place.
+fn list(setup: Setup, mut desk: Desk, mut visit: Visit, path: [u8], place: [u8]) -> Made needs { std.sys.Fs, sys.Linux } fails { Refused } {
+    if !visit.is_get_or_head() { fail Refused { status: 405 } }
+    let settings = setup.settings_of(visit.area)
+    let is_json = settings.list == .Json
+        || !visit.accepts({ kind => http.same(kind, "text/html") }) && visit.accepts({ kind => is_json(kind) })
+    let rule: sys.Rule = match settings.links { .Followed => .Followed, .OfOneOwner => .OfOneOwner, .Refused => .None }
+    let home = visit.area
+    let from = links_from(setup, mut visit, home)
+    let folder = sys.open(place, from.len(), rule) catch {
+        sys.Closed.Link => fail Refused { status: 403 }
+        sys.Closed.Error { code } => {
+            // It has gone since somebody has looked.
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { fail Refused { status: 404 } }
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(place)
+            line.push_str(" cannot be listed (${std.os.Errno.message(std.os.Errno { code })}). The user of bloodgate needs the right to read this folder")
+            desk.said.say(setup, visit, line.into_str_lossy())
+            fail Refused { status: if code == std.os.EACCES { 403 } else { 500 } }
+        }
+    }
+    defer { let _ = sys.Linux.close(folder) }
+    let things: Vec<Thing> = []
+    let is_cut = false
+    let below = std.bytes.Bytes.new()
+    let its = std.bytes.Bytes.new()
+    let entries = sys.Entries.new(folder)
+    let about = sys.Status {}
+    while true {
+        let next = entries.next() catch { std.os.Errno { .. } => fail Refused { status: 500 } }
+        let .Some(found) = next else { break }
+        let name = entries.name(found)
+        if name[0] == '.' { continue }
+        if things.len() == MOST_THINGS {
+            is_cut = true
+            break
+        }
+        // Whatever cannot be opened is not shown: a link that leads nowhere or may not be followed, and what is neither file nor folder.
+        if !((try sys.Linux.status_at(folder, name, 0, mut about)) is .Ok(_)) { continue }
+        if about.is_link() {
+            if rule is .Followed {
+                if !((try sys.Linux.status_at(folder, name, 1, mut about)) is .Ok(_)) { continue }
+            } else {
+                its.clear()
+                its.push_bytes(place)
+                its.push_byte('/')
+                its.push_bytes(name)
+                let .Ok(there) = (try sys.open(its.view_of(), from.len(), rule)) else { continue }
+                let is_known = (try sys.Linux.status(there, mut about)) is .Ok(_)
+                let _ = sys.Linux.close(there)
+                if !is_known { continue }
+            }
+        }
+        if !about.is_folder() && !about.is_file() { continue }
+        below.clear()
+        below.push_bytes(path)
+        below.push_bytes(name)
+        if about.is_folder() { below.push_byte('/') }
+        if !settings.like_nginx {
+            let area = setup.config.find_area(visit.site, below.view_of())
+            if setup.config.areas[area].block != setup.config.areas[visit.area].block && !lets_in(setup, setup.config.in_case(area, visit.site_case), visit) { continue }
+        }
+        let small: Vec<u8> = []
+        for c in name { small.push(http.small(c)) }
+        things.push(Thing { name: name.to_vec(), small, is_folder: about.is_folder(), size: about.size, changed: if about.modified > 0 { about.modified.to_u64() } else { 0 } })
+    }
+    things.sort_by({ one, other =>
+        if one.is_folder != other.is_folder {
+            if one.is_folder { std.Ordering.Less } else { std.Ordering.Greater }
+        } else if one.small != other.small {
+            one.small.cmp(other.small)
+        } else {
+            one.name.cmp(other.name)
+        }
+    })
+    let text = std.bytes.Bytes.new()
+    if is_json { push_json(things, mut text) } else { push_page(path, things, is_cut, mut text) }
+    Made { kind: if is_json { "application/json" } else { "text/html; charset=utf-8" }, text, is_cut }
+}
+
+/// Whether a block lets in whoever may see the folder. If it asks for more than that one, its names are not for everybody.
+priv fn lets_in(setup: Setup, area: u64, visit: Visit) -> bool {
+    let own = setup.settings_of(visit.area)
+    let its = setup.settings_of(area)
+    if its.login.is_some() && own.login.is_none() || its.ask.is_some() && own.ask.is_none() || its.signed.is_some() && own.signed.is_none() { return false }
+    !its.internal && says(its.access, visit.client) != .Some(false)
+}
+
+/// The form that programs know from nginx.
+priv fn push_json(things: Vec<Thing>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for n in 0..things.len() {
+        if n > 0 { out.push_byte(',') }
+        out.push_str("\n{\"name\":\"")
+        push_escaped(things[n].name, true, mut out)
+        out.push_str(if things[n].is_folder { "\",\"type\":\"directory\"" } else { "\",\"type\":\"file\"" })
+        out.push_str(",\"mtime\":\"")
+        out.push_str(http.date(things[n].changed))
+        out.push_byte('"')
+        if !things[n].is_folder {
+            out.push_str(",\"size\":")
+            out.push_u64(things[n].size)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("\n]\n")
+}
+
+priv fn push_page(path: [u8], things: Vec<Thing>, is_cut: bool, mut out: std.bytes.Bytes) {
+    let rows = std.bytes.Bytes.new()
+    if !path.eq(b"/") { rows.push_str("<li><a href=\"../\"><span>↑ Parent folder</span></a>\n") }
+    for n in 0..things.len() {
+        let is_folder = things[n].is_folder
+        rows.push_str("<li><a href=\"")
+        push_link(things[n].name, mut rows)
+        rows.push_str(if is_folder { "/\"><b>" } else { "\"><span>" })
+        push_shown(things[n].name, mut rows)
+        rows.push_str(if is_folder { "/</b>" } else { "</span>" })
+        if !is_folder { rows.push_str(" <span>${short(things[n].size)}</span>") }
+        // Without the day of the week and the seconds.
+        rows.push_str(" <span>")
+        rows.push_bytes(std.bytes.of_str(http.date(things[n].changed))[5..22])
+        rows.push_str("</span></a>\n")
+    }
+    let note = ""
+    if things.is_empty() {
+        note = "<p>There are no files to show in this folder.</p>"
+    } else if is_cut {
+        note = "<p>This folder has more than 10,000 entries. This page shows 10,000 of them.</p>"
+    }
+    let title = std.bytes.Bytes.new()
+    push_shown(path, mut title)
+    let end = if things.is_empty() { "" } else { "<footer>Times are in UTC.</footer>" }
+    push_filled(LIST_PAGE, [("{path}", title.into_str_lossy()), ("{note}", note), ("{end}", end), ("{rows}", rows.into_str_lossy())], mut out)
+}
+
+/// Writes a name so that a page shows it as it is.
+priv fn push_shown(name: [u8], mut out: std.bytes.Bytes) {
+    let lossy = std.text.from_utf8_lossy(name)
+    for c in std.bytes.of_str(lossy) {
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Writes a name as a link that begins at the folder. With a colon in it, it could be an address of another kind, such as `javascript:`.
+priv fn push_link(name: [u8], mut out: std.bytes.Bytes) {
+    for c in name {
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// A size as people read it.
+fn short(size: u64) -> str {
+    if size < 1000 { return "$size B" }
+    // In tenths of the unit, and rounded as people do it.
+    let unit: u64 = 1000
+    for name in ["kB", "MB", "GB"] {
+        let whole = size / unit + (if size % unit >= unit / 2 { 1 } else { 0 })
+        if whole < 1000 { return push_unit(size, unit, name) }
+        unit *= 1000
+    }
+    push_unit(size, unit, "TB")
+}
+
+priv fn push_unit(size: u64, unit: u64, name: str) -> str {
+    let tenth = unit / 10
+    let tenths = size / tenth
+    // Exactly half goes to the even one, and more than half up.
+    let rest = size % tenth
+    if rest > tenth / 2 || rest == tenth / 2 && tenths % 2 == 1 { tenths += 1 }
+    if tenths < 100 { return "${tenths / 10}.${tenths % 10} $name" }
+    let whole = size / unit
+    let over = size % unit
+    if over > unit / 2 || over == unit / 2 && whole % 2 == 1 { whole += 1 }
+    "$whole $name"
+}
+
+/// An error that stands for what was asked for.
+struct Refused { status: u16 }

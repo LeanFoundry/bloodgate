@@ -1,0 +1,60 @@
+// Translated from jetgate (Apache-2.0).
+/// Links that are only good with the right signature.
+namespace bloodgate
+
+/// Whether this is the signature of a text, in base64 of both kinds or in hexadecimal digits.
+fn is_signed(signature: [u8], text: [u8], is_md5: bool) -> bool {
+    if is_md5 {
+        let right = std.crypto.md5(text)
+        is_same_secret(read_signature(signature, 16), right)
+    } else {
+        let right = std.crypto.sha256(text)
+        is_same_secret(read_signature(signature, 32), right)
+    }
+}
+
+/// Takes as long for a wrong one as for the right one.
+priv fn is_same_secret(given: [u8], right: [u8]) -> bool {
+    if given.len() != right.len() { return false }
+    let other: u8 = 0
+    for i in 0..right.len() { other = other | (given[i] ^ right[i]) }
+    other == 0
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let small = c | 0x20
+    if small >= 'a' && small <= 'f' { .Some(small - 'a' + 10) } else { .None }
+}
+
+/// The bytes of a signature that has to be this long. Nothing if it cannot be read.
+priv fn read_signature(signature: [u8], length: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if signature.len() == 2 * length {
+        for i in 0..length {
+            let (high, low) = (digit(signature[2 * i]), digit(signature[2 * i + 1]))
+            if high is .Some(high) && low is .Some(low) { out.push(high * 16 + low) } else { return [] }
+        }
+        return out
+    }
+    // Links have other signs in place of some of base64.
+    let plain: Vec<u8> = []
+    let at: u64 = 0
+    while at < signature.len() {
+        let c = signature[at]
+        at += 1
+        if c == '%' && at + 2 <= signature.len() {
+            let pair = signature[at..at + 2]
+            let sign: u8 = if http.same(pair, "2b") { '+' } else if http.same(pair, "2f") { '/' } else if http.same(pair, "3d") { '=' } else { 0 }
+            if sign == 0 { return [] }
+            c = sign
+            at += 2
+        }
+        plain.push(if c == '-' { '+' } else if c == '_' { '/' } else { c })
+    }
+    let end = plain.len()
+    while end > 0 && plain[end - 1] == '=' { end -= 1 }
+    plain.truncate(end)
+    while plain.len() % 4 != 0 { plain.push('=') }
+    std.enc.base64_decode_vec(plain, .Standard) ?? []
+}

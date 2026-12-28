@@ -1,0 +1,514 @@
+// Translated from jetgate (Apache-2.0).
+/// Fills in texts with what is known about a request.
+namespace bloodgate
+
+/// Tables that lead to each other in a circle say nothing.
+priv const DEEPEST: u64 = 8
+
+fn Visit.fill(mut visit: Visit, setup: Setup, text: config.Text, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    for piece in text.pieces {
+        match piece {
+            .Fixed(fixed) => { out.push_str(fixed) }
+            .Value(value) => { visit.value(setup, value, mut out) }
+        }
+    }
+}
+
+fn Visit.filled(mut visit: Visit, setup: Setup, text: config.Text) -> std.bytes.Bytes needs { std.sys.Fs, sys.Linux } {
+    let out = std.bytes.Bytes.new()
+    visit.fill(setup, text, mut out)
+    out
+}
+
+/// Whether a text is neither empty nor a zero.
+fn Visit.holds(mut visit: Visit, setup: Setup, text: config.Text) -> bool needs { std.sys.Fs, sys.Linux } {
+    let value = visit.filled(setup, text)
+    !value.is_empty() && !value.view_of().eq(b"0")
+}
+
+/// Fills in an address for a visitor or for an application. What comes out of the path is decoded, so its signs are escaped again:
+/// otherwise a question mark in the name of a file would begin a query.
+fn Visit.fill_address(mut visit: Visit, setup: Setup, text: config.Text, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    for piece in text.pieces {
+        match piece {
+            .Fixed(fixed) => { out.push_str(fixed) }
+            .Value(.Map(number)) => { visit.map(setup, number, true, mut out) }
+            .Value(value) => {
+                if visit.is_of_path(value) {
+                    let part = std.bytes.Bytes.new()
+                    visit.value(setup, value, mut part)
+                    http.escape(part.view_of(), std.bytes.find_byte(out.view_of(), 0, out.len(), '?') < out.len(), mut out)
+                } else {
+                    visit.value(setup, value, mut out)
+                }
+            }
+        }
+    }
+}
+
+/// Where a request goes on: its path, and its query if it has one. What comes out of the path of the visitor is decoded, so a question
+/// mark in it belongs to a name and begins nothing. `has_own` says that a pattern has just found its groups in the path. In a link for
+/// the visitor, and in a query, such signs are escaped.
+fn Visit.way(mut visit: Visit, setup: Setup, text: config.Text, has_own: bool, is_link: bool) -> (std.bytes.Bytes, Option<std.bytes.Bytes>) needs { std.sys.Fs, sys.Linux } {
+    let path = std.bytes.Bytes.new()
+    let query = std.bytes.Bytes.new()
+    let is_asking = false
+    let like_nginx = setup.config.settings[setup.config.areas[visit.area].settings].like_nginx
+    for piece in text.pieces {
+        let part = std.bytes.Bytes.new()
+        let is_decoded = false
+        let is_group = false
+        match piece {
+            .Fixed(fixed) => { part.push_str(fixed) }
+            .Value(value) => {
+                is_group = value is .Group(_)
+                is_decoded = is_group || visit.is_of_path(value)
+                visit.value(setup, value, mut part)
+            }
+        }
+        let new = part.view_of()
+        if is_decoded {
+            if is_link || is_asking && (has_own && is_group || !like_nginx) {
+                if is_asking { http.escape(new, true, mut query) } else { http.escape(new, false, mut path) }
+            } else if is_asking {
+                query.push_bytes(new)
+            } else {
+                path.push_bytes(new)
+            }
+        } else if is_asking {
+            query.push_bytes(new)
+        } else {
+            let mark = std.bytes.find_byte(new, 0, new.len(), '?')
+            path.push_bytes(new[0..mark])
+            if mark < new.len() {
+                is_asking = true
+                query.push_bytes(new[mark + 1..])
+            }
+        }
+    }
+    (path, if is_asking { .Some(query) } else { .None })
+}
+
+/// Writes a header, or nothing if its value is empty. Nobody can end the line with what they have sent.
+fn Visit.push_header(mut visit: Visit, setup: Setup, name: str, text: config.Text, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    let start = out.len()
+    out.push_str(name)
+    out.push_str(": ")
+    let from = out.len()
+    visit.fill(setup, text, mut out)
+    if out.len() == from {
+        out.truncate(start)
+        return
+    }
+    for at in from..out.len() {
+        if http.is_control(out.byte(at)) { out.set(at, ' ') }
+    }
+    out.push_str("\r\n")
+}
+
+/// Whether a text is nothing but the path of the visitor, or a part of it.
+fn Visit.is_path(visit: Visit, text: config.Text) -> bool {
+    if text.pieces.len() != 1 { return false }
+    if text.pieces[0] is .Value(value) { visit.is_of_path(value) } else { false }
+}
+
+fn Visit.is_of_path(visit: Visit, value: config.Value) -> bool {
+    match value {
+        .Plain(plain) => plain == .Path
+        .Group(_) => visit.groups.is_of_path
+        .Slot(number) => {
+            if number < visit.slots.len() && !visit.slots[number].text.is_empty() { return visit.slots[number].is_of_path }
+            for one in visit.by_maps {
+                if one.0 == number { return one.1.is_of_path }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Gives a name of the configuration a value.
+fn Visit.set(mut visit: Visit, setup: Setup, slot: u64, move text: Vec<u8>, is_of_path: bool) {
+    while visit.slots.len() < setup.config.slots.len() { visit.slots.push(Slot {}) }
+    if slot < visit.slots.len() { visit.slots[slot] = Slot { text, is_of_path } }
+}
+
+/// What a pattern finds in a value, if it fits.
+priv fn find_groups(setup: Setup, pattern: config.Pattern, value: [u8], is_of_path: bool) -> Option<Groups> {
+    let .Some(places) = setup.config.engines[pattern.engine].groups(value) else { return .None }
+    .Some(Groups { value: value.to_vec(), places, is_of_path })
+}
+
+fn Groups.part(groups: Groups, number: u64) -> [u8] from { groups } {
+    if number >= groups.places.len() { return b"" }
+    if groups.places[number] is .Some(span) { groups.value.view_of()[span.lo..span.hi] } else { b"" }
+}
+
+/// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
+fn Visit.fits(mut visit: Visit, setup: Setup, pattern: config.Pattern, value: [u8], is_path: bool) -> bool {
+    let .Some(groups) = find_groups(setup, pattern, value, is_path) else { return false }
+    for name in pattern.names {
+        if slot_of(setup, name.1) is .Some(slot) { visit.set(setup, slot, groups.part(name.0).to_vec(), is_path) }
+    }
+    visit.groups = groups
+    true
+}
+
+priv fn slot_of(setup: Setup, name: str) -> Option<u64> {
+    for number in 0..setup.config.slots.len() {
+        if setup.config.slots[number] == name { return .Some(number) }
+    }
+    .None
+}
+
+/// Writes what a table says.
+priv fn Visit.map(mut visit: Visit, setup: Setup, number: u64, is_address: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    if visit.depth > DEEPEST { return }
+    visit.depth += 1
+    let map: view config.ValueMap = setup.config.maps[number]
+    let value = visit.filled(setup, map.from)
+    let is_path = visit.is_path(map.from)
+    let found = map.find(setup.config.engines, value.view_of())
+    let text: view config.Text = if found is .Some(at) { map.values[at] } else { map.other }
+    let own: Option<Groups> = .None
+    if found is .Some(at) {
+        for one in map.patterns {
+            if one.1 != at || !setup.config.engines[one.0.engine].is_match(value.view_of()) { continue }
+            if one.0.names.is_empty() && !text.has_parts() { break }
+            let .Some(groups) = find_groups(setup, one.0, value.view_of(), is_path) else { break }
+            for name in one.0.names {
+                let .Some(slot) = slot_of(setup, name.1) else { continue }
+                visit.by_maps.retain({ known => known.0 != slot })
+                visit.by_maps.push((slot, Slot { text: groups.part(name.0).to_vec(), is_of_path: is_path }))
+            }
+            own = .Some(groups)
+            break
+        }
+    }
+    if move own is .Some(groups) {
+        // Those of the block count again once the value is written.
+        let before = std.mem.replace(mut visit.groups, move groups)
+        if is_address { visit.fill_address(setup, text, mut out) } else { visit.fill(setup, text, mut out) }
+        visit.groups = before
+    } else if is_address {
+        visit.fill_address(setup, text, mut out)
+    } else {
+        visit.fill(setup, text, mut out)
+    }
+    visit.depth -= 1
+}
+
+/// Writes the first name of the site as a host: without `https://` and a port. A pattern stays as it is.
+priv fn push_site(setup: Setup, site: u64, mut out: std.bytes.Bytes) {
+    if site >= setup.config.sites.len() || setup.config.sites[site].names.is_empty() { return }
+    let name: view str = setup.config.sites[site].names[0]
+    if name.starts_with("~") {
+        out.push_str(name)
+        return
+    }
+    let whole = std.bytes.of_str(name)
+    let scheme = std.bytes.find(whole, 0, whole.len(), b"://")
+    let host = http.bare_host(if scheme < whole.len() { whole[scheme + 3..] } else { whole.view_of() })
+    for c in host { out.push_byte(http.small(c)) }
+}
+
+/// Writes the name that the visitor has asked for, in small letters, or that of the site.
+fn Visit.push_host(visit: Visit, setup: Setup, mut out: std.bytes.Bytes) {
+    if visit.header("host") is .Some(name) {
+        let bare = http.bare_host(name)
+        for c in bare { out.push_byte(http.small(c)) }
+        if !bare.is_empty() { return }
+    }
+    push_site(setup, visit.site, mut out)
+}
+
+/// Whether two names of headers are the same, where `-` and `_` count as one sign.
+priv fn is_either(name: [u8], wanted: str) -> bool {
+    if name.len() != wanted.len() { return false }
+    for at in 0..name.len() {
+        let one = http.small(name[at])
+        let other = wanted.byte(at)
+        if (if one == '_' { '-' } else { one }) != (if other == '_' { '-' } else { other }) { return false }
+    }
+    true
+}
+
+priv fn Visit.push_headers(visit: Visit, setup: Setup, name: str, mut out: std.bytes.Bytes) {
+    let all = visit.bytes.view_of()
+    let settings: view config.Settings = setup.config.settings[setup.config.areas[visit.area].settings]
+    let is_loose = settings.underscores && name != "user-agent" && name != "x-forwarded-for"
+    let is_next = false
+    for number in 0..visit.head.fields.len() {
+        if visit.head.fields[number].gone { continue }
+        let own = visit.head.name(all, number)
+        if !(if is_loose { is_either(own, name) } else { http.same(own, name) }) { continue }
+        if is_next { out.push_str(if name == "cookie" { "; " } else { ", " }) }
+        is_next = true
+        out.push_bytes(visit.head.value(all, number))
+    }
+}
+
+/// Writes the values of all lines with this name in a head that is not taken apart.
+priv fn push_from_lines(lines: [u8], name: str, mut out: std.bytes.Bytes) {
+    let start: u64 = 0
+    let is_next = false
+    while start < lines.len() {
+        let end = std.bytes.find_byte(lines, start, lines.len(), '\n')
+        let colon = std.bytes.find_byte(lines, start, end, ':')
+        if colon < end && http.same(lines[start..colon], name) {
+            let till = if end > colon + 1 && lines[end - 1] == '\r' { end - 1 } else { end }
+            let (from, to) = http.trimmed(lines, colon + 1, till)
+            if is_next { out.push_str(", ") }
+            is_next = true
+            out.push_bytes(lines[from..to])
+        }
+        start = end + 1
+    }
+}
+
+fn push_ip(ip: std.sys.IpAddr, mut out: std.bytes.Bytes) {
+    match config.plain_address(ip) {
+        .V4(four) => {
+            let parts = four.octets()
+            for at in 0u64..4 {
+                if at > 0 { out.push_byte('.') }
+                out.push_u64(parts[at].to_u64())
+            }
+        }
+        other => { out.push_str(other.text()) }
+    }
+}
+
+/// What one visitor has: with IPv6 all addresses with the same first 64 bits. In a private network each address is a machine of its own.
+priv fn network(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let plain = config.plain_address(ip)
+    let .V6(six) = plain else { return plain }
+    let parts = six.octets()
+    // fc00::/7, fe80::/10 and ::1.
+    if parts[0] & 0xfe == 0xfc || parts[0] == 0xfe && parts[1] & 0xc0 == 0x80 || plain.text() == "::1" { return plain }
+    for at in 8u64..16 { parts[at] = 0 }
+    .V6(std.sys.Ipv6Addr.from_octets(parts))
+}
+
+/// Writes the folder that files are looked for in, without a slash at its end. Whoever has a value in it must not get out of it.
+fn Visit.push_root(mut visit: Visit, setup: Setup, area: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, sys.Linux } {
+    let .Some(folder) = setup.config.settings[setup.config.areas[area].settings].root else { return false }
+    let start = out.len()
+    visit.fill(setup, folder.root, mut out)
+    if out.len() > start && out.byte(out.len() - 1) == '/' { out.truncate(out.len() - 1) }
+    for piece in folder.root.pieces {
+        if piece is .Value(_) { return !has_way_up(out.view_of()[start..]) }
+    }
+    true
+}
+
+/// Whether one of the names in a path is `..`.
+fn has_way_up(path: [u8]) -> bool {
+    let start: u64 = 0
+    while start <= path.len() {
+        let end = std.bytes.find_byte(path, start, path.len(), '/')
+        if path[start..end].eq(b"..") { return true }
+        start = end + 1
+    }
+    false
+}
+
+/// Writes the file that belongs to a path. False if the block has no folder.
+fn Visit.push_file(mut visit: Visit, setup: Setup, path: [u8], mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, sys.Linux } {
+    if !visit.push_root(setup, visit.area, mut out) { return false }
+    let .Some(folder) = setup.config.settings[setup.config.areas[visit.area].settings].root else { return false }
+    if folder.is_file { return true }
+    let rest: [u8] = if folder.skip < path.len() { path[folder.skip..] } else { b"" }
+    if rest.is_empty() || rest[0] != '/' { out.push_byte('/') }
+    out.push_bytes(rest)
+    true
+}
+
+/// The signature in the link, and until when it is good, if the link says so.
+priv fn Visit.signature(mut visit: Visit, setup: Setup) -> (std.bytes.Bytes, Option<std.bytes.Bytes>) needs { std.sys.Fs, sys.Linux } {
+    let text = std.bytes.Bytes.new()
+    if visit.depth > DEEPEST { return (text, .None) }
+    if setup.config.settings[setup.config.areas[visit.area].settings].signed is .Some(rule) {
+        visit.depth += 1
+        visit.fill(setup, rule.signature, mut text)
+        visit.depth -= 1
+    }
+    let comma = std.bytes.find_byte(text.view_of(), 0, text.len(), ',')
+    if comma == text.len() { return (text, .None) }
+    let until = std.bytes.Bytes.new()
+    until.push_bytes(text.view_of()[comma + 1..])
+    text.truncate(comma)
+    (text, .Some(until))
+}
+
+/// Whether the link is signed as this block wants it. A request that has passed keeps its word when it goes on to another path.
+fn Visit.signed_as(mut visit: Visit, setup: Setup) -> Option<Signature> needs { std.sys.Fs, sys.Linux } {
+    let number = setup.config.areas[visit.area].settings
+    let .Some(rule) = setup.config.settings[number].signed else { return .None }
+    if visit.signed is .Some((known, says)) {
+        if known == number || setup.config.settings[known].signed is .Some(other) && other == rule { return .Some(says) }
+    }
+    // A text that is made of the answer finds nothing.
+    visit.signed = .Some((number, .Bad))
+    let (signature, until) = visit.signature(setup)
+    let of = visit.filled(setup, rule.of)
+    let says: Signature = .Bad
+    if is_signed(signature.view_of(), of.view_of(), rule.is_md5) {
+        says = .Good
+        if until is .Some(digits) {
+            let end = http.number(digits.view_of()) ?? 0
+            says = if end == 0 { .Bad } else if end < visit.now.wall / 1000 { .Over } else { .Good }
+        }
+    }
+    visit.signed = .Some((number, says))
+    .Some(says)
+}
+
+/// The application of the block as the configuration names it, and its port. The usual port is not part of the name.
+priv fn Visit.app(mut visit: Visit, setup: Setup) -> (str, str) needs { std.sys.Fs, sys.Linux } {
+    let .App(app) = setup.config.areas[visit.area].answer else { return ("", "") }
+    let name = ""
+    match app.to {
+        .Group(number) => { name = setup.config.groups[number].name.clone() }
+        .Text(text) => {
+            // An address may be made of itself, by a detour.
+            if visit.depth > DEEPEST { return ("", "") }
+            visit.depth += 1
+            let address = std.bytes.to_str(visit.filled(setup, text).view_of()) ?? ""
+            visit.depth -= 1
+            let scheme: Option<u64> = try address.find("://")
+            let rest: view str = address[(if scheme is .Some(at) { at + 3 } else { 0 })..address.len()]
+            let is_local = rest.starts_with("unix:")
+            name = rest[0..(if is_local { rest.len() } else { rest.find("/") ?? rest.len() })].clone()
+        }
+    }
+    if name.starts_with("unix:") { return ("localhost", "") }
+    let usual = if app.tls { "443" } else { "80" }
+    let colon = name.rfind(":") ?? name.len()
+    if name.is_empty() || colon == name.len() || name.ends_with("]") { return (name, usual) }
+    let port = name[colon + 1..name.len()].clone()
+    if port == usual { (name[0..colon].clone(), port) } else { (name, port) }
+}
+
+/// Writes a value. What does not apply to this request is empty.
+fn Visit.value(mut visit: Visit, setup: Setup, value: config.Value, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    match value {
+        .Plain(plain) => { visit.plain_value(setup, plain, mut out) }
+        .Header(name) => { visit.push_headers(setup, name, mut out) }
+        .Cookie(name) => { out.push_bytes(visit.cookie(name)) }
+        .Field(name) => { out.push_bytes(visit.field(name)) }
+        .Answer(name) => { push_from_lines(visit.lines.view_of(), name, mut out) }
+        .AppHeader(name) => { push_from_lines(visit.reply.lines.view_of(), name, mut out) }
+        .Group(number) => { out.push_bytes(visit.groups.part(number)) }
+        .Slot(number) => {
+            if number < visit.slots.len() && !visit.slots[number].text.is_empty() {
+                out.push_bytes(visit.slots[number].text)
+                return
+            }
+            for one in visit.by_maps {
+                if one.0 == number { out.push_bytes(one.1.text) }
+            }
+        }
+        .Map(number) => { visit.map(setup, number, false, mut out) }
+    }
+}
+
+priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    match plain {
+        .Host => { visit.push_host(setup, mut out) }
+        .Path => { out.push_bytes(visit.path_now()) }
+        .Uri => { out.push_bytes(visit.target()) }
+        .Query => { out.push_bytes(visit.query_now()) }
+        .MarkedQuery => {
+            if visit.is_asking() {
+                out.push_byte('?')
+                out.push_bytes(visit.query_now())
+            }
+        }
+        .Mark => { if visit.is_asking() { out.push_byte('?') } }
+        .Method => { out.push_bytes(visit.method()) }
+        .Scheme => { out.push_str(if visit.came.is_tls { "https" } else { "http" }) }
+        .Https => { if visit.came.is_tls { out.push_str("on") } }
+        .Protocol => { if visit.is_read() { out.push_str(if visit.head.is_http11 { "HTTP/1.1" } else { "HTTP/1.0" }) } }
+        .Request => { out.push_bytes(visit.bytes.view_of()[0..visit.head.first]) }
+        .RequestSize => { out.push_u64(visit.bytes.len() + visit.body) }
+        .Id => {
+            out.push_hex(visit.id_high, 16, .Lower)
+            out.push_hex(visit.id_low, 16, .Lower)
+        }
+        .Client => { push_ip(visit.client, mut out) }
+        .ClientNetwork => { push_ip(network(visit.client), mut out) }
+        .ClientPort => { out.push_u64(visit.client_port.to_u64()) }
+        .Peer | .FrontClient => { if plain == .Peer { push_ip(visit.came.from, mut out) } }
+        .FrontClientPort => ()
+        .ForwardedFor => {
+            let before = out.len()
+            visit.push_headers(setup, "x-forwarded-for", mut out)
+            if out.len() > before { out.push_str(", ") }
+            push_ip(visit.client, mut out)
+        }
+        .User => { out.push_bytes(visit.user) }
+        .Signed => {
+            match visit.signed_as(setup) {
+                .Some(.Good) => { out.push_byte('1') }
+                .Some(.Over) => { out.push_byte('0') }
+                _ => ()
+            }
+        }
+        .SignedUntil => { if visit.signature(setup).1 is .Some(until) { out.push_bytes(until.view_of()) } }
+        .ServerAddress | .FrontAddress => { push_ip(visit.came.to, mut out) }
+        .ServerPort | .FrontPort => { out.push_u64(visit.came.to_port.to_u64()) }
+        .ServerName => { out.push_str(setup.machine) }
+        .Site => { push_site(setup, visit.site, mut out) }
+        .File => {
+            let path = visit.path_now().to_vec()
+            let file = std.bytes.Bytes.new()
+            if visit.push_file(setup, path, mut file) { out.push_bytes(file.view_of()) }
+        }
+        .Root => {
+            let root = std.bytes.Bytes.new()
+            let _ = visit.push_root(setup, visit.area, mut root)
+            out.push_bytes(root.view_of())
+        }
+        .RealRoot => {
+            let root = std.bytes.Bytes.new()
+            let _ = visit.push_root(setup, visit.area, mut root)
+            push_real(root.view_of(), mut out)
+        }
+        .Status => { out.push_u64(visit.status.to_u64()) }
+        .Sent => { out.push_u64(visit.sent) }
+        .SentBody => { out.push_u64(if visit.sent > visit.sent_head { visit.sent - visit.sent_head } else { 0 }) }
+        .Seconds => { push_seconds(if visit.now.steady > visit.began.steady { visit.now.steady - visit.began.steady } else { 0 }, mut out) }
+        .Time => { push_time(visit.now, false, mut out) }
+        .TimeIso => { push_time(visit.now, true, mut out) }
+        .TimeUnix => { push_seconds(visit.now.wall, mut out) }
+        .Connection => { out.push_u64(visit.came.number) }
+        .ConnectionRequests => { out.push_u64(visit.came.requests) }
+        .ConnectionState => { out.push_byte(match visit.ending { .Stays => '+', .Closes => '-', .Broken => 'X' }) }
+        .App => { out.push_str(visit.app(setup).0) }
+        .AppPort => { out.push_str(visit.app(setup).1) }
+        .AppAddress => { out.push_str(visit.reply.address) }
+        .AppStatus => { if visit.reply.status > 0 { out.push_u64(visit.reply.status.to_u64()) } }
+        .AppSeconds => { if visit.reply.status > 0 { push_seconds(visit.reply.whole, mut out) } }
+        .AppConnect => { if visit.reply.status > 0 { push_seconds(visit.reply.connected, mut out) } }
+        .AppHead => { if visit.reply.status > 0 { push_seconds(visit.reply.head, mut out) } }
+        .AppSize => { if visit.reply.status > 0 { out.push_u64(visit.reply.size) } }
+        .TlsQuantum => { out.push_str("no") }
+        .Tls | .TlsCipher | .TlsName | .TlsGroup | .TlsResumed | .TlsEarly => ()
+        .TlsClient | .TlsClientName | .TlsClientIssuer | .TlsClientSerial | .TlsClientPrint | .Http2 => ()
+        .Version => { out.push_str(VERSION) }
+        .Process => { out.push_u64(sys.Linux.process().to_u64()) }
+    }
+}
+
+/// Writes where a folder really is, once all links in its path are followed.
+priv fn push_real(path: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
+    let opened: Option<i32> = try sys.Linux.open(sys.HERE, path, sys.TO_WALK)
+    let .Some(folder) = opened else {
+        out.push_bytes(path)
+        return
+    }
+    let real: Option<str> = try std.sys.Fs.read_link("/proc/self/fd/$folder")
+    let _ = sys.Linux.close(folder)
+    if real is .Some(real) { out.push_str(real) } else { out.push_bytes(path) }
+}

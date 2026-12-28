@@ -3,5 +3,10 @@ Package {
     name: "bloodgate"
     src: "src"
     entry: "bloodgate.main"
-    deps: [Dep { name: "config", caps: [.Fs] }]
+    deps: [
+        Dep { name: "config", caps: [.Fs] }
+        Dep { name: "http" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "sys", allow_ffi: true }
+    ]
 }

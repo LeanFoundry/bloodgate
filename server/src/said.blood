@@ -1,0 +1,109 @@
+// Translated from jetgate (Apache-2.0).
+/// Lines for the people who run the server.
+namespace bloodgate
+
+/// The same line comes once in this many thousandths of a second.
+priv const PAUSE: u64 = 60_000
+/// So many different lines are known at once.
+priv const MOST: u64 = 1000
+
+/// Lines that were written lately: until when each is not written again, and how often it would have been.
+struct Said {
+    lines: Map<str, (u64, u64)> = Map.new()
+    /// What has to be written.
+    waiting: Vec<u8> = []
+}
+
+/// Writes a line with the request that it is about. The same one comes once a minute at most.
+fn Said.say(mut said: Said, setup: Setup, visit: Visit, line: str) {
+    let now = visit.now.steady
+    let more: u64 = 0
+    if said.lines.lookup(line) is .Some((until, count)) {
+        if now < until {
+            said.lines.insert(line.clone(), (until, count + 1))
+            return
+        }
+        more = count
+    }
+    if said.lines.len() >= MOST { said.lines = Map.new() }
+    said.lines.insert(line.clone(), (now + PAUSE, 0))
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    out.push_str(" (")
+    push_word(visit.method(), mut out)
+    out.push_byte(' ')
+    let host = std.bytes.Bytes.new()
+    visit.push_host(setup, mut host)
+    push_word(host.view_of(), mut out)
+    if visit.is_read() { push_word(visit.asked_path(), mut out) }
+    if more > 0 { out.push_str(", and $more more since the last time") }
+    out.push_byte(')')
+    said.note(setup, out)
+}
+
+/// Adds a line that has to be written.
+fn Said.note(mut said: Said, setup: Setup, line: std.bytes.Bytes) {
+    if setup.config.messages_json {
+        said.waiting.push_str("{\"message\":\"")
+        let out = std.bytes.Bytes.new()
+        push_escaped(line.view_of(), true, mut out)
+        said.waiting.push_bytes(out.view_of())
+        said.waiting.push_str("\"}\n")
+    } else {
+        said.waiting.push_bytes(line.view_of())
+        said.waiting.push_byte('\n')
+    }
+}
+
+priv fn is_odd(c: u8) -> bool { c < ' ' || c >= 0x7f || c == '"' || c == '\\' }
+
+/// Nobody can end a line or a value with what they have sent.
+fn push_escaped(value: [u8], is_json: bool, mut out: std.bytes.Bytes) {
+    if !is_json {
+        for c in value {
+            if is_odd(c) {
+                out.push_str("\\x")
+                out.push_hex(c.to_u64(), 2, .Upper)
+            } else {
+                out.push_byte(c)
+            }
+        }
+        return
+    }
+    let is_text = std.bytes.is_valid_utf8(value)
+    for c in value {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < ' ' || c == 0x7f {
+            out.push_str("\\u00")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        } else if c >= 0x80 && !is_text {
+            // The sign for what cannot be read.
+            out.push_str("\u{fffd}")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Writes one word of a line for people. What a visitor has sent can neither end the word or the line, nor fill the journal.
+fn push_word(value: [u8], mut out: std.bytes.Bytes) {
+    if value.is_empty() { out.push_byte('-') }
+    for at in 0..value.len() {
+        if at == 200 { return }
+        let c = value[at]
+        if is_odd(c) || c == ' ' {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}

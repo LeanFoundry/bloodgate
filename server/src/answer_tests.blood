@@ -1,0 +1,122 @@
+/// What requests get, from the configuration to the head of the answer, without a connection.
+namespace bloodgate
+
+/// One request after the other, as one connection would send them.
+priv struct Asker {
+    setup: Setup
+    desk: Desk
+    visit: Visit = Visit {}
+    now: u64 = 1000
+}
+
+priv struct Wrong { why: str }
+
+/// A server for these lines, whose files lie in this folder.
+priv fn Asker.new(place: str, lines: str) -> Asker needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+    let path = "$place/test.conf"
+    std.sys.write_text(path, "a.test {\nlisten 127.0.0.1:8000\n$lines\n}\n") catch { _ => fail Wrong { why: "no file" } }
+    let checked = config.check(path, config.Options {})
+    if !checked.is_fine() { fail Wrong { why: checked.report(path, false) } }
+    let desk = Desk.new() catch { _ => fail Wrong { why: "no numbers" } }
+    let .Some(model) = checked.config.clone() else { fail Wrong { why: "no model" } }
+    let setup = Setup.new(model, "here") catch { _ => fail Wrong { why: "no numbers" } }
+    Asker { setup, desk }
+}
+
+/// The head of the answer without its date, and the body.
+priv fn Asker.ask(mut asker: Asker, request: str) -> str needs { std.sys.Fs, sys.Linux } {
+    let bytes = std.bytes.of_str(request)
+    asker.now += 2000
+    asker.visit.start(Came { to_port: 8000 }, Moment { steady: asker.now, wall: 1_798_286_399_000 })
+    asker.visit.head.read_request(bytes)
+    assert asker.visit.head.state is .Whole
+    if !asker.visit.take_head(bytes) { return "bad path" }
+    let out = std.bytes.Bytes.new()
+    let first = begin(asker.setup, mut asker.desk, mut asker.visit, .None)
+    let body = std.bytes.Bytes.new()
+    match give(asker.setup, mut asker.desk, mut asker.visit, move first, mut out) {
+        .Text(text) => { body = text }
+        .Part { file, from, to } => {
+            if asker.desk.files.all[file].is_held {
+                body.push_bytes(asker.desk.files.all[file].bytes.view_of()[from..to])
+            } else {
+                body.push_str("$from-$to")
+            }
+        }
+        .Forward { area, .. } => { body.push_str("forward $area") }
+        .Drop => { body.push_str("drop") }
+    }
+    let head: Vec<str> = []
+    for line in std.text.split(std.text.from_utf8_lossy(out.view_of().to_vec()), "\r\n") {
+        if line != "" && !line.starts_with("date: ") && !line.starts_with("last-modified: ") { head.push(line.clone()) }
+    }
+    "${std.text.join(head, "|")}||${std.text.from_utf8_lossy(body.into_vec())}"
+}
+
+priv fn get(path: str, more: str) -> str { "GET $path HTTP/1.1\r\nHost: a.test\r\n$more\r\n" }
+
+test "files come whole, in parts, or not at all" {
+    let place = "/proc/self/cwd/local/server-test-files"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("$place/www/in")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/www/a.txt", "0123456789")?
+        std.sys.write_text("$place/www/in/index.html", "<p>")?
+        std.sys.write_text("$place/www/.secret", "x")?
+        let large: Vec<u8> = []
+        for _ in 0..70_000 { large.push('x') }
+        std.sys.Fs.write("$place/www/large.bin", large)?
+        let asker = Asker.new(place, "files $place/www\n/app/* { try {path} /in/index.html }\n/gone respond 410 over")?
+        let whole = asker.ask(get("/a.txt", ""))
+        assert whole.starts_with("HTTP/1.1 200 OK|content-type: text/plain|content-length: 10|etag: \"")
+        assert whole.ends_with("|accept-ranges: bytes||0123456789")
+        let etag = whole.split_once("etag: ")?.after.split_once("|")?.before.clone()
+        for row in [
+            ("Range: bytes=2-4\r\n", "HTTP/1.1 206 ", "|content-range: bytes 2-4/10|", "||234"),
+            ("Range: bytes=-3\r\n", "HTTP/1.1 206 ", "|content-length: 3|", "||789"),
+            ("Range: bytes=8-99\r\n", "HTTP/1.1 206 ", "|content-range: bytes 8-9/10|", "||89"),
+            ("Range: bytes=10-\r\n", "HTTP/1.1 416 ", "|content-range: bytes */10", ""),
+            ("Range: bytes=2-4\r\nIf-Range: \"other\"\r\n", "HTTP/1.1 200 ", "", "||0123456789"),
+            ("Range: bytes=2-4\r\nIf-Range: $etag\r\n", "HTTP/1.1 206 ", "", "||234"),
+            ("If-None-Match: \"x\", W/$etag\r\n", "HTTP/1.1 304 Not Modified|etag: ", "", "||"),
+            ("If-None-Match: \"x\"\r\n", "HTTP/1.1 200 ", "", "||0123456789"),
+            ("If-Match: \"x\"\r\n", "HTTP/1.1 412 ", "", ""),
+            ("If-Unmodified-Since: Thu, 01 Jan 1970 00:00:01 GMT\r\n", "HTTP/1.1 412 ", "", ""),
+        ] {
+            let answer = asker.ask(get("/a.txt", row.0))
+            assert answer.starts_with(row.1) && answer.contains(row.2) && answer.ends_with(row.3)
+        }
+        assert asker.ask(get("/large.bin", "")).ends_with("||0-70000")
+        assert asker.ask(get("/large.bin", "Range: bytes=69999-\r\n")).ends_with("||69999-70000")
+        assert asker.ask("HEAD /a.txt HTTP/1.1\r\nHost: a.test\r\n\r\n").ends_with("|accept-ranges: bytes||")
+        assert asker.ask("POST /a.txt HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n").contains("|allow: GET, HEAD|")
+        for row in [
+            ("/in/", "HTTP/1.1 200 "), ("/in", "HTTP/1.1 301 "), ("/none", "HTTP/1.1 404 "), ("/.secret", "HTTP/1.1 404 "),
+            ("/app/any/thing", "HTTP/1.1 200 "), ("/gone", "HTTP/1.1 410 "), ("/../a", "bad path"), ("/x/../a.txt", "HTTP/1.1 200 "),
+            ("/a%2etxt", "HTTP/1.1 200 "), ("/a.txt/", "HTTP/1.1 404 "),
+        ] {
+            assert asker.ask(get(row.0, "")).starts_with(row.1)
+        }
+        // A file that has changed comes with its new content.
+        std.sys.write_text("$place/www/a.txt", "new")?
+        assert asker.ask(get("/a.txt", "If-None-Match: $etag\r\n")).ends_with("||new")
+    }
+}
+
+test "lines of the configuration are in the answer" {
+    let place = "/proc/self/cwd/local/server-test-lines"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/www/a.css", "a")?
+        std.sys.write_text("$place/www/404.html", "nothing at {path}")?
+        let lines = "files $place/www\nerrors 404 /404.html\n/a.css { expires 1y; header X-Path {path} }\n/r/* { redirect 302 https://b.test{uri} }\n"
+        let asker = Asker.new(place, lines)?
+        let css = asker.ask(get("/a.css", ""))
+        assert css.contains("|expires: Sun, 26 Dec 2027 11:59:59 GMT|cache-control: max-age=31536000|") && css.contains("|X-Path: /a.css|")
+        let moved = asker.ask(get("/r/x?y=1", ""))
+        assert moved.starts_with("HTTP/1.1 302 ") && moved.contains("|location: https://b.test/r/x?y=1")
+        let lost = asker.ask(get("/none", ""))
+        assert lost.starts_with("HTTP/1.1 404 ") && lost.ends_with("||nothing at {path}")
+    }
+}

@@ -1,0 +1,322 @@
+// Translated from jetgate (Apache-2.0).
+/// What is known about a request.
+namespace bloodgate
+
+/// One moment, on the clock that never jumps and on the one of the people, in thousandths of a second.
+@derive(Copy)
+struct Moment {
+    steady: u64 = 0
+    /// Since 1970.
+    wall: u64 = 0
+    /// So many seconds local time is ahead of UTC.
+    ahead: i64 = 0
+    /// The date as answers have it.
+    date: [u8; 29] = [0; 29]
+}
+
+/// What is known about the connection that a request came on.
+@derive(Copy)
+struct Came {
+    from: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    from_port: u16 = 0
+    /// The address that it reached.
+    to: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    to_port: u16 = 0
+    is_tls: bool = false
+    listener: u64 = 0
+    number: u64 = 0
+    requests: u64 = 0
+}
+
+/// What the last pattern found, as places in the value that it looked at.
+struct Groups {
+    value: Vec<u8> = []
+    places: Vec<Option<regex.Span>> = []
+    /// It has looked at the path, so all of it is decoded.
+    is_of_path: bool = false
+}
+
+/// What a name stands for that the configuration has made.
+struct Slot {
+    text: Vec<u8> = []
+    /// It is the path of the visitor or a part of it, so it is decoded.
+    is_of_path: bool = false
+}
+
+/// How an application has answered. Times are in thousandths of a second.
+struct Reply {
+    address: str = ""
+    status: u16 = 0
+    connected: u64 = 0
+    head: u64 = 0
+    whole: u64 = 0
+    size: u64 = 0
+    /// The head of its answer, if somebody wants to know its lines.
+    lines: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// How a request came to its end.
+@derive(Copy, Eq)
+enum Ending { Stays, Closes, Broken }
+
+/// Everything about a request. One of them serves many requests one after the other, and keeps its memory.
+struct Visit {
+    came: Came = Came {}
+    began: Moment = Moment {}
+    /// The last time that somebody has looked at the clock for it.
+    now: Moment = Moment {}
+
+    /// The head as it came, and where its lines are.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    head: http.Head = http.Head.new()
+    /// Where the path ends in it.
+    path_end: u64 = 0
+    /// The path if it is not simply that of the target, and the query if a step has changed it.
+    path: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_path: bool = false
+    query: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_query: bool = false
+
+    site: u64 = 0
+    /// The block that answers, in the case that holds.
+    area: u64 = 0
+    /// Which case of the block holds, by the conditions that were met so far.
+    case: u64 = 0
+    /// The same for the site, whose conditions count in all its blocks.
+    site_case: u64 = 0
+
+    /// A step has changed the path, so the application gets the new one.
+    is_rewritten: bool = false
+    /// The same, and nothing else may change it any more.
+    is_final: bool = false
+    /// The method is GET, whatever the visitor has sent.
+    gets: bool = false
+    /// How often it was sent to another path.
+    turns: u64 = 0
+    /// The path was not chosen by the visitor.
+    is_inside: bool = false
+    /// The answer is the page for an error, and this is its status.
+    is_page: bool = false
+    page_status: Option<u16> = .None
+
+    client: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
+    client_port: u16 = 0
+    groups: Groups = Groups {}
+    slots: Vec<Slot> = []
+    /// The same for names that only a table knows, which is asked while a text is written.
+    by_maps: Vec<(u64, Slot)> = []
+    user: Vec<u8> = []
+    /// Two halves of the number of the request.
+    id_high: u64 = 0
+    id_low: u64 = 0
+
+    /// Bytes of its body.
+    body: u64 = 0
+    /// The answer: its number, its bytes and those of its head, and its head if somebody wants to know the lines.
+    status: u16 = 0
+    sent: u64 = 0
+    sent_head: u64 = 0
+    lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where its head begins in what goes out.
+    starts_at: u64 = 0
+    ending: Ending = .Broken
+    /// Header lines that belong to the answer, whoever gives it.
+    extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply: Reply = Reply {}
+
+    /// How deep texts are in each other at the moment.
+    depth: u64 = 0
+    /// What came of the last look at the signature of the link, and the block whose settings asked for it.
+    signed: Option<(u64, Signature)> = .None
+}
+
+/// What a signature says.
+@derive(Copy, Eq)
+enum Signature { Good, Over, Bad }
+
+/// Forgets everything about the last request.
+fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
+    visit.came = came
+    visit.began = now
+    visit.now = now
+    visit.path_end = 0
+    visit.path.clear()
+    visit.has_path = false
+    visit.query.clear()
+    visit.has_query = false
+    visit.site = 0
+    visit.area = 0
+    visit.case = 0
+    visit.site_case = 0
+    visit.is_rewritten = false
+    visit.is_final = false
+    visit.gets = false
+    visit.turns = 0
+    visit.is_inside = false
+    visit.is_page = false
+    visit.page_status = .None
+    visit.client = came.from
+    visit.client_port = came.from_port
+    visit.groups.value.clear()
+    visit.groups.places.clear()
+    visit.groups.is_of_path = false
+    for slot in mut visit.slots {
+        slot.text.clear()
+        slot.is_of_path = false
+    }
+    visit.by_maps.clear()
+    visit.user.clear()
+    visit.id_high = 0
+    visit.id_low = 0
+    visit.body = 0
+    visit.status = 0
+    visit.sent = 0
+    visit.sent_head = 0
+    visit.lines.clear()
+    visit.starts_at = 0
+    visit.ending = .Broken
+    visit.extra.clear()
+    if visit.reply.status > 0 || !visit.reply.address.is_empty() { visit.reply = Reply {} }
+    visit.depth = 0
+    visit.signed = .None
+}
+
+/// Takes the head over that `visit.head` was read from. Returns whether the path is one. It must not lead out of the site.
+fn Visit.take_head(mut visit: Visit, from: [u8]) -> bool {
+    visit.bytes.clear()
+    visit.bytes.push_bytes(from[0..visit.head.used])
+    let (start, end) = (visit.head.target, visit.head.target_end)
+    visit.path_end = std.bytes.find_byte(from, start, end, '?')
+    match http.clean(from[start..visit.path_end]) {
+        .Same => true
+        .Other(path) => {
+            visit.path = move path
+            visit.has_path = true
+            true
+        }
+        .Bad => false
+    }
+}
+
+/// What stands for a request of which nothing can be read.
+fn Visit.take_nothing(mut visit: Visit) {
+    visit.bytes.clear()
+    visit.head = http.Head.new()
+}
+
+fn Visit.is_read(visit: Visit) -> bool { visit.head.used > 0 }
+
+/// The method that the visitor has sent.
+fn Visit.sent_method(visit: Visit) -> [u8] from { visit } { visit.bytes.view_of()[0..visit.head.method] }
+
+fn Visit.is_head(visit: Visit) -> bool { visit.sent_method().eq(b"HEAD") }
+
+fn Visit.method(visit: Visit) -> [u8] from { visit } {
+    if visit.gets && !visit.is_head() { b"GET" } else { visit.sent_method() }
+}
+
+fn Visit.is_get_or_head(visit: Visit) -> bool {
+    let method = visit.method()
+    method.eq(b"GET") || method.eq(b"HEAD")
+}
+
+fn Visit.is_safe(visit: Visit) -> bool { visit.is_get_or_head() || visit.method().eq(b"OPTIONS") }
+
+/// The path and the query as the visitor has sent them.
+fn Visit.target(visit: Visit) -> [u8] from { visit } { visit.bytes.view_of()[visit.head.target..visit.head.target_end] }
+
+/// The path as the visitor has asked for it, whatever has become of it since.
+fn Visit.asked_path(visit: Visit) -> [u8] from { visit } { visit.bytes.view_of()[visit.head.target..visit.path_end] }
+
+fn Visit.path_now(visit: Visit) -> [u8] from { visit } {
+    if visit.has_path { visit.path.view_of() } else { visit.asked_path() }
+}
+
+/// Whether there is something behind a question mark, or at least that sign.
+fn Visit.is_asking(visit: Visit) -> bool {
+    if visit.has_query { !visit.query.is_empty() } else { visit.path_end < visit.head.target_end }
+}
+
+/// What follows the question mark.
+fn Visit.query_now(visit: Visit) -> [u8] from { visit } {
+    if visit.has_query { return visit.query.view_of() }
+    if visit.path_end >= visit.head.target_end { return b"" }
+    visit.bytes.view_of()[visit.path_end + 1..visit.head.target_end]
+}
+
+/// Goes on with another path. Without a query of its own, the old one stays.
+fn Visit.go_to(mut visit: Visit, move path: std.bytes.Bytes, move query: Option<std.bytes.Bytes>) {
+    visit.path = path
+    visit.has_path = true
+    if move query is .Some(new) {
+        visit.query = new
+        visit.has_query = true
+    }
+    visit.is_rewritten = true
+    visit.is_inside = true
+}
+
+/// The path of what was found for the one that was asked for.
+fn Visit.find_at(mut visit: Visit, move path: std.bytes.Bytes) {
+    if path.view_of().eq(visit.path_now()) { return }
+    visit.path = path
+    visit.has_path = true
+}
+
+/// The first header with this name in small letters.
+fn Visit.header(visit: Visit, name: str) -> Option<[u8]> from { visit } {
+    let found = visit.head.find(visit.bytes.view_of(), name, 0)
+    if found is .Some(at) { .Some(visit.head.value(visit.bytes.view_of(), at)) } else { .None }
+}
+
+/// Whether the visitor accepts something whose type is one of these. The words are what follows the last comma, in small letters.
+fn Visit.accepts(visit: Visit, is_it: ([u8]) -> bool) -> bool {
+    let all = visit.bytes.view_of()
+    let from: u64 = 0
+    while visit.head.find(all, "accept", from) is .Some(at) {
+        let list = visit.head.value(all, at)
+        let start: u64 = 0
+        while start <= list.len() {
+            let end = std.bytes.find_byte(list, start, list.len(), ',')
+            let (one, other) = http.trimmed(list, start, std.bytes.find_byte(list, start, end, ';'))
+            if is_it(list[one..other]) { return true }
+            start = end + 1
+        }
+        from = at + 1
+    }
+    false
+}
+
+/// A cookie by its exact name. A browser sends several if they were set for different paths, and the first one counts.
+fn Visit.cookie(visit: Visit, name: str) -> [u8] from { visit } {
+    let all = visit.bytes.view_of()
+    let from: u64 = 0
+    while visit.head.find(all, "cookie", from) is .Some(at) {
+        let line = visit.head.value(all, at)
+        let start: u64 = 0
+        while start < line.len() {
+            let end = std.bytes.find_byte(line, start, line.len(), ';')
+            let (one, other) = http.trimmed(line, start, end)
+            let pair = line[one..other]
+            if pair.len() > name.len() && pair[name.len()] == '=' && std.bytes.starts_with(pair, name) {
+                return pair[name.len() + 1..]
+            }
+            start = end + 1
+        }
+        from = at + 1
+    }
+    b""
+}
+
+/// A field of the query. Its name counts as it is written, but for small and capital letters.
+fn Visit.field(visit: Visit, name: str) -> [u8] from { visit } {
+    let query = visit.query_now()
+    let start: u64 = 0
+    while start < query.len() {
+        let end = std.bytes.find_byte(query, start, query.len(), '&')
+        let equal = std.bytes.find_byte(query, start, end, '=')
+        if http.same(query[start..equal], name) { return if equal < end { query[equal + 1..end] } else { b"" } }
+        start = end + 1
+    }
+    b""
+}

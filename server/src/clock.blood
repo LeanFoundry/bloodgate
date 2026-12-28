@@ -1,0 +1,86 @@
+// Translated from jetgate (Apache-2.0).
+/// What time it is, as answers and logs write it.
+namespace bloodgate
+
+/// Looks at the clocks. `ahead` is what local time was ahead of UTC at the last look, and changes on the hour at most.
+fn look(before: Moment) -> Moment needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let now = Moment { steady: std.sys.Clock.now() / 1_000_000, wall: if wall.ns > 0 { (wall.ns / 1_000_000).to_u64() } else { 0 } }
+    if before.wall > 0 && now.wall / 900_000 == before.wall / 900_000 {
+        now.ahead = before.ahead
+    } else {
+        now.ahead = std.sys.Clock.zone_offset(wall) ?? 0
+    }
+    if before.wall / 1000 == now.wall / 1000 {
+        now.date = before.date
+    } else {
+        let date = std.bytes.of_str(http.date(now.wall / 1000))
+        for at in 0u64..29 { now.date[at] = date[at] }
+    }
+    now
+}
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The year, the month from 0, and the day from 1, of a day since 1970.
+priv fn civil(day: u64) -> (u64, u64, u64) {
+    // Counted from March on, the leap day is the last of the year.
+    let days = day + 719_468
+    let era = days / 146_097
+    let rest = days % 146_097
+    let year = (rest - rest / 1460 + rest / 36_524 - rest / 146_096) / 365
+    rest = rest - (365 * year + year / 4 - year / 100)
+    let month = (5 * rest + 2) / 153
+    let from_january = (month + 2) % 12
+    (year + era * 400 + (if from_january < 2 { 1 } else { 0 }), from_january, rest - (153 * month + 2) / 5 + 1)
+}
+
+fn push_padded(mut out: std.bytes.Bytes, number: u64, width: u64) {
+    let least: u64 = 10
+    for _ in 1..width {
+        if number < least { out.push_byte('0') }
+        least *= 10
+    }
+    out.push_u64(number)
+}
+
+/// Writes local time as logs have it, `26/Dec/2026:17:00:00 +0700`, or as `2026-12-26T17:00:00+07:00`.
+fn push_time(now: Moment, is_iso: bool, mut out: std.bytes.Bytes) {
+    let here = (now.wall / 1000).to_i64() + now.ahead
+    let seconds: u64 = if here > 0 { here.to_u64() } else { 0 }
+    let (year, month, day) = civil(seconds / 86_400)
+    let second = seconds % 86_400
+    let between: u8 = if is_iso { '-' } else { '/' }
+    if is_iso { push_padded(mut out, year, 4) } else { push_padded(mut out, day, 2) }
+    out.push_byte(between)
+    if is_iso { push_padded(mut out, month + 1, 2) } else { out.push_str(MONTHS[month]) }
+    out.push_byte(between)
+    if is_iso { push_padded(mut out, day, 2) } else { push_padded(mut out, year, 4) }
+    out.push_byte(if is_iso { 'T' } else { ':' })
+    push_padded(mut out, second / 3600, 2)
+    out.push_byte(':')
+    push_padded(mut out, second / 60 % 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, second % 60, 2)
+    if !is_iso { out.push_byte(' ') }
+    out.push_byte(if now.ahead < 0 { '-' } else { '+' })
+    let minutes = (if now.ahead < 0 { -now.ahead } else { now.ahead }).to_u64() / 60
+    push_padded(mut out, minutes / 60, 2)
+    if is_iso { out.push_byte(':') }
+    push_padded(mut out, minutes % 60, 2)
+}
+
+/// Writes thousandths of a second as seconds.
+fn push_seconds(thousandths: u64, mut out: std.bytes.Bytes) {
+    out.push_u64(thousandths / 1000)
+    out.push_byte('.')
+    push_padded(mut out, thousandths % 1000, 3)
+}
+
+/// A time as the configuration has it.
+fn said(time: std.time.Duration) -> str {
+    let ms = time.ns / 1_000_000
+    if ms % 1000 != 0 { return "${ms}ms" }
+    if ms % 60_000 != 0 || ms == 60_000 { return "${ms / 1000}s" }
+    "${ms / 60_000}m"
+}

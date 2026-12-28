@@ -1,0 +1,149 @@
+// Translated from jetgate (Apache-2.0).
+/// What people read who get an error instead of a page: what has happened, whether it is their fault, and what to do now. A site with
+/// pages of its own for errors never shows this one. Programs get it in their own form.
+namespace bloodgate
+
+priv const ERROR_PAGE: str = r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<title>{title}</title>
+<style>
+:root{--ink:#16181d;--quiet:#5a6170;--paper:#fff}
+@media(prefers-color-scheme:dark){:root{--ink:#eceef2;--quiet:#9ba2af;--paper:#121417}}
+body{box-sizing:border-box;min-height:100vh;min-height:100svh;margin:0;padding:clamp(24px,6vw,5rem) max(clamp(24px,6vw,5rem),50vw - 36rem);display:grid;grid-template-rows:1fr auto;gap:2rem;background:var(--paper);color:var(--ink);font:1.125rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+main{align-self:center;max-width:36rem}
+h1{margin:0 0 1.25rem;font-size:clamp(1.5rem,1.1rem + 4.5vw,3.5rem);font-weight:650;line-height:1.08;letter-spacing:-.025em;text-wrap:balance}
+p{margin:0;max-width:32rem;text-wrap:pretty}
+a{display:inline-block;margin:1.4rem -.6rem 0;padding:.6rem;color:inherit;font-weight:600;text-underline-offset:.25em}
+a:hover{text-decoration-thickness:.13em}
+footer{color:var(--quiet);font-size:1rem}
+</style>
+<main><h1>{what}</h1><p>{now}</p>{link}</main>
+<footer>Error {number}</footer>
+"#
+priv const HOME: str = r#"<p><a href="/">Go to the home page</a></p>"#
+/// Asks for the same address once more. That sends nothing again, so it is only for those who have sent nothing.
+priv const AGAIN: str = r#"<p><a href="">Try again</a></p>"#
+priv const LATER: str = "This is not your fault. Try again in a few minutes."
+priv const ELSEWHERE: str = "Go back and try again, or go on from the home page."
+priv const REFUSED: str = "The site did not accept what you sent."
+
+/// For somebody who wanted to open a page: what has happened, what to do now, and where a click leads. The browser asks for a name and a
+/// password by itself if the answer `asks` for them.
+priv fn opened(status: u16, asks: bool) -> (str, str, str) {
+    match status {
+        400 => ("The site could not read what your browser sent.", "Check the address for a typing mistake. If it is right, delete the cookies of this site and try again. That may log you out.", AGAIN)
+        401 if asks => ("You have to log in to see this page.", "Try again, and enter your user name and your password.", AGAIN)
+        401 => ("You have to log in to see this page.", "Log in to the site first, then open this page again.", HOME)
+        403 => ("You do not have access to this page.", "A safety check may have stopped you by mistake. If you need this page, tell the people who run the site.", HOME)
+        404 => ("There is no page at this address.", "If you typed or copied the address, check it for mistakes. If you followed a link, it is probably wrong or out of date, and that is not your fault.", HOME)
+        405 => ("This page opens only from a button or a form.", "Go back and use that.", HOME)
+        408 => ("The site waited too long for your device.", "Your connection may be slow at the moment. Wait a little, then try again.", AGAIN)
+        410 => ("This page has been removed.", "It will probably not come back.", HOME)
+        414 => ("This address is too long.", "Start again from the home page.", HOME)
+        429 => ("Too many visits in a short time.", "Wait a few minutes, then try again. If you share your connection with others, it may have been them.", AGAIN)
+        431 => ("Your browser sent more than the site accepts.", "This happens when an address is very long, or when the site has stored many cookies. Start again from the home page. If that fails too, delete the cookies of this site. That may log you out.", HOME)
+        451 => ("This page is not available for legal reasons.", "The people who run the site can tell you more.", HOME)
+        502 => ("The site did not answer.", LATER, AGAIN)
+        503 => ("The site cannot answer right now.", "This is not your fault. It may be very busy or closed for maintenance. Try again in a few minutes.", AGAIN)
+        504 => ("The site took too long to answer.", LATER, AGAIN)
+        _ if status >= 500 => ("Something went wrong on the site.", LATER, AGAIN)
+        _ => ("The site could not do this.", ELSEWHERE, HOME)
+    }
+}
+
+/// The same for somebody who has sent something, such as a form. They want to know first whether it has arrived.
+priv fn sent(status: u16) -> (str, str) {
+    match status {
+        400 => ("The site could not read what you sent.", "Go back and send it again. If that does not help, delete the cookies of this site. That may log you out.")
+        401 => ("You have to log in first.", "What you sent was not accepted. Log in, then send it again.")
+        403 => (REFUSED, "A safety check may have stopped it by mistake. If you think so, tell the people who run the site.")
+        404 | 410 => ("There is no page at this address.", "What you sent was not accepted, and that is not your fault.")
+        405 => ("The site cannot take what you sent.", "This is not your fault. If you need this, tell the people who run the site.")
+        408 => ("The site waited too long for your device.", "What you sent did not arrive in full. Your connection may be slow at the moment. Go back and send it again.")
+        413 => ("What you sent is too large.", "Go back and send something smaller.")
+        429 => ("Too many visits in a short time.", "What you sent was not accepted. Wait a few minutes, then go back and send it again.")
+        431 => ("Your browser sent more than the site accepts.", "What you sent was not accepted. Deleting the cookies of this site usually helps, but it may log you out.")
+        451 => (REFUSED, "The reason is a legal one. The people who run the site can tell you more.")
+        _ if status >= 500 => (opened(status, false).0.clone(), "This is not your fault. What you sent may or may not have arrived. Before you send it again, look for a confirmation, or ask the people who run the site.")
+        _ => (REFUSED, "Go back and check what you filled in. If it is right, tell the people who run the site.")
+    }
+}
+
+/// Writes the text of an error in the form that somebody has asked for, and returns its type.
+fn push_error(visit: Visit, status: u16, mut out: std.bytes.Bytes) -> str {
+    let reason = http.reason(status)
+    // Behind a request that cannot be read there is mostly a browser, with cookies that have become too large.
+    if visit.method().is_empty() || visit.accepts({ kind => http.same(kind, "text/html") }) {
+        push_error_page(visit, status, mut out)
+        return "text/html; charset=utf-8"
+    }
+    if visit.accepts({ kind => is_json(kind) }) {
+        // RFC 9457.
+        out.push_str("{\"title\":\"$reason\",\"status\":$status}\n")
+        return "application/problem+json"
+    }
+    out.push_str("$status")
+    if !reason.is_empty() { out.push_str(" $reason") }
+    out.push_byte('\n')
+    "text/plain; charset=utf-8"
+}
+
+/// Whether a type is one of those that end like this.
+fn is_json(kind: [u8]) -> bool {
+    kind.len() >= 4 && http.same(kind[kind.len() - 4..], "json")
+}
+
+/// Whether the visitor has sent something, and not only asked.
+fn Visit.sends(visit: Visit) -> bool { visit.is_read() && !visit.is_safe() }
+
+priv fn push_error_page(visit: Visit, status: u16, mut out: std.bytes.Bytes) {
+    let what = ""
+    let now = ""
+    let link = HOME
+    if visit.sends() {
+        let words = sent(status)
+        what = words.0.clone()
+        now = words.1.clone()
+    } else {
+        let words = opened(status, std.bytes.find(visit.extra, 0, visit.extra.len(), b"www-authenticate:") < visit.extra.len())
+        what = words.0.clone()
+        now = words.1.clone()
+        link = words.2.clone()
+        // Nobody is sent to where they are.
+        if link == HOME && visit.target().eq(b"/") {
+            link = ""
+            if now == ELSEWHERE {
+                now = "Try again in a few minutes."
+                link = AGAIN
+            }
+        }
+    }
+    let title = std.text.strip_suffix(what, ".") ?? what.clone()
+    push_filled(ERROR_PAGE, [("{title}", title), ("{what}", what), ("{now}", now), ("{link}", link), ("{number}", "$status")], mut out)
+}
+
+/// Writes a page with something else in the place of each of these marks.
+fn push_filled(page: str, marks: [(str, str)], mut out: std.bytes.Bytes) {
+    let all = std.bytes.of_str(page)
+    let from: u64 = 0
+    while from < all.len() {
+        let open = std.bytes.find_byte(all, from, all.len(), '{')
+        out.push_bytes(all[from..open])
+        from = open
+        if open == all.len() { return }
+        for mark in marks {
+            if std.bytes.starts_with(all[open..], mark.0) {
+                out.push_str(mark.1)
+                from = open + mark.0.len()
+                break
+            }
+        }
+        if from == open {
+            out.push_byte('{')
+            from = open + 1
+        }
+    }
+}

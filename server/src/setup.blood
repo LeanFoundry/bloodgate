@@ -1,0 +1,160 @@
+// Translated from jetgate (Apache-2.0).
+/// A configuration with everything that is worth making once and not for each request.
+namespace bloodgate
+
+const VERSION: str = "0.1.0"
+
+struct Setup {
+    config: config.Config
+    /// For each of the settings what is ready.
+    ready: Vec<Ready>
+    /// The types that are known anyway.
+    kinds: Map<str, str>
+    machine: str
+    first: std.crypto.SipKey
+    second: std.crypto.SipKey
+    /// For each block whether names that begin with a dot are shown, because it is named for one.
+    shows_hidden: Vec<bool>
+}
+
+/// A header line whose value is known only when the answer is.
+struct Later {
+    name: str
+    text: config.Text
+    always: bool
+}
+
+/// A header that answers lose, because the configuration says something else.
+struct Dropped {
+    /// In small letters.
+    name: str
+    /// Only with this value.
+    value: Option<str>
+    /// Also in answers that are errors.
+    always: bool
+}
+
+/// What is the same for every answer of a block.
+struct Ready {
+    /// Lines for every answer, and those that only good ones get.
+    every: std.bytes.Bytes = std.bytes.Bytes.new()
+    good: std.bytes.Bytes = std.bytes.Bytes.new()
+    later: Vec<Later> = []
+    dropped: Vec<Dropped> = []
+    /// Whether the lines above say already that an answer depends on `Accept-Encoding`: for errors, and for good answers.
+    tells_vary: bool = false
+    tells_vary_if_good: bool = false
+    /// Endings in the configuration, and their types.
+    kinds: Map<str, str> = Map.new()
+    /// Somebody asks for lines of the answer, or of the application's, once it is there.
+    wants_answer: bool = false
+    wants_reply: bool = false
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// Whether something in a text is one of these values. Tables are looked into, but not in circles.
+priv fn has_value(config: config.Config, text: config.Text, depth: u64, is_it: fn(config.Value) -> bool) -> bool {
+    for piece in text.pieces {
+        if piece is .Value(value) {
+            if is_it(value) { return true }
+            if value is .Map(number) && depth > 0 {
+                let map: view config.ValueMap = config.maps[number]
+                if has_value(config, map.from, depth - 1, is_it) || has_value(config, map.other, depth - 1, is_it) { return true }
+                for one in map.values {
+                    if has_value(config, one, depth - 1, is_it) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn Ready.new(config: config.Config, settings: config.Settings) -> Ready {
+    let ready = Ready {}
+    for line in settings.headers {
+        let name = line.name.ascii_lower_str()
+        let is_vary = name == "vary"
+        match line.change {
+            .Remove => {
+                ready.dropped.push(Dropped { name, value: .None, always: line.always })
+                if is_vary {
+                    ready.tells_vary_if_good = true
+                    if line.always { ready.tells_vary = true }
+                }
+            }
+            .Set(text) | .Add(text) => {
+                let fixed = text.as_fixed()
+                if line.change is .Set(_) {
+                    ready.dropped.push(Dropped { name, value: .None, always: line.always })
+                } else if fixed is .Some(value) {
+                    ready.dropped.push(Dropped { name, value: .Some(value.clone()), always: line.always })
+                }
+                if fixed is .Some(value) {
+                    if line.always { push_line(mut ready.every, line.name, value) } else { push_line(mut ready.good, line.name, value) }
+                    let list = std.bytes.of_str(value)
+                    if is_vary && (http.has_word(list, "*") || http.has_word(list, "accept-encoding")) {
+                        ready.tells_vary_if_good = true
+                        if line.always { ready.tells_vary = true }
+                    }
+                } else {
+                    ready.later.push(Later { name: line.name.clone(), text: text.clone(), always: line.always })
+                }
+            }
+        }
+    }
+    if settings.expires.is_some() {
+        ready.dropped.push(Dropped { name: "expires", value: .None, always: false })
+        ready.dropped.push(Dropped { name: "cache-control", value: .None, always: false })
+    }
+    for name in settings.hidden {
+        let small = name.ascii_lower_str()
+        if small == "vary" {
+            ready.tells_vary = true
+            ready.tells_vary_if_good = true
+        }
+        ready.dropped.push(Dropped { name: small, value: .None, always: true })
+    }
+    for one in settings.types { ready.kinds.insert(one.0.clone(), one.1.clone()) }
+    let is_answer: fn(config.Value) -> bool = { value: config.Value => value is .Answer(_) }
+    let is_reply: fn(config.Value) -> bool = { value: config.Value => value is .AppHeader(_) }
+    for line in ready.later {
+        if has_value(config, line.text, 4, is_answer) { ready.wants_answer = true }
+        if has_value(config, line.text, 4, is_reply) { ready.wants_reply = true }
+    }
+    for log in settings.logs {
+        let format: view config.Text = config.formats[config.logs[log.0].format].1
+        if has_value(config, format, 4, is_answer) { ready.wants_answer = true }
+        if has_value(config, format, 4, is_reply) { ready.wants_reply = true }
+    }
+    ready
+}
+
+/// Whether an answer loses this header, whose name is written in small letters.
+fn Ready.drops(ready: Ready, name: str, is_good: bool) -> bool {
+    for one in ready.dropped {
+        if one.value.is_none() && (one.always || is_good) && one.name == name { return true }
+    }
+    false
+}
+
+fn Setup.new(move model: config.Config, machine: str) -> Setup needs { std.sys.Random } fails { std.os.Errno } {
+    let ready: Vec<Ready> = []
+    for settings in model.settings { ready.push(Ready.new(model, settings)) }
+    let shows_hidden: Vec<bool> = []
+    for area in model.areas { shows_hidden.push(area.title.contains("/.") || area.title.contains("/\\.")) }
+    Setup {
+        ready
+        kinds: config.known_types()
+        machine: machine.clone()
+        first: std.crypto.SipKey.random()?
+        second: std.crypto.SipKey.random()?
+        shows_hidden
+        config: model
+    }
+}
