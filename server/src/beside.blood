@@ -1,0 +1,409 @@
+// Translated from jetgate (Apache-2.0).
+/// Requests of the server's own that go out beside that of a visitor: the question whether it may pass, and copies of it.
+namespace bloodgate
+
+/// So much of an answer waits until it is clear who gets it.
+priv const MOST_ASIDE: u64 = 1_048_576
+/// So many copies may be on their way in each worker, with so many bytes. A second application that is slow must not take up the memory.
+priv const MOST_COPIES: u64 = 1000
+const MOST_COPIED: u64 = 67_108_864
+/// The head of a request that goes out beside another one has to be shorter.
+priv const LONGEST: u64 = 64_000
+
+/// What is said about a body.
+priv const ABOUT_BODIES: [str; 3] = ["content-length", "transfer-encoding", "expect"]
+/// Whether the visitor has something already does not matter to somebody who is asked.
+priv const CONDITIONS: [str; 6] = ["range", "if-range", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since"]
+/// In these, somebody who is asked learns what the visitor wants. Nobody else may say so.
+priv const ABOUT_REQUESTS: [str; 4] = ["x-forwarded-method", "x-forwarded-uri", "x-original-method", "x-original-url"]
+
+/// Why a request is there that no visitor has sent.
+@derive(Copy)
+enum Side {
+    /// A visitor has sent it.
+    No,
+    /// It asks whether the request of this job may pass.
+    Asks(u64),
+    /// It is a copy, whose body has so many bytes.
+    Copies(u64),
+}
+
+priv fn is_one_of(names: [str], name: [u8]) -> bool {
+    for one in names { if http.same(name, one) { return true } }
+    false
+}
+
+/// The head of a request like that of the visitor, without what is said about its body. A question has more to say.
+priv fn Visit.like(mut visit: Visit, setup: Setup, is_question: bool) -> std.bytes.Bytes needs { std.sys.Fs, sys.Linux } {
+    let head = std.bytes.Bytes.new()
+    if is_question { head.push_str("GET") } else { head.push_bytes(visit.method()) }
+    head.push_byte(' ')
+    head.push_bytes(visit.target())
+    head.push_str(if visit.head.is_http11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" })
+    let all = visit.bytes.view_of()
+    for number in 0..visit.head.fields.len() {
+        let field = visit.head.fields[number]
+        let name = visit.head.name(all, number)
+        if field.ends || field.gone || is_one_of(ABOUT_BODIES, name) { continue }
+        if is_question && (is_one_of(CONDITIONS, name) || is_one_of(ABOUT_REQUESTS, name)) { continue }
+        push_kept(all, field, mut head)
+    }
+    if is_question {
+        let url = std.bytes.Bytes.new()
+        visit.value(setup, .Plain(.Scheme), mut url)
+        url.push_str("://")
+        url.push_bytes(visit.header("host") ?? b"")
+        url.push_bytes(visit.target())
+        push_field(ABOUT_REQUESTS[0], visit.method(), mut head)
+        push_field(ABOUT_REQUESTS[1], visit.target(), mut head)
+        push_field(ABOUT_REQUESTS[2], visit.method(), mut head)
+        push_field(ABOUT_REQUESTS[3], url.view_of(), mut head)
+    }
+    head.push_str("\r\n")
+    head
+}
+
+/// Makes this the request that goes out beside another one, with this head. False if the head is too long.
+priv fn Visit.carry_on(mut visit: Visit, from: Visit, head: [u8]) -> bool {
+    visit.start(from.came, from.began)
+    visit.now = from.now
+    visit.is_beside = true
+    visit.is_inside = true
+    if head.len() >= LONGEST { return false }
+    visit.head.read_request(head)
+    if !(visit.head.state is .Whole) || !visit.take_head(head) { return false }
+    visit.site = from.site
+    visit.area = from.area
+    visit.site_case = from.site_case
+    visit.client = from.client
+    visit.client_port = from.client_port
+    visit.believed = from.believed
+    visit.slots = from.slots.clone()
+    visit.user = from.user.clone()
+    visit.id_high = from.id_high
+    visit.id_low = from.id_low
+    visit.path = from.path.clone()
+    visit.has_path = from.has_path
+    visit.query = from.query.clone()
+    visit.has_query = from.has_query
+    visit.is_rewritten = from.is_rewritten
+    visit.is_final = from.is_final
+    true
+}
+
+/// Finds out who answers such a request. `path` is that of the site, if it goes to one. Without a query of its own, the old one stays.
+priv fn whom(setup: Setup, mut desk: Desk, mut visit: Visit, who: config.Beside, move path: std.bytes.Bytes, move query: Option<std.bytes.Bytes>) -> Next needs { std.sys.Fs, sys.Linux } {
+    match who {
+        .Path(_) => {
+            visit.go_to(path, move query)
+            go(setup, mut desk, mut visit)
+        }
+        .App(area) => {
+            visit.area = area
+            if setup.answer_of(area, false) is .App(_) { .Forward { area, is_other: false } } else { .Refuse(404) }
+        }
+    }
+}
+
+/// The path or the address as it was written.
+priv fn Visit.name_of(mut visit: Visit, setup: Setup, who: config.Beside) -> str needs { std.sys.Fs, sys.Linux } {
+    match who {
+        .Path(path) => visit.filled(setup, path).into_str_lossy()
+        .App(area) => {
+            match setup.answer_of(area, false) {
+                .App(app) => {
+                    match app.to {
+                        .Group(number) => setup.config.groups[number].name.clone()
+                        .Text(text) => visit.filled(setup, text).into_str_lossy()
+                    }
+                }
+                _ => ""
+            }
+        }
+    }
+}
+
+/// Whether a text says the same for all of a request, also when its path has changed on the way.
+priv fn is_steady(text: config.Text) -> bool {
+    for piece in text.pieces {
+        let .Value(value) = piece else { continue }
+        let is_same = match value {
+            .Header(_) | .Cookie(_) => true
+            .Plain(plain) => match plain {
+                .Client | .Peer | .ForwardedFor | .FrontAddress | .FrontPort | .Host | .Uri | .Method | .Scheme | .Protocol | .Id | .Site => true
+                _ => false
+            }
+            _ => false
+        }
+        if !is_same { return false }
+    }
+    true
+}
+
+/// Whether it is the same question, so that the answer is known. A request that goes from one block to another is asked about once then.
+priv fn is_same_question(setup: Setup, one: config.Ask, other: config.Ask) -> bool {
+    if one.sets != other.sets { return false }
+    match one.who {
+        .Path(path) => is_steady(path) && one.who == other.who
+        .App(area) => {
+            let .App(other_area) = other.who else { return false }
+            let .App(app) = setup.answer_of(area, false) else { return false }
+            let .App(other_app) = setup.answer_of(other_area, false) else { return false }
+            let .Some(.Whole(path)) = app.path else { return false }
+            if !is_steady(path) || app.to is .Text(to) && !is_steady(to) { return false }
+            let headers: view Vec<config.AppHeader> = setup.settings_of(area).app_headers
+            for line in headers {
+                match line.change {
+                    .Set(text) | .Add(text) => { if !is_steady(text) { return false } }
+                    .Remove => ()
+                }
+            }
+            app.to == other_app.to && app.path == other_app.path && headers == setup.settings_of(other_area).app_headers
+        }
+    }
+}
+
+/// Whether somebody has agreed already to what these settings ask.
+fn Visit.is_agreed(visit: Visit, setup: Setup, number: u64) -> bool {
+    let .Some(before) = visit.agreed else { return false }
+    if before == number { return true }
+    let one: view config.Settings = setup.config.settings[before]
+    let other: view config.Settings = setup.config.settings[number]
+    if one.ask is .Some(ask) && other.ask is .Some(other_ask) { is_same_question(setup, ask, other_ask) } else { false }
+}
+
+/// Copies the lines with this name out of the head of an answer.
+priv fn keep_named(head: [u8], name: str, mut into: std.bytes.Bytes) {
+    let start = std.bytes.find_byte(head, 0, head.len(), '\n') + 1
+    while start < head.len() {
+        let end = std.bytes.find_byte(head, start, head.len(), '\n')
+        let colon = std.bytes.find_byte(head, start, end, ':')
+        if colon < end && end < head.len() && http.same(head[start..colon], name) { into.push_bytes(head[start..end + 1]) }
+        start = end + 1
+    }
+}
+
+/// The head of an answer with another length.
+priv fn with_length(head: [u8], length: u64) -> std.bytes.Bytes {
+    let new = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < head.len() {
+        let end = std.bytes.find_byte(head, start, head.len(), '\n')
+        let colon = std.bytes.find_byte(head, start, end, ':')
+        let is_length = colon < end && http.same(head[start..colon], "content-length")
+        if end < head.len() && !is_length { new.push_bytes(head[start..end + 1]) }
+        start = end + 1
+    }
+    new.push_str("content-length: $length\r\n")
+    new
+}
+
+/// Sends a request out beside that of `j`. False if it is too long.
+priv fn Worker.send_beside(mut w: Worker, j: u64, side: Side, who: config.Beside, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let is_question = side is .Asks(_)
+    let head = w.jobs[j].visit.like(w.setup, is_question)
+    let path = std.bytes.Bytes.new()
+    // What the visitor has asked for stands elsewhere in a question, so the old query is of no use there.
+    let query: Option<std.bytes.Bytes> = if is_question { .Some(std.bytes.Bytes.new()) } else { .None }
+    if who is .Path(text) {
+        let (to, asked) = w.jobs[j].visit.way(w.setup, text, false, false)
+        path.push_bytes(to.view_of())
+        if asked is .Some(asked) { query = .Some(asked.clone()) }
+    }
+    let own = w.new_job()
+    let visit = Visit {}
+    std.mem.swap(mut visit, mut w.jobs[own].visit)
+    let is_fine = visit.carry_on(w.jobs[j].visit, head.view_of())
+    std.mem.swap(mut visit, mut w.jobs[own].visit)
+    w.jobs[own].side = side
+    if side is .Copies(bytes) {
+        w.copies += 1
+        w.copied += bytes
+        if bytes > 0 {
+            w.jobs[own].visit.head.body = .Length(bytes)
+            w.jobs[own].held = w.jobs[j].held.clone()
+            w.jobs[own].filed = w.jobs[j].filed
+            if w.jobs[j].file >= 0 { w.jobs[own].file = sys.Linux.again(w.jobs[j].file) ?? -1 }
+            if w.jobs[j].file >= 0 && w.jobs[own].file < 0 { is_fine = false }
+        }
+    }
+    if !is_fine {
+        w.free_job(own)
+        return false
+    }
+    if is_question { w.jobs[j].question = own }
+    let next = whom(w.setup, mut w.desk, mut w.jobs[own].visit, who, path, move query)
+    w.settle(own, move next, mut s)
+    true
+}
+
+/// Asks whether a request may pass.
+fn Worker.ask_about(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let number = w.setup.config.areas[w.jobs[j].visit.area].settings
+    let who: Option<config.Beside> = .None
+    if w.setup.config.settings[number].ask is .Some(ask) { who = .Some(ask.who.clone()) }
+    let .Some(who) = who else { return }
+    if !w.send_beside(j, .Asks(j), who, mut s) { w.settle(j, .Refuse(431), mut s) }
+}
+
+/// A request beside another one has something else for an answer than what an application says.
+fn Worker.settle_beside(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    w.jobs[j].visit.now = w.now
+    w.jobs[j].visit.starts_at = 0
+    let head = std.bytes.Bytes.new()
+    match move give(w.setup, mut w.desk, mut w.jobs[j].visit, move next, mut head) {
+        .Forward { area, is_other } => {
+            w.jobs[j].area = area
+            w.jobs[j].is_other = is_other
+            w.jobs[j].tried = 0
+            w.jobs[j].tries = 0
+            w.jobs[j].is_again = false
+            w.jobs[j].request.clear()
+            w.ask(j, mut s)
+        }
+        .Text(text) => {
+            w.jobs[j].aside_head = head
+            w.jobs[j].aside = text
+            w.is_over_beside(j, "", mut s)
+        }
+        .Part { .. } => {
+            w.jobs[j].aside_head = head
+            w.is_over_beside(j, "", mut s)
+        }
+        _ => { w.is_over_beside(j, "nobody has answered", mut s) }
+    }
+}
+
+/// Keeps a part of an answer until it is clear who gets it. False if it is too much.
+fn Job.keep_aside(mut job: Job, a: [u8], b: [u8]) -> bool {
+    // With a yes, nobody reads what else was said. The same for a copy.
+    if !(job.side is .Asks(_)) || job.visit.status >= 200 && job.visit.status < 300 { return true }
+    if job.aside.len() + a.len() + b.len() > MOST_ASIDE { return false }
+    job.aside.push_bytes(a)
+    job.aside.push_bytes(b)
+    true
+}
+
+/// A request beside another one has come to its end. `why` says what was wrong, unless somebody has said that already or all is well.
+fn Worker.is_over_beside(mut w: Worker, own: u64, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let .Asks(j) = w.jobs[own].side else {
+        w.free_job(own)
+        return
+    }
+    let status: u16 = if why == "" && !w.jobs[own].is_cut { w.jobs[own].visit.status } else { 502 }
+    let is_whole = why == "" && !w.jobs[own].is_cut
+    let head = std.mem.take(mut w.jobs[own].aside_head)
+    let body = std.mem.take(mut w.jobs[own].aside)
+    // If nobody has answered, the log says why already.
+    let is_answer = !w.jobs[own].is_cut && (w.jobs[own].visit.reply.status != 0 || w.jobs[own].visit.reply.address == "")
+    let slots: Vec<Slot> = []
+    std.mem.swap(mut slots, mut w.jobs[own].visit.slots)
+    std.mem.swap(mut slots, mut w.jobs[j].visit.slots)
+    w.jobs[j].question = NONE
+    w.jobs[j].visit.now = w.now
+    let number = w.setup.config.areas[w.jobs[j].visit.area].settings
+    let settings: view config.Settings = w.setup.config.settings[number]
+    let .Some(ask) = settings.ask else { return }
+    for one in ask.sets {
+        let text = w.jobs[own].visit.filled(w.setup, one.1)
+        w.jobs[j].visit.set(w.setup, one.0, text.into_vec(), false)
+    }
+    w.uncount(own)
+    w.drop_up(w.jobs[own].up)
+    w.free_job(own)
+    let is_yes = status >= 200 && status < 300
+    // If the site has a page of its own for this, as a login has, the visitor gets that one.
+    let is_said = is_whole && !is_yes && !has_page(settings, status) && (status < 400 || !body.is_empty())
+    // It may want to know the visitor again, or for longer.
+    if !is_said { keep_named(head.view_of(), "set-cookie", mut w.jobs[j].visit.cookies) }
+    if is_yes {
+        w.jobs[j].visit.agreed = .Some(number)
+        let next = come_in(w.setup, mut w.desk, mut w.jobs[j].visit)
+        w.settle(j, move next, mut s)
+        return
+    }
+    if status >= 400 && status != 401 && status != 403 && is_answer {
+        let name = w.jobs[j].visit.name_of(w.setup, ask.who)
+        let what = if why == "" { "it answered with $status. A yes is 200 to 299, and a no is 401 or 403" } else { why.clone() }
+        w.desk.said.say(w.setup, w.jobs[j].visit, "$name: asked whether a request may pass, $what")
+    }
+    if !is_said {
+        // The visitor learns how to show who it is.
+        keep_named(head.view_of(), "www-authenticate", mut w.jobs[j].visit.extra)
+        w.settle(j, .Refuse(status), mut s)
+        return
+    }
+    w.settle(j, .Pass(status, with_length(head.view_of(), body.len()), body), mut s)
+}
+
+/// Nobody needs the answer any more.
+fn Worker.forget_question(mut w: Worker, j: u64) needs { std.sys.Net, sys.Linux } {
+    let own = w.jobs[j].question
+    if own == NONE { return }
+    w.jobs[j].question = NONE
+    w.uncount(own)
+    w.drop_up(w.jobs[own].up)
+    w.free_job(own)
+}
+
+/// Sends copies of a request first, and goes on with it then. Its body has to be here for that.
+fn Worker.copy_first(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let area = w.jobs[j].visit.area
+    let wants_body = false
+    for copy in w.setup.settings_of(area).copies { if copy.with_body { wants_body = true } }
+    let is_small = match w.jobs[j].visit.head.body {
+        .Length(length) => length > 0 && length <= MOST_COPIED
+        _ => true
+    }
+    if !w.jobs[j].is_fresh || !wants_body || !is_small || w.jobs[j].visit.gets {
+        w.send_copies(j, mut s)
+        w.settle(j, move next, mut s)
+        return
+    }
+    let i = w.jobs[j].client
+    w.jobs[j].next = .Some(next)
+    w.jobs[j].is_fresh = false
+    s.rx.clear()
+    s.rx.push_bytes(w.clients[i].rx.view_of())
+    w.clients[i].rx = std.bytes.Bytes.new()
+    w.take_on(j, area, false, mut s, 0)
+}
+
+/// The body is here, or it is too large. Sends the copies, and goes on.
+fn Worker.copy_now(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let next: Option<Next> = .None
+    std.mem.swap(mut next, mut w.jobs[j].next)
+    let .Some(then) = move next else { return }
+    w.send_copies(j, mut s)
+    // Nobody has had anything of the body yet, so the next one gets all of it.
+    w.jobs[j].is_untouched = true
+    if then is .File(_) {
+        // The files may have been looked through since.
+        w.settle(j, found_again(w.setup, mut w.desk, mut w.jobs[j].visit), mut s)
+    } else {
+        w.settle(j, move then, mut s)
+    }
+}
+
+/// Sends copies of a request to all who want one. Nobody waits for them.
+priv fn Worker.send_copies(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+    let copies = w.setup.settings_of(w.jobs[j].visit.area).copies.clone()
+    let has_body = !w.jobs[j].visit.gets && w.jobs[j].visit.head.body != .Length(0)
+    let is_here = has_body && !w.jobs[j].is_fresh && w.jobs[j].is_whole && w.jobs[j].is_in
+    w.jobs[j].visit.now = w.now
+    for copy in copies {
+        let bytes = if copy.with_body && is_here { w.jobs[j].held.len() + w.jobs[j].filed } else { 0 }
+        let why = ""
+        if copy.with_body && has_body && !is_here {
+            why = "its body is larger than 64 MB. To send copies without bodies, write: without body"
+        } else if w.copies >= MOST_COPIES || w.copied + bytes > MOST_COPIED {
+            why = "too many others are still on their way, so the second application does not keep up"
+        } else if !w.send_beside(j, .Copies(bytes), copy.who, mut s) {
+            why = "its head is too long"
+        }
+        if why != "" {
+            let name = w.jobs[j].visit.name_of(w.setup, copy.who)
+            w.desk.said.say(w.setup, w.jobs[j].visit, "$name: a copy for it was left out: $why")
+        }
+    }
+}

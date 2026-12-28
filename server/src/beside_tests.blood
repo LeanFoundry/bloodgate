@@ -1,0 +1,173 @@
+/// Requests of the server's own that go out beside those of visitors.
+namespace bloodgate
+
+/// Says what the header `X-Key` of a request stands for.
+priv fn gate(request: str) -> str {
+    let after = request.ascii_lower_str().split("x-key: ")
+    let key = if after.len() > 1 { after[1].split("\r\n")[0].clone() } else { "" }
+    match key {
+        "yes" => "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nX-Name: alice\r\nSet-Cookie: fresh=1\r\nSet-Cookie: other=2\r\n\r\nCome in"
+        "nameless" => "HTTP/1.1 204 No Content\r\n\r\n"
+        "login" => "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: https://login.test/\r\nSet-Cookie: back=a\r\n\r\n"
+        "basic" => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nWWW-Authenticate: Basic realm=\"House\"\r\nSet-Cookie: seen=1\r\n\r\n"
+        "no" => "HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\nContent-Type: text/x-no\r\n\r\n7\r\nGo away\r\n0\r\n\r\n"
+        "large" => "HTTP/1.1 403 Forbidden\r\n\r\n${"0123456789".repeat(110_000)}"
+        "broken" => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+        "cut" => "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\nhalf"
+        _ => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nWho?"
+    }
+}
+
+/// Plays somebody who hears one request with each connection, writes it into a file, and answers.
+priv fn listen_at(path: str, notes: str, is_gate: bool) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { .. } => { return } }
+    let count: u64 = 0
+    while (try std.sys.Unix.accept(door)) is .Ok(connection) {
+        let all = std.bytes.Bytes.new()
+        while !is_all(std.text.from_utf8_lossy(all.view_of().to_vec())) {
+            if (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) == 0 { break }
+        }
+        let request = std.text.from_utf8_lossy(all.into_vec())
+        count += 1
+        std.sys.write_text("$notes.$count.new", request) ?? ()
+        std.sys.Fs.rename("$notes.$count.new", "$notes.$count") ?? ()
+        // Copies are never answered, so whoever waits for one would wait forever.
+        if is_gate {
+            std.sys.Net.send(connection, std.bytes.of_str(gate(request))) ?? ()
+            std.sys.Net.close_quiet(move connection)
+        } else {
+            let _ = std.os.into_raw(move connection)
+        }
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// The request with this number that somebody has heard.
+priv fn heard(notes: str, number: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        let text: Option<str> = try std.sys.Fs.read_text("$notes.$number")
+        if text is .Some(text) { return text.clone() }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    "nothing came"
+}
+
+priv fn start(place: str, lines: str) -> Vec<i32> needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(place) ?? ()
+    std.sys.Fs.make_dir_all(place) ?? ()
+    std.sys.write_text("$place/a.conf", "workers 1\nuser root\nhttp://a.test {\n listen unix:$place/door\n$lines}\n") ?? ()
+    let all: Vec<i32> = []
+    for role in 0..4 {
+        let process = sys.Linux.fork() ?? -1
+        if process == 0 {
+            match role {
+                0 => { play("$place/app") }
+                1 => { listen_at("$place/gate", "$place/asked", true) }
+                2 => { listen_at("$place/second", "$place/copy", false) }
+                _ => { let _ = keep("$place/a.conf") }
+            }
+            let _ = sys.Linux.leave(0)
+        }
+        all.push(process)
+    }
+    all
+}
+
+priv fn stop(processes: [i32]) needs { sys.Linux } { for one in processes { if one > 0 { let _ = sys.Linux.kill(one, sys.KILL) ?? 0 } } }
+
+test "a request passes after a yes, and otherwise the visitor hears what was said" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-ask"
+        let door = "$place/door"
+        let lines = " ask unix:$place/gate:/verify { pass X-Name; set {who} {app.header.x-name} }\n app unix:$place/app\n /open/* ask off\n /away/* ask unix:$place/nobody:/verify\n /said respond 200 said\n /who/* app-header X-Who {who}\n /own/* errors 401 https://login.test/?rd={uri}\n /any/* { need any; allow 127.0.0.2; deny all }\n"
+        let all = start(place, lines)
+        defer { stop(all) }
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let is_there = comes(door, "${asks("GET /open/x")}\r\n", "200 OK")
+        expect(is_there.ends_with("ok"), "it is there: $is_there")?
+
+        // What the visitor says about itself goes neither to the one who is asked nor to the application.
+        let yes = talk(door, "${asks("GET /head?a=b")}X-Key: yes\r\nX-Name: mallory\r\nX-Forwarded-Uri: /open/x\r\nIf-None-Match: \"x\"\r\n\r\n")
+        expect(yes.starts_with("HTTP/1.1 200 ") && yes.contains("Set-Cookie: fresh=1\r\nSet-Cookie: other=2\r\n"), "a yes: $yes")?
+        let known = body_of(yes)
+        expect(known.contains("X-Name: alice\r\n") && !known.contains("mallory"), "the application knows who it is: $known")?
+        let question = heard("$place/asked", 1)
+        expect(question.starts_with("GET /verify HTTP/1.1\r\n") && question.contains("x-original-url: http://a.test/head?a=b\r\n") && question.contains("x-forwarded-uri: /head?a=b\r\n"), "the question: $question")?
+        expect(!question.contains("mallory") && !question.contains("/open/x") && !question.contains("If-None-Match"), "what is left out: $question")?
+        // The same in blocks that know nothing of a header which says so elsewhere.
+        let who = body_of(talk(door, "${asks("GET /who/head")}X-Key: yes\r\nX-Who: mallory\r\n\r\n"))
+        expect(who.contains("X-Who: alice\r\n") && !who.contains("mallory"), "a header of its own: $who")?
+        let open = body_of(talk(door, "${asks("GET /open/head")}X-Who: mallory\r\n\r\n"))
+        expect(open.contains("GET ") && !open.contains("mallory"), "without a question: $open")?
+        // A body waits until it may pass, and the question has none.
+        let form = talk(door, "${asks("$FORM /head")}X-Key: nameless\r\nContent-Length: 6\r\n\r\na body")
+        let sent = body_of(form)
+        expect(sent.starts_with("$FORM /head ") && sent.ascii_lower_str().contains("content-length: 6\r\n"), "a form: $form")?
+        let asked = heard("$place/asked", 3)
+        expect(asked.starts_with("GET /verify ") && asked.contains("x-original-method: $FORM\r\n") && !asked.ascii_lower_str().contains("content-length"), "about a form: $asked")?
+
+        let login = talk(door, "${asks("GET /x")}X-Key: login\r\n\r\n")
+        expect(login.starts_with("HTTP/1.1 302 ") && login.contains("Location: https://login.test/\r\n") && login.contains("Set-Cookie: back=a\r\n"), "to a login: $login")?
+        let no = talk(door, "${asks("GET /x")}X-Key: no\r\n\r\n")
+        expect(no.starts_with("HTTP/1.1 403 ") && no.contains("Content-Type: text/x-no\r\n") && no.contains("content-length: 7\r\n") && no.ends_with("\r\n\r\nGo away"), "a no: $no")?
+        let basic = talk(door, "${asks("GET /x")}X-Key: basic\r\n\r\n")
+        expect(basic.starts_with("HTTP/1.1 401 ") && basic.contains("WWW-Authenticate: Basic realm=\"House\"\r\n") && basic.split("seen=1").len() == 2, "a password: $basic")?
+        let nobody = talk(door, "${asks("GET /said")}\r\n")
+        expect(nobody.starts_with("HTTP/1.1 401 ") && nobody.ends_with("\r\n\r\nWho?"), "without a key: $nobody")?
+        let own = talk(door, "${asks("GET /own/c?d=1")}\r\n")
+        expect(own.starts_with("HTTP/1.1 302 ") && own.contains("location: https://login.test/?rd=/own/c?d=1\r\n"), "a page of the site: $own")?
+
+        // Whoever cannot say yes says no.
+        let codes = ""
+        for key in ["large", "broken", "cut", "yes"] { codes.push(statuses(door, 1, "GET /x", "X-Key: $key\r\n")) }
+        expect(codes == "502 500 502 200 ", "no answer that counts: $codes")?
+        let away = statuses(door, 1, "GET /away/x", "X-Key: yes\r\n")
+        expect(away == "502 ", "nobody is there: $away")?
+        let any = "${statuses(door, 1, "GET /any/x", "X-Key: yes\r\n")}${statuses(door, 1, "GET /any/x", "")}"
+        expect(any == "200 401 ", "the address or a yes: $any")?
+        // A visitor who leaves takes the question along, and the next ones are answered.
+        let gone = std.sys.Unix.connect(door)?
+        std.sys.Net.send(gone, std.bytes.of_str("${asks("GET /x")}X-Key: yes\r\n\r\n")) ?? ()
+        std.sys.Net.close_quiet(move gone)
+        let after = statuses(door, 3, "GET /x", "X-Key: yes\r\n")
+        expect(after == "200 200 200 ", "after somebody has left: $after")?
+    }
+}
+
+test "a second application gets copies, and nobody waits for it" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-copy"
+        let door = "$place/door"
+        let lines = " copy unix:$place/second\n app unix:$place/app\n /none/* copy off\n /said respond 200 said\n /closed/* deny all\n /short/* { copy off; copy unix:$place/second without body }\n /other/* { copy off; copy /new/place }\n /new/* { internal; app unix:$place/second:/moved/ }\n"
+        let all = start(place, lines)
+        defer { stop(all) }
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let is_there = comes(door, "${asks("GET /none/x")}\r\n", "200 OK")
+        expect(is_there.ends_with("ok"), "it is there: $is_there")?
+
+        let form = talk(door, "${asks("$FORM /head?a=b")}X-Own: 1\r\nContent-Length: 6\r\n\r\na body")
+        expect(form.starts_with("HTTP/1.1 200 ") && form.contains("X-Own: 1\r\n"), "the first one answers: $form")?
+        let copy = heard("$place/copy", 1)
+        expect(copy.starts_with("$FORM /head?a=b HTTP/1.1\r\n") && copy.contains("X-Own: 1\r\n") && copy.contains("content-length: 6\r\n") && copy.ends_with("\r\n\r\na body"), "the copy: $copy")?
+
+        // Nobody has said how long this one is, and it does not fit into the memory.
+        let body = "0123456789".repeat(200_000)
+        let chunks = talk(door, "${asks("$FORM /x")}Transfer-Encoding: chunked\r\n\r\n1e8480\r\n$body\r\n0\r\n\r\n")
+        expect(chunks.starts_with("HTTP/1.1 200 "), "in chunks: $chunks")?
+        let large = heard("$place/copy", 2)
+        expect(large.ends_with("\r\n\r\n$body"), "the copy of a large one has ${large.len()} bytes")?
+
+        let short = talk(door, "${asks("$FORM /short/x")}Content-Length: 6\r\n\r\na body")
+        let bare = heard("$place/copy", 3)
+        expect(short.ends_with("ok") && bare.starts_with("$FORM /short/x ") && !bare.contains("a body"), "without a body: $bare")?
+        let other = talk(door, "${asks("GET /other/x?a=b")}\r\n")
+        let moved = heard("$place/copy", 4)
+        expect(other.ends_with("ok") && moved.starts_with("GET /moved/place?a=b "), "to a path of the site: $moved")?
+
+        let codes = ""
+        for path in ["/none/x", "/said", "/closed/x", "/new/place", "/last"] { codes.push(statuses(door, 1, "GET $path", "")) }
+        expect(codes == "200 200 403 404 200 ", "those without a copy: $codes")?
+        let last = heard("$place/copy", 5)
+        expect(last.starts_with("GET /last "), "only this one has a copy: $last")?
+    }
+}

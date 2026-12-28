@@ -148,6 +148,9 @@ struct Worker {
     ups_of: Upstream
     lookup: Lookup = Lookup {}
     checks: Vec<Check> = []
+    /// Copies of requests that are on their way, and the bytes of their bodies.
+    copies: u64 = 0
+    copied: u64 = 0
     jobs: Vec<Job> = []
     free_jobs: Vec<u64> = []
     ups: Vec<Up> = []
@@ -446,7 +449,7 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         is_open = true
         w.clients[i].is_partial = false
         w.clients[i].limits = limits_of(w.setup.settings_of(s.visit.area).times)
-        if given is .Forward { .. } || given is .Hold(_) {
+        if given is .Forward { .. } || given is .Hold(_) || given is .First(_) {
             at += s.visit.head.used
             s.out.truncate(s.visit.starts_at)
             if !w.pass(i, s.out.view_of(), b"") {

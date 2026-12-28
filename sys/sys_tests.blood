@@ -130,7 +130,11 @@ test "a file without a name holds what is written into it" {
         let got: [u8; 10] = [0; 10]
         assert Linux.read_at(file, mut got, 0)? == 10 && got.eq(b"helloworld")
         assert std.sys.Fs.list(folder)?.is_empty()
+        // It is there as long as one descriptor is.
+        let other = Linux.again(file)?
         let _ = Linux.close(file)
+        assert Linux.read_at(other, mut got, 0)? == 10 && (try Linux.again(file)) is .Err(_)
+        let _ = Linux.close(other)
         std.sys.Fs.remove_tree(folder)?
         assert (try Linux.unnamed(b"/no/such/folder")) is .Err(_)
         assert (try Linux.reach(b"/no/such/socket")) is .Err(std.os.Errno { code }) && code == std.os.ENOENT

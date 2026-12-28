@@ -45,7 +45,7 @@ priv fn Asker.ask(mut asker: Asker, request: str) -> str needs { std.sys.Fs, sys
         }
         .Forward { area, .. } => { body.push_str("forward $area") }
         .Drop => { body.push_str("drop") }
-        .Hold(_) => { body.push_str("wait") }
+        .Hold(_) | .First(_) => { body.push_str("wait") }
     }
     let head: Vec<str> = []
     for line in std.text.split(std.text.from_utf8_lossy(out.view_of().to_vec()), "\r\n") {

@@ -6,7 +6,7 @@ priv const PIECE: u64 = 100_000
 
 /// What the application says to a path. It gets how many requests came with this connection, and the whole request.
 priv fn said_to(path: str, count: u64, request: str) -> str {
-    match path {
+    match path.split("?")[0] {
         "/count" => "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nKeep-Alive: x\r\nServer: app\r\n\r\n$count"
         "/chunks" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x\r\n\r\n5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nx: y\r\n\r\n"
         "/until-close" => "HTTP/1.1 200 OK\r\n\r\nto the end"
@@ -19,7 +19,7 @@ priv fn said_to(path: str, count: u64, request: str) -> str {
             all
         }
         "/upgrade" => "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n"
-        "/head" => {
+        "/head" | "/who/head" | "/open/head" => {
             let lines = request[0..request.len()]
             "HTTP/1.1 200 OK\r\nContent-Length: ${lines.len()}\r\n\r\n$lines"
         }

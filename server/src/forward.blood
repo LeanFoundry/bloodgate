@@ -66,10 +66,10 @@ priv fn usual_name(name: [u8]) -> std.bytes.Bytes {
 }
 
 /// The number of the line that names another protocol, if the request may change to one.
-fn Visit.wanted_upgrade(visit: Visit) -> Option<u64> { if visit.gets || !visit.head.is_http11 { .None } else { visit.head.upgrade } }
+fn Visit.wanted_upgrade(visit: Visit) -> Option<u64> { if visit.gets || visit.is_beside || !visit.head.is_http11 { .None } else { visit.head.upgrade } }
 
 /// Copies a line as it came.
-priv fn push_kept(all: [u8], field: http.Field, mut out: std.bytes.Bytes) {
+fn push_kept(all: [u8], field: http.Field, mut out: std.bytes.Bytes) {
     out.push_bytes(all[field.name.to_u64()..field.name_end.to_u64()])
     out.push_str(": ")
     out.push_bytes(all[field.value.to_u64()..field.value_end.to_u64()])

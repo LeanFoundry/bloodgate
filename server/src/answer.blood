@@ -14,6 +14,8 @@ enum Given {
     Drop,
     /// Something else has to happen first. There is no head yet.
     Hold(Pending),
+    /// Copies of the request go out first, and then this is to be done.
+    First(Next),
 }
 
 priv fn is_good(status: u16) -> bool {
@@ -27,6 +29,11 @@ priv fn is_good(status: u16) -> bool {
 fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
     let next = first
     while true {
+        if visit.wants_copies {
+            visit.wants_copies = false
+            visit.is_copied = true
+            return .First(next)
+        }
         let status: u16 = 0
         match move next {
             .Forward { area, is_other } => { return .Forward { area, is_other } }
@@ -66,6 +73,11 @@ fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut ou
                 }
             }
             .Refuse(refused) => { status = refused }
+            .Pass(status, head, body) => {
+                visit.status = status
+                out.push_bytes(head.view_of())
+                return .Text(if visit.is_head() { std.bytes.Bytes.new() } else { body })
+            }
             .Drop => {
                 visit.status = 444
                 return .Drop
@@ -81,7 +93,7 @@ fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut ou
 /// Answers with the first error that there was.
 fn refuse(setup: Setup, mut visit: Visit, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
     let status = visit.status
-    if status < 400 { return say_text(setup, mut visit, status, .None, "", std.bytes.Bytes.new(), mut out) }
+    if status < 400 || visit.is_beside { return say_text(setup, mut visit, status, .None, "", std.bytes.Bytes.new(), mut out) }
     let text = std.bytes.Bytes.new()
     let kind = push_error(visit, status, mut text)
     visit.extra.push_str("vary: accept\r\n")
@@ -141,6 +153,7 @@ fn push_lines(setup: Setup, mut visit: Visit, status: u16, is_own: bool, mut out
     let ready = setup.ready_for(visit.area)
     let good = is_good(status)
     visit.status = status
+    out.push_bytes(visit.cookies.view_of())
     if is_own {
         out.push_bytes(visit.extra.view_of())
         push_date(visit.now, mut out)

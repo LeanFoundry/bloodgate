@@ -48,6 +48,7 @@ pub extern service Linux {
     fn unnamed(folder: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_unnamed"
     fn write_at(to: i32, bytes: [u8], at: u64) -> i64 fails { std.os.Errno } = "bloodgate_write_at"
     fn reach(path: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_reach"
+    fn again(what: i32) -> i32 fails { std.os.Errno } = "bloodgate_again"
     fn only(keep: i32) -> i32 fails { std.os.Errno } = "bloodgate_only"
     fn yield() -> i32 fails { std.os.Errno } = "bloodgate_yield"
     fn share(rows: u64) -> i32 fails { std.os.Errno } = "bloodgate_share"

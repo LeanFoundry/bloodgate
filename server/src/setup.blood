@@ -67,7 +67,7 @@ priv fn push_line(mut out: std.bytes.Bytes, name: str, value: str) {
 }
 
 /// Whether something in a text is one of these values. Tables are looked into, but not in circles.
-priv fn has_value(config: config.Config, text: config.Text, depth: u64, is_it: fn(config.Value) -> bool) -> bool {
+priv fn has_value(config: config.Config, text: config.Text, depth: u64, is_it: (config.Value) -> bool) -> bool {
     for piece in text.pieces {
         if piece is .Value(value) {
             if is_it(value) { return true }
@@ -145,16 +145,14 @@ priv fn Ready.new(config: config.Config, settings: config.Settings) -> Ready {
         }
     }
     for one in settings.types { ready.kinds.insert(one.0.clone(), one.1.clone()) }
-    let is_answer: fn(config.Value) -> bool = { value: config.Value => value is .Answer(_) }
-    let is_reply: fn(config.Value) -> bool = { value: config.Value => value is .AppHeader(_) }
     for line in ready.later {
-        if has_value(config, line.text, 4, is_answer) { ready.wants_answer = true }
-        if has_value(config, line.text, 4, is_reply) { ready.wants_reply = true }
+        if has_value(config, line.text, 4, { value => value is .Answer(_) }) { ready.wants_answer = true }
+        if has_value(config, line.text, 4, { value => value is .AppHeader(_) }) { ready.wants_reply = true }
     }
     for log in settings.logs {
         let format: view config.Text = config.formats[config.logs[log.0].format].1
-        if has_value(config, format, 4, is_answer) { ready.wants_answer = true }
-        if has_value(config, format, 4, is_reply) { ready.wants_reply = true }
+        if has_value(config, format, 4, { value => value is .Answer(_) }) { ready.wants_answer = true }
+        if has_value(config, format, 4, { value => value is .AppHeader(_) }) { ready.wants_reply = true }
     }
     ready
 }
@@ -202,18 +200,23 @@ priv fn settings_in(model: config.Config, site: config.Site) -> Vec<u64> {
         for one in area.exact.values() { blocks.push(one) }
         for one in area.starts { blocks.push(one.1) }
         for one in area.patterns { blocks.push(one.1) }
+        if model.settings[area.settings].ask is .Some(ask) && ask.who is .App(app) { blocks.push(app) }
+        for copy in model.settings[area.settings].copies { if copy.who is .App(app) { blocks.push(app) } }
     }
     all
 }
 
-/// The headers that say to an application who is logged in, in small letters.
+/// The headers that say to an application who is logged in, or what somebody has said who was asked about it, in small letters.
 priv fn of_logins(model: config.Config, settings: [u64]) -> Vec<str> {
-    let is_of_login: fn(config.Value) -> bool = { value: config.Value => value == .Plain(.User) }
+    let slots: Vec<u64> = []
+    for number in settings {
+        if model.settings[number].ask is .Some(ask) { for one in ask.sets { slots.push(one.0) } }
+    }
     let names: Vec<str> = []
     for number in settings {
         for line in model.settings[number].app_headers {
             match line.change {
-                .Set(text) | .Add(text) => { if has_value(model, text, 4, is_of_login) { names.push(line.name.ascii_lower_str()) } }
+                .Set(text) | .Add(text) => { if has_value(model, text, 4, { value => value == .Plain(.User) || value is .Slot(slot) && slots.contains(slot) }) { names.push(line.name.ascii_lower_str()) } }
                 .Remove => ()
             }
         }
