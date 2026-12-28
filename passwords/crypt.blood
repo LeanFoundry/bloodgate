@@ -1,0 +1,146 @@
+// Translated from jetgate (Apache-2.0).
+/// The crypt hashes with MD5 and SHA-2: many rounds of a digest over the password, the salt and the sum so far.
+namespace passwords
+
+/// More rounds take longer than ten seconds.
+priv const MOST_ROUNDS: u32 = 10_000_000
+priv const CRYPT_LETTERS: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+@derive(Copy, Eq)
+enum Kind {
+    /// Its word, `$1$`, is mixed in.
+    Md5
+    /// The same with the word `$apr1$`.
+    Apache
+    Sha256
+    Sha512
+}
+
+struct Crypt {
+    kind: Kind
+    rounds: u32
+    salt: Vec<u8>
+    sum: Vec<u8>
+}
+
+priv fn Kind.word(kind: Kind) -> str {
+    match kind {
+        .Md5 => "$$1$$"
+        .Apache => "$$apr1$$"
+        _ => ""
+    }
+}
+
+priv fn Kind.digest(kind: Kind, text: [u8]) -> Vec<u8> {
+    match kind {
+        .Md5 | .Apache => std.crypto.md5(text).to_vec()
+        .Sha256 => {
+            let all = std.crypto.Sha256.new()
+            all.update(text)
+            all.finish().to_vec()
+        }
+        .Sha512 => {
+            let all = std.crypto.Sha512.new()
+            all.update(text)
+            all.finish().to_vec()
+        }
+    }
+}
+
+priv fn put(bits: u32, letters: u32, mut out: Vec<u8>) {
+    for at in 0u32..letters { out.push(CRYPT_LETTERS.byte((bits >> 6 * at & 63).to_u64())) }
+}
+
+/// The sum as a text. The order of its bytes is part of each kind.
+priv fn Kind.write(kind: Kind, sum: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (count, step) = match kind {
+        .Sha256 => (10u64, 10u64)
+        .Sha512 => (21u64, 21u64)
+        _ => (5u64, 6u64)
+    }
+    let (a, b, c) = (0u64, step, 2 * step)
+    for _ in 0u64..count {
+        put(sum[a].to_u32() << 16 | sum[b].to_u32() << 8 | sum[c].to_u32(), 4, mut out)
+        let next = match kind {
+            .Sha256 => (c + 1, a + 1, b + 1)
+            .Sha512 => (b + 1, c + 1, a + 1)
+            _ => (a + 1, b + 1, if c == 15 { 5 } else { c + 1 })
+        }
+        a = next.0
+        b = next.1
+        c = next.2
+    }
+    match kind {
+        .Sha256 => put(sum[31].to_u32() << 8 | sum[30].to_u32(), 3, mut out)
+        .Sha512 => put(sum[63].to_u32(), 2, mut out)
+        _ => put(sum[11].to_u32(), 2, mut out)
+    }
+    out
+}
+
+/// Reads what follows the kind: the number of rounds if it is not the usual one, the salt and the sum, with `$` between them.
+fn Crypt.read(kind: Kind, text: str) -> Crypt fails { Unfit } {
+    let (rounds, longest, length) = match kind {
+        .Sha256 => (5000u32, 16u64, 43u64)
+        .Sha512 => (5000u32, 16u64, 86u64)
+        _ => (1000u32, 8u64, 22u64)
+    }
+    let rest = text.clone()
+    if kind.word() == "" && rest.starts_with("rounds=") {
+        let end = rest.find("$$") catch { _ => fail Unfit { why: BROKEN } }
+        let number = std.num.parse_u64(rest[7..end]) catch { _ => fail Unfit { why: BROKEN } }
+        if number > MOST_ROUNDS.to_u64() { fail Unfit { why: SLOW } }
+        rounds = if number < 1000 { 1000 } else { number.to_u32() }
+        rest = rest[end + 1..rest.len()].clone()
+    }
+    let end = rest.find("$$") catch { _ => fail Unfit { why: BROKEN } }
+    let bytes = std.bytes.of_str(rest)
+    let sum = bytes.view_of()[end + 1..].to_vec()
+    if sum.len() != length { fail Unfit { why: BROKEN } }
+    let salt = bytes.view_of()[0..(if end < longest { end } else { longest })].to_vec()
+    Crypt { kind, rounds, salt, sum }
+}
+
+/// So many of these bytes, again and again.
+priv fn repeated(bytes: [u8], length: u64) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for n in 0u64..length { all.push(bytes[n % bytes.len()]) }
+    all
+}
+
+fn Crypt.of(hash: Crypt, given: [u8]) -> Vec<u8> {
+    let kind = hash.kind
+    let word = std.bytes.of_str(kind.word())
+    let (password, salt) = (given.to_vec(), hash.salt.clone())
+    let text = std.bytes.Bytes.new()
+    for part in [password.view_of(), salt.view_of(), password.view_of()] { text.push_bytes(part) }
+    let mixed = kind.digest(text.view_of())
+    text.clear()
+    for part in [password.view_of(), word.view_of(), salt.view_of()] { text.push_bytes(part) }
+    text.push_bytes(repeated(mixed, password.len()))
+    let length = password.len()
+    while length > 0 {
+        let is_odd = length % 2 == 1
+        if word.is_empty() { text.push_bytes(if is_odd { mixed.view_of() } else { password.view_of() }) }
+        else { text.push_byte(if is_odd { 0 } else { password[0] }) }
+        length /= 2
+    }
+    let sum = kind.digest(text.view_of())
+    if word.is_empty() {
+        let more = repeated(password, password.len() * password.len())
+        password = repeated(kind.digest(more), password.len())
+        more = repeated(salt, if salt.is_empty() { 0 } else { salt.len() * (16 + sum[0].to_u64()) })
+        salt = repeated(kind.digest(more), salt.len())
+    }
+    for round in 0u32..hash.rounds {
+        let is_odd = round % 2 == 1
+        text.clear()
+        text.push_bytes(if is_odd { password.view_of() } else { sum.view_of() })
+        if round % 3 != 0 { text.push_bytes(salt) }
+        if round % 7 != 0 { text.push_bytes(password) }
+        text.push_bytes(if is_odd { sum.view_of() } else { password.view_of() })
+        sum = kind.digest(text.view_of())
+    }
+    kind.write(sum)
+}

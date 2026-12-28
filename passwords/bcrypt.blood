@@ -1,0 +1,160 @@
+// Translated from jetgate (Apache-2.0).
+/// bcrypt: the cipher Blowfish with a key that takes long to prepare.
+namespace passwords
+
+priv const BCRYPT_LETTERS: str = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+/// `htpasswd` makes no costlier ones. Each step more takes twice as long.
+priv const COSTLIEST: u32 = 17
+priv const DIGITS: u64 = 18 + 4 * 256
+
+struct Bcrypt {
+    cost: u32
+    salt: Vec<u8>
+    sum: Vec<u8>
+}
+
+/// Reads what follows the kind: the cost with two digits, `$`, the salt with 22 letters and the sum with 31.
+fn Bcrypt.read(text: str) -> Bcrypt fails { Unfit } {
+    if text.len() != 56 || text.byte(2) != '$' { fail Unfit { why: BROKEN } }
+    let cost = std.num.parse_u32(text[0..2]) catch { _ => fail Unfit { why: BROKEN } }
+    if cost > COSTLIEST { fail Unfit { why: SLOW } }
+    if cost < 4 { fail Unfit { why: BROKEN } }
+    let .Some(salt) = decode(std.bytes.of_str(text[3..25]).view_of(), BCRYPT_LETTERS) else { fail Unfit { why: BROKEN } }
+    let .Some(sum) = decode(std.bytes.of_str(text[25..56]).view_of(), BCRYPT_LETTERS) else { fail Unfit { why: BROKEN } }
+    Bcrypt { cost, salt, sum }
+}
+
+fn Bcrypt.of(hash: Bcrypt, password: [u8]) -> Vec<u8> {
+    let whole = password.to_vec()
+    whole.push(0)
+    let key = words(whole)
+    let salt = words(hash.salt)
+    let nothing: [u32; 18] = [0; 18]
+    let state = State.new()
+    state.expand(key, salt)
+    for _ in 0..1u64 << hash.cost {
+        state.expand(key, nothing)
+        state.expand(salt, nothing)
+    }
+    let text = words(b"OrpheanBeholderScryDoubt")
+    let sum: Vec<u8> = []
+    for pair in 0u64..3 {
+        let two = (text[2 * pair], text[2 * pair + 1])
+        for _ in 0..64 { two = state.encrypt(two.0, two.1) }
+        for word in [two.0, two.1] { for shift in [24u32, 16, 8, 0] { sum.push((word >> shift & 0xff).to_u8()) } }
+    }
+    sum.truncate(23)
+    sum
+}
+
+/// As many words as a key has, made of these bytes again and again.
+priv fn words(bytes: [u8]) -> [u32; 18] {
+    let all: [u32; 18] = [0; 18]
+    let at: u64 = 0
+    for n in 0u64..18 {
+        for _ in 0..4 {
+            all[n] = all[n] << 8 | bytes[at].to_u32()
+            at = if at + 1 == bytes.len() { 0 } else { at + 1 }
+        }
+    }
+    all
+}
+
+/// What Blowfish is at any time: the keys, and the four boxes in a row.
+priv struct State {
+    keys: [u32; 18]
+    boxes: Vec<u32>
+}
+
+/// It begins with the digits of pi.
+priv fn State.new() -> State {
+    let digits = pi()
+    let keys: [u32; 18] = [0; 18]
+    for n in 0u64..18 { keys[n] = digits[n] }
+    State { keys, boxes: digits[18..DIGITS].to_vec() }
+}
+
+priv fn encrypt(keys: [u32; 18], boxes: [u32], first: u32, second: u32) -> (u32, u32) requires boxes.len == 1024 {
+    let (left, right) = (first, second)
+    for n in 0u64..8 {
+        left ^= keys[2 * n]
+        right ^= mix(boxes, left) ^ keys[2 * n + 1]
+        left ^= mix(boxes, right)
+    }
+    (right ^ keys[17], left ^ keys[16])
+}
+
+priv fn mix(boxes: [u32], word: u32) -> u32 requires boxes.len == 1024 {
+    let a = boxes[(word >> 24).to_u64()].wrapping_add(boxes[256 + (word >> 16 & 0xff).to_u64()])
+    (a ^ boxes[512 + (word >> 8 & 0xff).to_u64()]).wrapping_add(boxes[768 + (word & 0xff).to_u64()])
+}
+
+priv fn State.encrypt(state: State, left: u32, right: u32) -> (u32, u32) { encrypt(state.keys, state.boxes.view_of(), left, right) }
+
+/// Mixes a key and a salt, whose first four words count, into everything.
+priv fn State.expand(mut state: State, key: [u32; 18], salt: [u32; 18]) {
+    for n in 0u64..18 { state.keys[n] ^= key[n] }
+    let two = (0u32, 0u32)
+    let half: u64 = 0
+    for n in 0u64..9 {
+        two = state.encrypt(two.0 ^ salt[half], two.1 ^ salt[half + 1])
+        half ^= 2
+        state.keys[2 * n] = two.0
+        state.keys[2 * n + 1] = two.1
+    }
+    for n in 0u64..512 {
+        two = state.encrypt(two.0 ^ salt[half], two.1 ^ salt[half + 1])
+        half ^= 2
+        state.boxes[2 * n] = two.0
+        state.boxes[2 * n + 1] = two.1
+    }
+}
+
+/// Divides a number whose first words are zero up to `from`, and returns where it begins then.
+priv fn divide(mut number: Vec<u32>, from: u64, by: u64) -> u64 {
+    let rest: u64 = 0
+    let first = number.len()
+    for n in from..number.len() {
+        let whole = rest << 32 | number[n].to_u64()
+        let part = whole / by
+        number[n] = part.to_u32()
+        rest = whole % by
+        if part > 0 && first == number.len() { first = n }
+    }
+    first
+}
+
+/// The digits of pi behind the point, for all of the state. Machin: pi = 16 arctan(1/5) - 4 arctan(1/239).
+priv fn pi() -> Vec<u32> {
+    // One word before the point, and two at the end for what the divisions lose.
+    let length = 1 + DIGITS + 2
+    let sum: Vec<u32> = Vec.filled(length, 0)
+    for (times, by) in [(16u32, 5u64), (4, 239)] {
+        let power: Vec<u32> = Vec.filled(length, 0)
+        power[0] = times
+        let from = divide(mut power, 0, by)
+        let is_more = by == 5
+        let odd: u64 = 1
+        while true {
+            let part = power.clone()
+            if divide(mut part, from, odd) == length { break }
+            // The two numbers are added or taken away word by word, the last word first.
+            let carry: u64 = 0
+            for back in 0u64..length {
+                let n = length - 1 - back
+                let (own, word) = (sum[n].to_u64(), part[n].to_u64() + carry)
+                if is_more {
+                    sum[n] = (own + word & 0xffff_ffff).to_u32()
+                    carry = own + word >> 32
+                } else {
+                    sum[n] = (own + 0x1_0000_0000 - word & 0xffff_ffff).to_u32()
+                    carry = if own < word { 1 } else { 0 }
+                }
+            }
+            is_more = !is_more
+            from = divide(mut power, from, by * by)
+            odd += 2
+        }
+    }
+    sum[1..1 + DIGITS].to_vec()
+}

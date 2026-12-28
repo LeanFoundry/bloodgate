@@ -1,0 +1,4 @@
+/// Checks passwords with the hashes in a file, as `htpasswd` makes it. It opens nothing.
+Package {
+    name: "passwords"
+}
