@@ -2,7 +2,7 @@
 
 A small, fast web server and reverse proxy for Linux, written in
 [Blood](https://blood-lang.org). It serves files, passes requests on to
-applications, and is one 4.3 MB program.
+applications, and is one 4.9 MB program.
 
 **Inspired by [jetgate](https://github.com/blackshrub/jetgate).** bloodgate
 speaks jetgate's configuration language, and much of its code is translated from
