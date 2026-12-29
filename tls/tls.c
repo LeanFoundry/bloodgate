@@ -269,6 +269,22 @@ int32_t bloodgate_tls_renew(int64_t time) {
     return 0;
 }
 
+/* Writes down the keys for sessions, so that the next program can go on with them. Returns the length, or 0 if there are none. */
+int32_t bloodgate_tls_keys(uint8_t *into, uint64_t room) {
+    if (!secret.is_there || room < sizeof secret)
+        return 0;
+    memcpy(into, &secret, sizeof secret);
+    return sizeof secret;
+}
+
+/* Goes on with the keys of the program before. */
+int32_t bloodgate_tls_use_keys(const uint8_t *from, uint64_t length) {
+    if (length != sizeof secret)
+        return -1;
+    memcpy(&secret, from, sizeof secret);
+    return 0;
+}
+
 /* Gives the library the key for a ticket. */
 static int unlock(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *mac, int is_new) {
     (void)ssl;

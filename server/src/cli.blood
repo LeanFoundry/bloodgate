@@ -7,7 +7,7 @@ priv const USUAL_PATH: str = "/etc/bloodgate"
 priv const HELP: str = "bloodgate, a web server
 
 bloodgate PATH                    Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
-                                  the logs again, QUIT ends after the last answers, and TERM ends soon.
+                                  the logs again, USR2 has a new version take over, QUIT ends after the last answers, and TERM ends soon.
 bloodgate COMMAND
   check [PATH] [--all] [--json]   Says whether a configuration is right, and what to change if it is not.
   explain URL [PATH]              Says which site answers an address, and with what.
@@ -15,6 +15,8 @@ bloodgate COMMAND
   values [NAME]                   Shows what can stand in braces in a configuration, like {host}.
   reload [PATH]                   Has the running server take over its changed configuration. If something is wrong with it, the server
                                   goes on as before.
+  restart [PATH]                  Has the program as it is installed now take over the running server, for example after an update. Nobody
+                                  loses an answer, and the number of the process stays. If the new one cannot start, the old one goes on.
   apps [PATH] [--json]            Shows the applications behind the server: which of them are well, and what they work on. Ends with 1 if a group
                                   has none that can answer.
   pause ADDRESS [PATH] [--wait [TIME]] [--end] [--force]
@@ -32,7 +34,7 @@ bloodgate COMMAND
   version                         Shows the version of this program.
   help                            Shows this list.
 
-If several servers run, reload, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
+If several servers run, reload, restart, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
 "
 
 /// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
@@ -94,7 +96,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
         }
     }
     let most: u64 = match command {
-        "check" | "words" | "values" | "reload" | "apps" | "status" | "reopen" | "quit" | "stop" => 1
+        "check" | "words" | "values" | "reload" | "restart" | "apps" | "status" | "reopen" | "quit" | "stop" => 1
         "explain" | "pause" | "resume" => 2
         "help" | "-h" | "--help" | "version" | "--version" => 0
         _ => { return misused("There is no command \"$command\".") }
@@ -127,7 +129,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
         "version" | "--version" => Answered { out: "${options.product} $VERSION\n" }
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
-        "reload" | "status" | "reopen" | "quit" | "stop" => order(command, name, folder)
+        "reload" | "restart" | "status" | "reopen" | "quit" | "stop" => order(command, name, folder)
         "apps" => order(if is_json { "apps json" } else { "apps" }, name, folder)
         "pause" | "resume" => {
             let .Some(address) = name else { return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080.") }

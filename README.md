@@ -68,6 +68,7 @@ bloodgate check site.conf                              # finds mistakes, and say
 bloodgate explain http://example.com/api/users site.conf  # says what answers an address
 bloodgate site.conf                                    # serves it
 bloodgate reload site.conf                             # takes over a changed configuration
+bloodgate restart site.conf                            # has a newly installed version take over
 bloodgate status site.conf                             # says how the running server is
 bloodgate words                                        # lists every line of the language, with examples
 ```
@@ -89,13 +90,16 @@ bloodgate words                                        # lists every line of the
 - Operation: own access log formats, reload without dropping running requests
   or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
   TLS and certificates.
+- `restart` for a new version of the program: it takes over in the same process, so systemd and containers see no
+  change, and counters, limits and sessions go on. First it has to show that it starts with the configuration. If not,
+  the command says why, and the running server goes on.
 
 ## What is missing
 
 - HTTP/3 and automatic certificates.
 - zstd for texts that are made smaller while they are sent. The server does not start with a line it cannot follow.
 - A Kubernetes ingress or gateway controller.
-- A reload cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
+- A reload or restart cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
   request, which the old configuration answers. With HTTP/2 they end after their running requests.
 - Limits and logins are tested by the package tests, but nobody has audited the code.
 

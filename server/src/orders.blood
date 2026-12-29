@@ -19,7 +19,7 @@ fn open_office() -> i32 needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
 }
 
 /// Everything that the other end says, or its first line.
-priv fn all_from(line: i32, is_line: bool) -> str needs { sys.Linux } fails { std.os.Errno } {
+fn all_from(line: i32, is_line: bool) -> str needs { sys.Linux } fails { std.os.Errno } {
     let all: Vec<u8> = []
     let room: Vec<u8> = Vec.filled(4096, 0)
     while all.len() < 1_000_000 {

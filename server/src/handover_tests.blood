@@ -1,0 +1,153 @@
+namespace bloodgate
+
+test "the next program reads all that this one has written down" {
+    provide { sys.Linux, tls.Engine } {
+        let k = Keeper.new("/a folder/a.conf", "/a folder", "/usr/bin/blood gate")
+        k.began = 7
+        k.read = 8
+        k.round = 3
+        k.workers = 2
+        k.office = 11
+        k.passage = (12, 13)
+        k.counting = [1, 2, 255]
+        k.visitors = [9, 0]
+        k.pid_file = .Some("/run/a number")
+        k.doors.push(Door { wanted: "unix:/a door", listener: 4, address: .None, name: "unix:/a door", sockets: [14], path: .Some("/a door") })
+        k.doors.push(Door { wanted: "[::1]:0", listener: 5, address: (try std.sys.SocketAddr.parse("[::1]:8080")), name: "[::1]:8080", sockets: [15, 16] })
+        k.mates.push(Mate { process: 100, line: 17, place: .Some(1), since: 5, seat: 0, round: 3 })
+        k.mates.push(Mate { process: 101, line: 18, place: .None, since: 4, seat: 6, round: 2 })
+        k.names = ["a.test", "of \"two\" words", ""]
+        k.paused.push(Resting { address: "unix:/an app", since: 1_800_000_000, is_ended: true })
+        let state = k.written(19)
+        let (next, asked) = keeper_from(state)
+        assert asked == 19 && next.written(19) == state
+        assert next.path == k.path && next.program == k.program && next.pid_file == k.pid_file && next.names == k.names
+        assert next.doors[0].path == k.doors[0].path && next.doors[1].address == k.doors[1].address && next.doors[1].sockets == [15, 16]
+        assert next.mates[0].place == .Some(1) && next.mates[1].place.is_none() && next.mates[1].process == 101
+        assert next.paused[0].is_ended && next.paused[0].since == 1_800_000_000
+        assert descriptors(state) == [11, 12, 13, 19, 14, 15, 16, 17, 18]
+    }
+}
+
+test "every socket of a door has a worker, however many there are" {
+    provide { std.sys.Net.Live } {
+        for (sockets, workers) in [(4u64, 1u64), (4, 3), (3, 4), (1, 5), (2, 2)] {
+            let heard: Vec<bool> = Vec.filled(sockets, false)
+            for worker in 0..workers {
+                // Numbers that no descriptor has.
+                let numbers: Vec<i32> = []
+                for n in 0..sockets { numbers.push(1_000_000 + n.to_i32()) }
+                let own = ears([Door { wanted: "", listener: 0, address: .None, name: "", sockets: numbers }], worker, workers)
+                assert !own.is_empty()
+                for ear in own { heard[(ear.descriptor - 1_000_000).to_u64()] = true }
+            }
+            for is_heard in heard { assert is_heard }
+        }
+    }
+}
+
+priv fn site_with(door: str, text: str, workers: u64) -> str {
+    "workers $workers\npid-file number\nhttp://a.test {\n listen unix:$door\n respond 200 \"$text\"\n}\n"
+}
+
+/// Puts another program into this place, as package managers do it.
+priv fn put(program: str, from_: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", from_.clone(), "$program.new"]))?
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["chmod", "755", "$program.new"]))?
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["mv", "$program.new", program.clone()]))?
+}
+
+test "a new program takes over, and one that does not work harms nobody" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-handover"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, program) = ("$place/door", "$place/program")
+        std.sys.write_text("$place/a.conf", site_with(door, "one", 2))?
+        std.sys.write_text("$place/script", "#!/bin/sh\nexit 7\n")?
+        put(program, "$place/script")?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep_as("$place/a.conf", program).to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let me: Option<str> = .Some("$keeper")
+        expect(comes(door, LAST_ONE, "one").ends_with("one"), "it answers")?
+        expect(order("status", me, "/").out.contains("The program was changed since then. Have the new one take over with: bloodgate restart"), "another program is there")?
+
+        for (script, wanted) in [
+            ("#!/bin/sh\necho 'no such library' >&2\nexit 7\n", "no such library\n"),
+            ("#!/bin/sh\nexit 7\n", "The new server has ended with the answer 7, without a word.\n"),
+            ("#!/bin/sh\nexit 0\n", "The new server has ended with the answer 0, without a word.\n"),
+            ("#!/bin/sh\nkill -9 $$$$\n", "The new server has ended by signal 9, without a word.\n"),
+            ("this is no program", "$program cannot be started: "),
+        ] {
+            std.sys.write_text("$place/script", script)?
+            put(program, "$place/script")?
+            let refused = order("restart", me, "/")
+            expect(refused.code == 1 && refused.err.starts_with(wanted) && refused.err.ends_with("The new server has not started, and the one before goes on.\n"), "$wanted, but: ${refused.err}")?
+            expect(talk(door, LAST_ONE).ends_with("one"), "the one before goes on")?
+        }
+
+        let .Some(real) = std.sys.Env.var("BLOODGATE_TEST_PROGRAM") else {
+            announce("not tried without BLOODGATE_TEST_PROGRAM: that a real program takes over")
+            return
+        }
+        put(program, real)?
+        std.sys.write_text("$place/a.conf", "http://a.test {\n respnd 200 two\n}\n")?
+        let refused = order("restart", me, "/")
+        expect(refused.code == 1 && refused.err.contains("respnd 200 two") && refused.err.contains("the one before goes on"), "a mistake: ${refused.err}")?
+        expect(talk(door, LAST_ONE).ends_with("one"), "a mistake changes nothing")?
+
+        // Somebody who comes all the time gets each answer.
+        let visitor = sys.Linux.fork()?
+        if visitor == 0 {
+            while !(std.sys.Fs.exists("$place/enough") ?? true) {
+                let connection = std.sys.Unix.connect(door) catch { _ => {
+                    let _ = sys.Linux.leave(2)
+                    fail Wrong { why: "nobody is there" }
+                } }
+                std.sys.Net.close_quiet(move connection)
+                if !talk(door, LAST_ONE).starts_with("HTTP/1.1 200 ") { let _ = sys.Linux.leave(3) }
+            }
+            let _ = sys.Linux.leave(0)
+        }
+        defer { let _ = sys.Linux.kill(visitor, sys.KILL) ?? 0 }
+        let held = std.os.into_raw(std.sys.Unix.connect(door)?)
+        defer { let _ = sys.Linux.close(held) }
+        write_all(held, b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n")
+        // The second time, the program that takes over has done so itself, and the number of workers is another one.
+        for (text, workers) in [("two", 2u64), ("three", 1), ("four", 3)] {
+            std.sys.write_text("$place/a.conf", site_with(door, text, workers))?
+            let done = order("restart", me, "/")
+            expect(done.code == 0 && done.out.contains("bloodgate $VERSION has taken over as process $keeper."), "it takes over: ${done.out}${done.err}")?
+            expect(talk(door, LAST_ONE).ends_with(text), "the new one answers")?
+            let how = order("status", me, "/").out
+            expect(how.contains("as process $keeper,") && how.contains("\n  Workers        $workers") && !how.contains("The program was changed"), "status: $how")?
+        }
+        write_all(held, b"\r\n")
+        expect((all_from(held, false) ?? "").starts_with("HTTP/1.1 200 "), "who was there before gets an answer")?
+        std.sys.write_text("$place/a.conf", site_with(door, "five", 2))?
+        let _ = sys.Linux.kill(keeper, sys.USR2)?
+        expect(comes(door, LAST_ONE, "five").ends_with("five"), "a signal says it as well")?
+        std.sys.write_text("$place/a.conf", site_with(door, "six", 2))?
+        expect(order("reload", me, "/").code == 0 && talk(door, LAST_ONE).ends_with("six"), "a reload afterwards")?
+        std.sys.write_text("$place/enough", "")?
+        let status: i32 = 1
+        while sys.Linux.ended_one(visitor, mut status)? == 0 { wait_a_moment() }
+        expect(status == 0, "every visitor gets an answer, but: ${status >> 8}")?
+
+        // Nothing piles up from one program to the next.
+        let open: Vec<u64> = []
+        for _ in 0..3 {
+            expect(order("restart", me, "/").code == 0, "once more")?
+            for _ in 0..100 { if std.text.trim(std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?).split(" ").len() == 2 { break } else { wait_a_moment() } }
+            wait_a_moment()
+            open.push((std.sys.Fs.list("/proc/$keeper/fd")?).len())
+        }
+        expect(open[1] == open[2], "as many open files: ${open[0]} ${open[1]} ${open[2]}")?
+        expect(std.text.trim(std.sys.Fs.read_text("$place/number")?) == "$keeper", "the file with the number")?
+        expect(order("stop", me, "/").code == 0, "a stop")?
+        while sys.Linux.ended_one(keeper, mut status)? == 0 { wait_a_moment() }
+        expect(status == 0 && !(std.sys.Fs.exists("$place/number") ?? true) && !(std.sys.Fs.exists(door) ?? true), "the end")?
+    }
+}

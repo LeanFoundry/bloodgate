@@ -20,6 +20,8 @@ pub extern service Engine {
     fn choose(line: i32, side: i32) -> i32 = "bloodgate_tls_choose"
     fn fact(line: i32, which: i32, mut into: [u8]) -> i32 = "bloodgate_tls_fact"
     fn renew(time: i64) -> i32 = "bloodgate_tls_renew"
+    fn keys(mut into: [u8]) -> i32 = "bloodgate_tls_keys"
+    fn use_keys(from_: [u8]) -> i32 = "bloodgate_tls_use_keys"
     fn begins(socket: i32) -> i32 = "bloodgate_tls_begins"
     fn cut(line: i32) -> i32 = "bloodgate_tls_cut"
     fn expires(chain: [u8]) -> i64 = "bloodgate_tls_expires"

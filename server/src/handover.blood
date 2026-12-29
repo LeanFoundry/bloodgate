@@ -1,0 +1,281 @@
+/// A new version of the program takes the place of this one, in the same process. So whoever watches over the server sees no change, the doors
+/// stay open, and the workers of before finish what they have begun.
+namespace bloodgate
+
+/// What the new program has to understand: the state here, the words between a keeper and its workers, how visitors are handed on, and where
+/// numbers lie in the shared memory. It gets another number when one of these changes.
+priv const LANGUAGE: u64 = 1
+/// Where the program finds out that there is one before it: `trial` or `now`, and the descriptor of the state.
+priv const BEFORE: str = "BLOODGATE_BEFORE"
+/// The last line of a trial that has gone well.
+priv const IS_READY: str = "bloodgate is ready to take over"
+/// How long a trial may take.
+priv const TRIAL: u64 = 60_000
+/// So much of what a trial says is passed on.
+priv const MOST_SAID: u64 = 65536
+/// So many bells and parts of the shared memory are looked for.
+priv const PARTS_OF_MEMORY: u32 = 4
+
+/// The program that a server was started as, by the name that was used. So an update of a link is found too.
+fn own_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    let folder = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let name = ""
+    if std.os.argv0_bytes() is .Some(bytes) { name = std.text.from_utf8_lossy(bytes.view_of()) }
+    if name.contains("/") {
+        if is_file(whole(name, folder)) { return whole(name, folder) }
+    } else if name != "" {
+        for one in (std.sys.Env.var("PATH") ?? "").split(":") {
+            let path = whole("$one/$name", folder)
+            if one != "" && is_file(path) { return path }
+        }
+    }
+    std.sys.Fs.read_link("/proc/self/exe") ?? ""
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(found) && found.kind == .File }
+
+/// Whether somebody has put another program in the place of this one.
+fn Keeper.has_newer(k: Keeper) -> bool needs { sys.Linux } {
+    let own = sys.Status {}
+    let there = sys.Status {}
+    if (try sys.Linux.status_at(sys.HERE, b"/proc/self/exe", 1, mut own)) is .Err(_) { return false }
+    if (try sys.Linux.status_at(sys.HERE, std.bytes.of_str(k.program).view_of(), 1, mut there)) is .Err(_) { return false }
+    own.device != there.device || own.inode != there.inode
+}
+
+priv fn hidden(text: str) -> str { std.enc.hex_str(std.bytes.of_str(text).view_of()) }
+
+/// All that the next program has to know, one thing in each line. `asked` is where somebody waits for an answer, or -1.
+fn Keeper.written(k: Keeper, asked: i32) -> str needs { sys.Linux, tls.Engine } {
+    let out = "bloodgate $LANGUAGE ${sys.Linux.layout()} ${sys.Linux.process()} ${hidden(VERSION)}\n"
+    out.push("path ${hidden(k.path)}\nprogram ${hidden(k.program)}\n")
+    out.push("times ${k.began} ${k.read} ${k.round} ${k.workers}\n")
+    out.push("lines ${k.office} ${k.passage.0} ${k.passage.1} $asked\n")
+    out.push("counting ${std.enc.hex_str(k.counting.view_of())}\nvisitors ${std.enc.hex_str(k.visitors.view_of())}\n")
+    let room: Vec<u8> = Vec.filled(256, 0)
+    let length = tls.Engine.keys(mut room[0..256])
+    if length > 0 { out.push("sessions ${std.enc.hex_str(room[0..length.to_u64()])}\n") }
+    if k.pid_file is .Some(path) { out.push("number ${hidden(path)}\n") }
+    for door in k.doors {
+        out.push("door ${hidden(door.wanted)} ${hidden(door.name)} ${hidden(door.path ?? "")}")
+        for socket in door.sockets { out.push(" $socket") }
+        out.push("\n")
+    }
+    for mate in k.mates { out.push("mate ${mate.process} ${mate.line} ${mate.since} ${mate.seat} ${mate.round} ${if mate.place is .Some(place) { "$place" } else { "-" }}\n") }
+    for name in k.names { out.push("name ${hidden(name)}\n") }
+    for one in k.paused { out.push("paused ${hidden(one.address)} ${one.since} ${if one.is_ended { "1" } else { "0" }}\n") }
+    for which in 0..PARTS_OF_MEMORY { if sys.Linux.part(which) >= 0 { out.push("part $which ${sys.Linux.part(which)}\n") } }
+    let seat: u32 = 0
+    while sys.Linux.bell_of(seat) >= 0 {
+        out.push("bell ${sys.Linux.bell_of(seat)}\n")
+        seat += 1
+    }
+    out
+}
+
+/// The descriptors in a state.
+priv fn descriptors(state: str) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for line in state.lines() {
+        let words = line.split(" ")
+        let first: u64 = match words[0] {
+            "lines" | "bell" => 1
+            "door" => 4
+            "mate" | "part" => 2
+            _ => { continue }
+        }
+        let last = if words[0] == "mate" { 3 } else { words.len() }
+        for n in first..last { if (descriptor(words, n)) >= 0 { all.push(descriptor(words, n)) } }
+    }
+    all
+}
+
+priv fn descriptor(words: Vec<str>, n: u64) -> i32 { if n < words.len() { (std.num.parse_i32(words[n])) ?? -1 } else { -1 } }
+
+priv fn figure(words: Vec<str>, n: u64) -> u64 { if n < words.len() { number_in(words[n]) ?? 0 } else { 0 } }
+
+priv fn bytes_in(words: Vec<str>, n: u64) -> Vec<u8> { if n < words.len() { std.enc.hex_decode_vec(words[n]) ?? [] } else { [] } }
+
+priv fn text_in(words: Vec<str>, n: u64) -> str { std.text.from_utf8_lossy(bytes_in(words, n)) }
+
+/// The keeper that a state tells about, without a configuration, and who waits for an answer.
+priv fn keeper_from(state: str) -> (Keeper, i32) {
+    let asked: i32 = -1
+    let k = Keeper.new("", "", "")
+    for line in state.lines() {
+        let words = line.split(" ")
+        match words[0] {
+            "path" => { k.path = text_in(words, 1) }
+            "program" => { k.program = text_in(words, 1) }
+            "times" => {
+                k.began = figure(words, 1)
+                k.read = figure(words, 2)
+                k.round = figure(words, 3)
+                k.workers = figure(words, 4)
+            }
+            "lines" => {
+                k.office = descriptor(words, 1)
+                k.passage = (descriptor(words, 2), descriptor(words, 3))
+                asked = descriptor(words, 4)
+            }
+            "counting" => { k.counting = bytes_in(words, 1) }
+            "visitors" => { k.visitors = bytes_in(words, 1) }
+            "number" => { k.pid_file = .Some(text_in(words, 1)) }
+            "door" => {
+                let (name, path) = (text_in(words, 2), text_in(words, 3))
+                let sockets: Vec<i32> = []
+                for n in 4..words.len() { sockets.push(descriptor(words, n)) }
+                let address: Option<std.sys.SocketAddr> = if path == "" { try std.sys.SocketAddr.parse(name) } else { .None }
+                k.doors.push(Door { wanted: text_in(words, 1), listener: 0, address, name, sockets, path: if path == "" { .None } else { .Some(path) } })
+            }
+            "mate" => {
+                k.mates.push(Mate { process: descriptor(words, 1), line: descriptor(words, 2), since: figure(words, 3), seat: descriptor(words, 4), round: figure(words, 5), place: if words.len() > 6 { number_in(words[6]) } else { .None } })
+            }
+            "name" => { k.names.push(text_in(words, 1)) }
+            "paused" => { k.paused.push(Resting { address: text_in(words, 1), since: figure(words, 2), is_ended: figure(words, 3) == 1 }) }
+            _ => ()
+        }
+    }
+    (k, asked)
+}
+
+/// All that is in a file in memory.
+priv fn read_all(file: i32, most: u64) -> str needs { sys.Linux } {
+    let all: Vec<u8> = []
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    while all.len() < most {
+        let count = sys.Linux.read_at(file, mut room[0..65536], all.len()) ?? 0
+        if count <= 0 { break }
+        all.push_bytes(room[0..count.to_u64()])
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+/// Has the program that is there now take the place of this one. Comes back only if that is not possible, and says why. The server goes on then.
+fn Keeper.restart(mut k: Keeper, asked: i32) -> str needs { std.sys.Clock, sys.Linux, tls.Engine } {
+    if k.is_ending { return "The server ends right now, so no other one is started." }
+    let state = k.written(asked)
+    let why = k.hand_over(state) catch { std.os.Errno { code } => "The server cannot be handed over: ${said_by_system(code)}." }
+    let text = "${std.text.trim_end(why)}\nThe new server has not started, and the one before goes on."
+    k.say(.Error, text)
+    text
+}
+
+priv fn Keeper.hand_over(k: Keeper, state: str) -> str needs { std.sys.Clock, sys.Linux } fails { std.os.Errno } {
+    let file = sys.Linux.memory()?
+    defer { let _ = sys.Linux.close(file) }
+    write_all(file, std.bytes.of_str(state).view_of())
+    if k.try_out(file)? is .Some(why) { return why }
+    let all = descriptors(state)
+    all.push(file)
+    for one in all { let _ = sys.Linux.inherit(one, 1) ?? 0 }
+    let code: i32 = 0
+    let _ = sys.Linux.go_on_as(std.bytes.of_str(k.program).view_of(), std.bytes.of_str("now $file").view_of()) catch { std.os.Errno { code: own } => {
+        code = own
+        0i32
+    } }
+    // No worker may take them along.
+    for one in all { let _ = sys.Linux.inherit(one, 0) ?? 0 }
+    "${k.program} cannot be started: ${said_by_system(code)}."
+}
+
+/// Starts the new program beside this one, to see whether it could take over with the configuration as it is. Why not, or nothing.
+priv fn Keeper.try_out(k: Keeper, state: i32) -> Option<str> needs { std.sys.Clock, sys.Linux } fails { std.os.Errno } {
+    let said = sys.Linux.memory()?
+    defer { let _ = sys.Linux.close(said) }
+    let child = sys.Linux.fork()?
+    if child == 0 {
+        for own in [1i32, 2] {
+            let _ = sys.Linux.instead(said, own) ?? 0
+            let _ = sys.Linux.inherit(own, 1) ?? 0
+        }
+        let _ = sys.Linux.inherit(state, 1) ?? 0
+        let _ = sys.Linux.go_on_as(std.bytes.of_str(k.program).view_of(), std.bytes.of_str("trial $state").view_of()) catch { std.os.Errno { code } => {
+            announce("${k.program} cannot be started: ${said_by_system(code)}.")
+            0i32
+        } }
+        let _ = sys.Linux.leave(1)
+    }
+    let until = steady() + TRIAL
+    let status: i32 = 0
+    while sys.Linux.ended_one(child, mut status)? == 0 {
+        if steady() >= until {
+            let _ = sys.Linux.kill(child, sys.KILL) ?? 0
+            while (sys.Linux.ended_one(child, mut status) ?? 1) == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+            return .Some("${read_all(said, MOST_SAID)}It was not ready after ${TRIAL / 1000} seconds.")
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+    }
+    let text = std.text.trim(read_all(said, MOST_SAID))
+    if status == 0 && text.ends_with(IS_READY) { return .None }
+    if text != "" { return .Some(text) }
+    .Some("The new server has ended ${if status & 0x7f != 0 { "by signal ${status & 0x7f}" } else { "with the answer ${status >> 8}" }}, without a word.")
+}
+
+/// What the program leaves behind if it was started by the one before it, and None otherwise.
+fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+    let .Some(word) = std.sys.Env.var(BEFORE) else { return .None }
+    let words = word.split(" ")
+    let file = descriptor(words, 1)
+    if file < 0 { return .None }
+    let state = read_all(file, 100_000_000)
+    let first = (state.split("\n"))[0].split(" ")
+    let is_trial = words[0] == "trial"
+    // Somebody who starts a server with the same variables is nobody's heir.
+    if first[0] != "bloodgate" || descriptor(first, 3) != (if is_trial { sys.Linux.parent() } else { sys.Linux.process() }) { return .None }
+    let _ = sys.Linux.close(file)
+    if !is_trial { return .Some(go_on_with(state)) }
+    let _ = sys.Linux.deaf() ?? 0
+    if figure(first, 1) != LANGUAGE || figure(first, 2) != sys.Linux.layout() {
+        announce("bloodgate $VERSION cannot take over from bloodgate ${text_in(first, 4)}. End this one with \"bloodgate stop\", and start the new one.")
+        return .Some(1)
+    }
+    let (k, _) = keeper_from(state)
+    let next = k.first_look() catch { Unfit { why } => {
+        announce(why)
+        return .Some(1)
+    } }
+    for door in next.doors { if !has_door(k.doors, door.wanted) { door.close() } }
+    announce(IS_READY)
+    .Some(0)
+}
+
+/// Goes on where the program before has stopped. Its workers still answer until there are others.
+priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+    let (k, asked) = keeper_from(state)
+    for one in descriptors(state) { let _ = sys.Linux.inherit(one, 0) ?? 0 }
+    for line in state.lines() {
+        let words = line.split(" ")
+        match words[0] {
+            "part" => { let _ = sys.Linux.adopt_part(figure(words, 1).to_u32(), descriptor(words, 2)) ?? 0 }
+            "bell" => { let _ = sys.Linux.adopt_bell(descriptor(words, 1)) ?? 0 }
+            "sessions" => { let _ = tls.Engine.use_keys(bytes_in(words, 1).view_of()) }
+            _ => ()
+        }
+    }
+    k.arrive() catch { Unfit { why } => { k.say(.Error, why) } }
+    k.signals = sys.Linux.signals() ?? -1
+    // A new worker must not hold this line open.
+    if asked >= 0 { k.callers.push(asked) }
+    let done = k.take_over()
+    let text = done.1
+    if done.0 {
+        text = "${config.Options {}.product} $VERSION has taken over as process ${sys.Linux.process()}."
+        k.say(.Info, text)
+        let left: u64 = 0
+        for mate in k.mates { if mate.place.is_none() { left += sys.Linux.cell(mate.seat, OPEN) } }
+        if left > 0 { text = "$text\n${count(left, "visitor", "visitors")} may still get their answers from the one before." }
+        text = "${done.1}\n$text"
+    }
+    if asked >= 0 {
+        let _ = k.callers.pop() ?? asked
+        reply(asked, done.0, text)
+        let _ = sys.Linux.close(asked)
+    }
+    k.run()
+}
+
+priv fn Keeper.first_look(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
+    k.arrive()?
+    k.prepare()?
+}

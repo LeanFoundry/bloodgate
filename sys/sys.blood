@@ -96,6 +96,14 @@ pub extern service Linux {
     fn set_cell(seat: i32, cell: u32, to: u64) -> i32 = "bloodgate_set_cell"
     fn seat() -> i32 = "bloodgate_seat"
     fn clock() -> u64 = "bloodgate_clock"
+    fn part(which: u32) -> i32 = "bloodgate_part"
+    fn bell_of(seat: u32) -> i32 = "bloodgate_bell_of"
+    fn layout() -> u64 = "bloodgate_layout"
+    fn adopt_part(which: u32, file: i32) -> i32 fails { std.os.Errno } = "bloodgate_adopt_part"
+    fn adopt_bell(bell: i32) -> i32 fails { std.os.Errno } = "bloodgate_adopt_bell"
+    fn inherit(what: i32, is_wanted: i32) -> i32 fails { std.os.Errno } = "bloodgate_inherit"
+    fn go_on_as(path: [u8], value: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_go_on_as"
+    fn ended_one(process: i32, mut status: i32) -> i32 fails { std.os.Errno } = "bloodgate_ended_one"
 }
 
 /// Numbers of signals.

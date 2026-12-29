@@ -14,7 +14,6 @@ fn Keeper.visitors_now(k: Keeper) -> u64 needs { sys.Linux } {
 }
 
 fn Keeper.status(k: Keeper) -> str needs { std.sys.Clock, sys.Linux } {
-    let .Some(setup) = k.setup else { return "" }
     let now = steady()
     let out = "${config.Options {}.product} $VERSION runs as process ${sys.Linux.process()}, for ${how_long((now - k.began) / 1000)} now.\n\n"
     let doors: Vec<str> = []
@@ -22,7 +21,7 @@ fn Keeper.status(k: Keeper) -> str needs { std.sys.Clock, sys.Linux } {
     let user = if k.rights is .Some(rights) { ", as the user ${rights.name}" } else { "" }
     let rows: [(str, str); 5] = [
         ("Configuration  ", "${k.path}, read ${how_long((now - k.read) / 1000)} ago"),
-        ("Sites          ", "${setup.config.sites.len()}"),
+        ("Sites          ", if k.setup is .Some(setup) { "${setup.config.sites.len()}" } else { "?" }),
         ("Listening on   ", std.text.join(doors, "\n                 ")),
         ("Workers        ", "${k.workers}$user, with epoll"),
         ("Connections    ", "${k.visitors_now()}"),
@@ -34,6 +33,7 @@ fn Keeper.status(k: Keeper) -> str needs { std.sys.Clock, sys.Linux } {
     }
     if !before.is_empty() { out.push("\nSome visitors still get answers that began with ${count(before.len(), "configuration", "configurations")} before this one.\n") }
     if k.is_refused { out.push("\nThe configuration was changed since then, but not taken over. See why with: bloodgate check ${k.path}\n") }
+    if k.has_newer() { out.push("\nThe program was changed since then. Have the new one take over with: bloodgate restart\n") }
     for one in k.paused { out.push("\n${one.address} is paused. Send requests there again with: bloodgate resume ${one.address}\n") }
     if k.is_ending {
         let time = if k.due is .Some(due) { ", for ${how_long((due.saturating_sub(now) + 999) / 1000)} at most" } else { "" }

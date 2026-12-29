@@ -491,12 +491,32 @@ struct row {
 static struct row *rows;
 static uint64_t row_count;
 
+/* Memory that all processes share which are forked from now on. It is a file, so that the next program can go on with it. */
+static void *shared(uint64_t size, int *file) {
+    int own = memfd_create("bloodgate-shared", MFD_CLOEXEC);
+    if (own < 0)
+        return 0;
+    void *all = ftruncate(own, (off_t)size) < 0 ? MAP_FAILED : mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, own, 0);
+    if (all == MAP_FAILED) {
+        int code = errno;
+        close(own);
+        errno = code;
+        return 0;
+    }
+    *file = own;
+    return all;
+}
+
+/* The files of the four parts: limits, facts, lines and numbers. */
+#define PARTS 4
+static int files[PARTS] = {-1, -1, -1, -1};
+
 int32_t bloodgate_share(uint64_t count) {
     /* Whoever has forked keeps the counters of before, so that a new configuration forgets nothing. */
     if (rows)
         return 0;
-    void *all = mmap(0, count * sizeof(struct row), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (all == MAP_FAILED)
+    void *all = shared(count * sizeof(struct row), &files[0]);
+    if (!all)
         return -1;
     rows = all;
     row_count = count;
@@ -865,12 +885,14 @@ int32_t bloodgate_next_please(int32_t line, int32_t member) {
 /* Another configuration begins. Processes that are forked later share all that is noted. */
 int32_t bloodgate_slots(void) {
     if (!slots) {
-        void *all = mmap(0, SLOTS * sizeof(struct slot), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (all == MAP_FAILED)
+        void *all = shared(SLOTS * sizeof(struct slot), &files[1]);
+        if (!all)
             return -1;
-        void *places = mmap(0, sizeof(struct lines), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (places == MAP_FAILED) {
+        void *places = shared(sizeof(struct lines), &files[2]);
+        if (!places) {
             munmap(all, SLOTS * sizeof(struct slot));
+            close(files[1]);
+            files[1] = -1;
             return -1;
         }
         lines = places;
@@ -1017,8 +1039,8 @@ static uint64_t (*ledger)[CELLS];
 int32_t bloodgate_ledger(void) {
     if (ledger)
         return 0;
-    void *all = mmap(0, SEATS * sizeof *ledger, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (all == MAP_FAILED)
+    void *all = shared(SEATS * sizeof *ledger, &files[3]);
+    if (!all)
         return -1;
     ledger = all;
     return 0;
@@ -1067,3 +1089,88 @@ uint64_t bloodgate_clock(void) {
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
+
+/* The next program */
+
+/* The file of a part of the shared memory, or -1 if nothing needed it yet. */
+int32_t bloodgate_part(uint32_t which) { return which < PARTS ? files[which] : -1; }
+
+/* The bell of the worker with this seat, or -1. */
+int32_t bloodgate_bell_of(uint32_t seat) { return seat < bell_count ? bells[seat] : -1; }
+
+/* Another program can go on with the shared memory only if this number is the same there. */
+uint64_t bloodgate_layout(void) {
+    const uint64_t sizes[] = {sizeof(struct row), sizeof(struct slot), SLOTS, FACTS, sizeof(struct lines), SEATS, CELLS, NAMED};
+    uint64_t all = 14695981039346656037u;
+    for (uint32_t n = 0; n < sizeof sizes / sizeof *sizes; n++)
+        all = (all ^ sizes[n]) * 1099511628211u;
+    return all;
+}
+
+/* Goes on with a part that the program before has left. */
+int32_t bloodgate_adopt_part(uint32_t which, int32_t file) {
+    struct stat found;
+    if (which >= PARTS || files[which] >= 0 || fstat(file, &found) < 0 || !found.st_size) {
+        errno = EINVAL;
+        return -1;
+    }
+    void *all = mmap(0, (size_t)found.st_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, file, 0);
+    if (all == MAP_FAILED)
+        return -1;
+    files[which] = file;
+    if (which == 0) {
+        rows = all;
+        row_count = (uint64_t)found.st_size / sizeof(struct row);
+    } else if (which == 1) {
+        slots = all;
+    } else if (which == 2) {
+        lines = all;
+    } else {
+        ledger = all;
+    }
+    return 0;
+}
+
+int32_t bloodgate_adopt_bell(int32_t bell) {
+    if (bell_count == SEATS) {
+        errno = EINVAL;
+        return -1;
+    }
+    bells[bell_count++] = bell;
+    return 0;
+}
+
+/* Whether the next program gets this descriptor. */
+int32_t bloodgate_inherit(int32_t what, int32_t is_wanted) { return fcntl(what, F_SETFD, is_wanted ? 0 : FD_CLOEXEC); }
+
+/* This process goes on with the program at a path, with the words that it was started with. `value` is what the program finds in its
+ * environment under BLOODGATE_BEFORE. Comes back only if that is not possible. */
+int32_t bloodgate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *value, uint64_t value_length) {
+    static char program[4096], before[64], words[65536];
+    char *all[64];
+    uint32_t count = 0;
+    if (name_of(path, length, program) < 0)
+        return -1;
+    if (value_length >= sizeof before) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(before, value, value_length);
+    before[value_length] = 0;
+    int file = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (file < 0)
+        return -1;
+    ssize_t end = read(file, words, sizeof words - 1);
+    close(file);
+    for (char *at = words; end > 0 && at < words + end && count < 63; at += strlen(at) + 1)
+        all[count++] = at;
+    if (!count)
+        all[count++] = program;
+    all[count] = 0;
+    if (setenv("BLOODGATE_BEFORE", before, 1) < 0)
+        return -1;
+    return execv(program, all);
+}
+
+/* Whether this child has ended. */
+int32_t bloodgate_ended_one(int32_t process, int32_t *status) { return waitpid(process, status, WNOHANG); }

@@ -29,22 +29,24 @@ struct Keeper {
     /// Where the configuration is, and the folder that its names begin in.
     path: str
     folder: str
-    /// None in a worker, which has taken it.
-    setup: Option<Setup>
-    workers: u64
-    rights: Option<Rights>
-    doors: Vec<Door>
-    logs: Vec<Log>
+    /// The program that takes over with a restart.
+    program: str
+    /// None in a worker, which has taken it, and before the first one is read.
+    setup: Option<Setup> = .None
+    workers: u64 = 0
+    rights: Option<Rights> = .None
+    doors: Vec<Door> = []
+    logs: Vec<Log> = []
     mates: Vec<Mate> = []
     /// Places that need a worker, and when.
     empty: Vec<(u64, u64)> = []
-    signals: i32
+    signals: i32 = -1
     /// Through this line, workers that leave give their visitors to the others.
     passage: (i32, i32)
     /// Turns what is counted into numbers, for all configurations alike.
-    counting: std.crypto.SipKey
+    counting: Vec<u8> = []
     /// The key for the cookies of those who stay with an application. Empty as long as no group wants them.
-    visitors: Vec<u8>
+    visitors: Vec<u8> = []
     pid_file: Option<str> = .None
     /// When everybody has to be gone, if the server ends.
     is_ending: bool = false
@@ -59,16 +61,28 @@ struct Keeper {
     /// Applications that get no requests because somebody has said so.
     paused: Vec<Resting> = []
     /// When the server has started, and when it has read its configuration.
-    began: u64
-    read: u64
+    began: u64 = 0
+    read: u64 = 0
     /// How many configurations there were before this one.
     round: u64 = 0
     /// Whether the configuration has changed since then, but something is wrong with it.
     is_refused: bool = false
 }
 
+fn Keeper.new(path: str, folder: str, program: str) -> Keeper { Keeper { path: path.clone(), folder: folder.clone(), program: program.clone(), passage: (-1, -1) } }
+
 /// Why the server does not start, or does not change.
 struct Unfit { why: str }
+
+/// A configuration that nothing is wrong with, and what it needs.
+struct Coming {
+    setup: Setup
+    doors: Vec<Door>
+    logs: Vec<Log>
+    /// What people should know about it.
+    said: str
+    open: Vec<str>
+}
 
 /// Writes a line for the people who run the server, before it knows how they want it.
 fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$line\n").view_of()) }
@@ -200,7 +214,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
             for line in no_logins(setup.config, folder) { report(setup.config.messages_json, .Warning, line) }
         }
         let is_json = setup.config.messages_json
-        match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other, k.passage, place, k.workers)) {
+        match (try serve(move setup, ears(k.doors, place, k.workers), std.mem.take(mut k.logs), other, k.passage, place, k.workers)) {
             .Ok(_) => { code = 0 }
             .Err(e) => { report(is_json, .Error, "a worker cannot go on: ${e.kind.message()}") }
         }
@@ -266,11 +280,20 @@ priv fn Keeper.about(k: Keeper) -> str {
 
 fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } else { "$number $more" } }
 
-/// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was.
-priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
+/// Reads the configuration as it is now, and opens what it needs. Nothing changes for visitors.
+fn Keeper.prepare(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
     let (model, sources) = read_configuration(k.path)?
+    let said = ""
+    if k.setup.is_none() {
+        k.workers = std.num.max(model.workers ?? usual_workers(), 1)
+        if sys.Linux.user() == 0 {
+            k.rights = find_rights(model.user, std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") catch { Unknown { why } => { fail Unfit { why } } }
+        }
+    } else if (model.workers ?? k.workers) != k.workers {
+        said = "What stands behind \"workers\" counts from the next start on: bloodgate restart\n"
+    }
     let open = open_numbers(model, sources)
-    let said = if (model.workers ?? k.workers) != k.workers { "What stands behind \"workers\" counts from the next start on.\n" } else { "" }
+    if k.setup.is_none() && k.rights is .Some(own) { open.append_move(own.complain(model)) }
     let logs = open_logs(model)?
     let doors = open_doors(model, k.doors, k.workers) catch { Shut { why } => {
         for log in logs { let _ = sys.Linux.close(log.descriptor) }
@@ -279,13 +302,23 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.secure()?
     setup.open_to_tls(sources)?
-    setup.count_by(k.counting)
+    let key: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(k.counting.len(), 16) { key[i] = k.counting[i] }
+    setup.count_by(std.crypto.SipKey.from_bytes(key))
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
     setup.know_visitors(mut k.visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    Coming { setup: move setup, doors, logs, said, open }
+}
+
+/// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was.
+priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
+    let next = k.prepare()?
+    let Coming { setup, doors, logs, said, open } = move next
     said.push(k.keep_paused(setup.config))
     setup.number(mut k.names)
     let _ = sys.Linux.set_cell(OF_KEEPER, READ_AT, seconds())
+    let _ = sys.Linux.set_cell(OF_KEEPER, WORKERS, k.workers)
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
@@ -414,8 +447,11 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
 }
 
 /// Runs a server with this configuration. Returns what the program leaves behind.
-fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
-    let k = begin_keeper(path) catch { Unfit { why } => {
+fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } { keep_as(path, own_program()) }
+
+/// Runs a server that another program takes over from when somebody wants that.
+fn keep_as(path: str, program: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+    let k = begin_keeper(path, program) catch { Unfit { why } => {
         announce(why)
         return 1
     } }
@@ -429,6 +465,11 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
         return 1
     }
     for door in k.doors { k.say(.Info, "listening on ${door.name}") }
+    k.run()
+}
+
+/// Does all that comes until the server has ended.
+fn Keeper.run(mut k: Keeper) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     k.stay() catch { std.sys.IoError { kind, .. } => {
         k.say(.Error, "the server cannot go on: ${kind.message()}")
         k.tell(STOP, -1)
@@ -438,48 +479,38 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
     0
 }
 
-priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
-    let folder = folder_for(path)
-    let _ = sys.Linux.enter(std.bytes.of_str(folder).view_of()) catch { std.os.Errno { code } => {
-        fail Unfit { why: "the folder $folder cannot be entered: ${said_by_system(code)}" }
+/// Goes where the names in the configuration begin.
+fn Keeper.arrive(mut k: Keeper) needs { std.sys.Fs, sys.Linux } fails { Unfit } {
+    k.folder = folder_for(k.path)
+    let _ = sys.Linux.enter(std.bytes.of_str(k.folder).view_of()) catch { std.os.Errno { code } => {
+        fail Unfit { why: "the folder ${k.folder} cannot be entered: ${said_by_system(code)}" }
     } }
     let _ = sys.Linux.room() ?? 0
+}
+
+priv fn begin_keeper(path: str, program: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
+    let k = Keeper.new(path, "", program)
+    k.arrive()?
     let _ = sys.Linux.ledger() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for what is counted: ${said_by_system(code)}" } } }
-    let signals = sys.Linux.signals() catch { std.os.Errno { code } => {
+    k.signals = sys.Linux.signals() catch { std.os.Errno { code } => {
         fail Unfit { why: "the system does not hand over signals: ${said_by_system(code)}" }
     } }
-    let (model, sources) = read_configuration(path)?
-    let rights: Option<Rights> = .None
-    if sys.Linux.user() == 0 {
-        rights = find_rights(model.user, std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") catch { Unknown { why } => {
-            fail Unfit { why }
-        } }
-    }
-    let workers = model.workers ?? usual_workers()
-    if workers == 0 { workers = 1 }
-    let logs = open_logs(model)?
-    let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
-    for line in open_numbers(model, sources) { report(model.messages_json, .Warning, line) }
-    if rights is .Some(own) { for line in own.complain(model) { report(model.messages_json, .Warning, line) } }
-    let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    setup.secure()?
-    setup.open_to_tls(sources)?
-    let counting = std.crypto.SipKey.random() catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    setup.count_by(counting)
-    setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
-    setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
-    let visitors: Vec<u8> = []
-    setup.know_visitors(mut visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    let office = open_office() catch { std.os.Errno { code } => {
+    k.counting = std.sys.Random.bytes(16) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    let next = k.prepare()?
+    let Coming { setup, doors, logs, said: _, open } = move next
+    for line in open { report(setup.config.messages_json, .Warning, line) }
+    k.office = open_office() catch { std.os.Errno { code } => {
         report(setup.config.messages_json, .Warning, "commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
-    let passage: (i32, i32) = (-1, -1)
-    let _ = sys.Linux.line(mut passage.0, mut passage.1) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    let names: Vec<str> = []
-    setup.number(mut names)
-    for (cell, number) in [(STARTED, seconds()), (READ_AT, seconds()), (WORKERS, workers), (PROCESS, sys.Linux.process().to_u64())] { let _ = sys.Linux.set_cell(OF_KEEPER, cell, number) }
-    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, passage, counting, office, visitors, names, began: steady(), read: steady() }
+    let _ = sys.Linux.line(mut k.passage.0, mut k.passage.1) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.number(mut k.names)
+    for (cell, number) in [(STARTED, seconds()), (READ_AT, seconds()), (WORKERS, k.workers), (PROCESS, sys.Linux.process().to_u64())] { let _ = sys.Linux.set_cell(OF_KEEPER, cell, number) }
+    k.setup = .Some(move setup)
+    k.doors = doors
+    k.logs = logs
+    k.began = steady()
+    k.read = k.began
     k.remember_paused()
     k
 }
@@ -542,6 +573,11 @@ priv fn Keeper.follow(mut k: Keeper, line: i32, word: str) needs { std.sys.Net, 
             let done = k.reopen()
             reply(line, done.0, std.text.trim_end(done.1))
         }
+        "restart" => {
+            // The program that has taken over answers.
+            let why = k.restart(line)
+            reply(line, false, why)
+        }
         "status" => { reply(line, true, k.status()) }
         "quit" | "stop" => {
             if word == "quit" { k.quit("somebody has said \"quit\"") } else { k.end(.Some(SOON), true, "somebody has said \"stop\"") }
@@ -558,7 +594,7 @@ priv fn Keeper.follow(mut k: Keeper, line: i32, word: str) needs { std.sys.Net, 
 }
 
 /// Changes the configuration, and says how that went.
-priv fn Keeper.take_over(mut k: Keeper) -> (bool, str) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+fn Keeper.take_over(mut k: Keeper) -> (bool, str) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     if k.is_ending { return (false, "The server ends right now, so nothing new is taken over.") }
     let done: (bool, str) = match (try k.change()) {
         .Ok(said) => (true, said.clone())
@@ -585,6 +621,9 @@ priv fn Keeper.obey(mut k: Keeper, signal: i32) needs { std.sys.Net, std.sys.Uni
         }
         sys.USR1 => {
             let _ = k.reopen()
+        }
+        sys.USR2 => {
+            let _ = k.restart(-1)
         }
         sys.QUIT => { k.quit("SIGQUIT has come") }
         sys.TERM => { k.end(.Some(SOON), true, "SIGTERM has come") }
