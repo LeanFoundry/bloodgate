@@ -116,7 +116,7 @@ priv fn next_control(b: [u8], from: u64) -> u64 {
 }
 
 /// Whether a part of the bytes is this word, whose letters are small.
-priv fn is(b: [u8], from: u64, to: u64, word: str) -> bool { std.bytes.eq_ignore_ascii_case(b, from, to, word) }
+priv fn is(b: [u8], from: u64, to: u64, word: str) -> bool { to - from == word.len() && std.bytes.eq_ignore_ascii_case(b, from, to, word) }
 
 /// Whether these bytes are this word in large or small letters.
 pub fn same(b: [u8], word: str) -> bool { is(b, 0, b.len(), word) }

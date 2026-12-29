@@ -57,6 +57,24 @@ test "the requests of the standard, plain and packed" {
     expect(out.view_of().eq(bytes_of("418cf1e3c2e5f23a6ba0ab90f4ff 5886a8eb10649cbf 408825a849e95ba97d7f8925a849e95bb8e8b4bf be")), "what is written")?
 }
 
+test "headers whose values hardly ever repeat keep their names, and push nothing out" {
+    let encoder = Encoder.new()
+    let decoder = Decoder.new()
+    for name in ["Age", "ETag", "Location", "Content-Range", "Last-Modified", "Content-Length"] {
+        // The second time looks the same, as nothing was kept from the first.
+        let first: Vec<u8> = []
+        for turn in 0..2 {
+            let out = std.bytes.Bytes.new()
+            encoder.field(std.bytes.of_str(name), b"12", mut out)
+            let fields = Fields {}
+            let is_read = decoder.read(out.view_of().to_vec(), 4096, mut fields) == .Good
+            expect(is_read && written(fields) == "${name.lower()}=12\n", "$name, turn $turn: ${written(fields)}")?
+            if turn == 0 { first = out.view_of().to_vec() }
+            expect(out.view_of().eq(first), "$name was kept")?
+        }
+    }
+}
+
 test "what is written can be read, for every byte and every length" {
     let encoder = Encoder.new()
     let decoder = Decoder.new()

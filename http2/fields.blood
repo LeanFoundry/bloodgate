@@ -342,7 +342,12 @@ priv fn known_name(name: [u8]) -> u64 {
 
 /// Writes one header. The name may have large letters.
 pub fn Encoder.field(mut encoder: Encoder, name: [u8], value: [u8], mut to: std.bytes.Bytes) {
-    let number: u64 = 0
+    let number = unique_number(name)
+    if number > 0 {
+        write_number(number, 4, 0, mut to)
+        write_text(value, mut to)
+        return
+    }
     for age in 0..encoder.table.count() {
         let entry = encoder.table.entries[encoder.table.entries.len() - 1 - age]
         if entry.name.to_u64() != name.len() || !is_name(name, encoder.table.name(entry)) { continue }
@@ -358,7 +363,7 @@ pub fn Encoder.field(mut encoder: Encoder, name: [u8], value: [u8], mut to: std.
     if is_secret {
         // Nobody can guess it from the size of a block then.
         write_number(number, 4, 0x10, mut to)
-    } else if is_unique(name) || name.len() + value.len() + OVERHEAD > encoder.table.most / 4 * 3 {
+    } else if name.len() + value.len() + OVERHEAD > encoder.table.most / 4 * 3 {
         write_number(number, 4, 0, mut to)
     } else {
         write_number(number, 6, 0x40, mut to)
@@ -374,15 +379,16 @@ pub fn Encoder.field(mut encoder: Encoder, name: [u8], value: [u8], mut to: std.
     write_text(value, mut to)
 }
 
-/// These hardly ever come twice, and would push out others.
-priv fn is_unique(name: [u8]) -> bool {
+/// The number of a name in `KNOWN` whose values hardly ever come twice, and would push out others. 0 for all other names.
+priv fn unique_number(name: [u8]) -> u64 {
     match name.len() {
-        3 => http.same(name, "age"),
-        4 => http.same(name, "etag"),
-        8 => http.same(name, "location"),
-        13 => http.same(name, "content-range") || http.same(name, "last-modified"),
-        14 => http.same(name, "content-length"),
-        _ => false,
+        3 if http.same(name, "age") => 21
+        4 if http.same(name, "etag") => 34
+        8 if http.same(name, "location") => 46
+        13 if http.same(name, "content-range") => 30
+        13 if http.same(name, "last-modified") => 44
+        14 if http.same(name, "content-length") => 28
+        _ => 0
     }
 }
 
