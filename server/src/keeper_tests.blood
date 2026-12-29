@@ -221,6 +221,34 @@ test "a server answers, takes over a new configuration, replaces a worker that f
     }
 }
 
+test "a request that comes while the server ends still gets its answer" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-last"
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://a.test {\n listen unix:$door\n respond 200 here\n}\n")?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(talk(door, LAST_ONE).ends_with("here"), "an answer")?
+        let kept = std.sys.Unix.connect(door)?
+        defer { std.sys.Net.close_quiet(move kept) }
+        std.sys.Net.send(kept, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")?
+        let first = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(first.view_of().to_vec()).ends_with("here") { if std.sys.Net.recv_upto(kept, mut first, 65536)? == 0 { break } }
+        expect(std.text.from_utf8_lossy(first.into_vec()).ends_with("here"), "the first answer")?
+        let _ = sys.Linux.kill(keeper, sys.TERM)?
+        wait_a_moment()
+        std.sys.Net.send(kept, b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n") ?? ()
+        let last = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(kept, mut last, 65536) ?? 0) > 0 {}
+        let text = std.text.from_utf8_lossy(last.into_vec())
+        expect(text.ends_with("here") && text.lower().contains("connection: close"), "the last answer, not \"$text\"")?
+        expect(ends_well(keeper), "the end")?
+    }
+}
+
 /// How long a process has worked so far, in hundredths of a second.
 priv fn work_of(process: str) -> u64 needs { std.sys.Fs } {
     let words = (std.sys.Fs.read_text("/proc/$process/stat") ?? "").split(" ")

@@ -23,7 +23,7 @@ const TURN: u64 = 4_194_304
 priv const DRAINED: u64 = 65536
 /// How long an answer has time to arrive before the connection is cut.
 const LINGER: u64 = 2000
-/// How long somebody who has only just come may take to say something when the server ends.
+/// How long a visitor who waits may take to say something when the server ends.
 const MOMENT: u64 = 1000
 /// After a change, a visitor with TLS can still ask here for so long. Its keys cannot go to another worker.
 const STAYS: u64 = 5000
@@ -469,12 +469,12 @@ priv fn Worker.rest(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.
     }
     // Whoever has said goodbye asks for nothing more.
     let is_over = w.clients[i].line >= 0 && tls.Engine.is_over(w.clients[i].line) != 0
-    if is_over || w.is_leaving && !w.hands_on {
+    if is_over {
         w.close(i)
         return
     }
     if w.hand_on(i) { return }
-    let time = if w.is_leaving { STAYS } else { w.clients[i].limits.idle.to_u64() }
+    let time = if w.is_leaving { if w.hands_on { STAYS } else { MOMENT } } else { w.clients[i].limits.idle.to_u64() }
     w.limit(i, time)
     w.watch(i, R)
 }
@@ -929,7 +929,8 @@ priv fn Worker.leave(mut w: Worker, hands_on: bool) needs { std.sys.Net, std.sys
             w.limit(i, STAYS)
             continue
         }
-        if w.clients[i].came.requests > 0 && w.clients[i].rx.is_empty() { w.close(i) } else if w.clients[i].came.requests == 0 { w.limit(i, MOMENT) }
+        // Its next request may be on the way already. The answer to that one says that it was the last.
+        if w.clients[i].came.requests == 0 || w.clients[i].rx.is_empty() { w.limit(i, MOMENT) }
     }
 }
 
