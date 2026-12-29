@@ -1,0 +1,153 @@
+// Translated from jetgate (Apache-2.0).
+/// What is known about each application: whether it is well, and whether it may be asked at all. All workers share it, so what one of
+/// them finds out holds for the others at once, and it stays when the configuration changes.
+namespace bloodgate
+
+/// Left out until its checks pass.
+const OUT: u64 = 0xffff_ffff_ffff_ffff
+
+/// The facts in a slot of [[sys.Linux]]. The first two have these numbers there too, as BUSY and KEPT.
+const UNDER_WAY: u32 = 0
+/// Somebody has said that it gets no requests, so nobody may forget it.
+const PAUSED: u32 = 1
+/// Requests that have failed one after the other.
+priv const FAILED_NOW: u32 = 2
+/// Until when it is left out. Zero: it is well. A time that has passed: the next request finds out.
+priv const UNTIL: u32 = 3
+/// Somebody has been sent to find out, so an answer means that it is back.
+priv const TRIED: u32 = 4
+/// Whatever is under way there has to end.
+const ENDED: u32 = 5
+/// Checks say when it is back, and not the requests.
+priv const CHECKED: u32 = 6
+/// It has been checked before.
+priv const KNOWN: u32 = 7
+/// When it came back. Zero: it was never away.
+priv const BACK: u32 = 8
+/// Since when it is as it is.
+const SINCE: u32 = 9
+
+/// How one of them is. Those that belong to no group have none, and are always well.
+@derive(Copy, Eq)
+struct Health { slot: i32 = -1 }
+
+/// How it is, for people.
+@derive(Copy, Eq)
+enum State {
+    Well,
+    /// It gets no requests until its checks pass.
+    Out,
+    /// It gets none for this many thousandths of a second more.
+    OutFor(u64),
+    /// The time that it was left out for is over. The next request finds out whether it is back.
+    Unsure,
+}
+
+/// Finds room for all applications of the configuration, in memory that the workers share which are started later.
+fn Setup.share_health(setup: Setup, now: u64) needs { sys.Linux } fails { std.os.Errno } {
+    let _ = sys.Linux.slots()?
+    for group in setup.config.groups {
+        for member in group.members {
+            let .Some(health) = health_of(group.name, member.address.written()) else { fail std.os.Errno { code: std.os.ENOMEM } }
+            health.expect_checks(false, now)
+        }
+    }
+}
+
+/// What is known about an address in a group, also from the configuration before this one. None if there are too many.
+fn health_of(group: str, address: str) -> Option<Health> needs { sys.Linux } {
+    let key = std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("$group\n$address")), 0) | 1
+    let slot = sys.Linux.slot(key)
+    if slot > 0 { .Some(Health { slot }) } else { .None }
+}
+
+fn Health.fact(h: Health, which: u32) -> u64 needs { sys.Linux } { sys.Linux.fact(h.slot, which) }
+
+fn Health.is(h: Health, which: u32) -> bool needs { sys.Linux } { h.slot > 0 && sys.Linux.fact(h.slot, which) != 0 }
+
+/// Says whether checks decide from now on.
+fn Health.expect_checks(h: Health, is_checked: bool, now: u64) needs { sys.Linux } {
+    let _ = sys.Linux.set_fact(h.slot, CHECKED, if is_checked { 1 } else { 0 })
+    if !is_checked && h.is_out() { h.set(0, "", now) }
+}
+
+/// Whether nobody has checked it before. Says so once.
+fn Health.is_new(h: Health) -> bool needs { sys.Linux } { sys.Linux.set_fact(h.slot, KNOWN, 1) == 0 }
+
+/// Whether requests go there, or may try it.
+fn Health.is_open(h: Health, now: u64) -> bool needs { sys.Linux } { h.fact(UNTIL) <= now }
+
+/// Whether it is left out until its checks pass.
+fn Health.is_out(h: Health) -> bool needs { sys.Linux } { h.fact(UNTIL) == OUT }
+
+/// Whether a request may go there. Once the time is over that it was left out for, a single one finds out whether it is back.
+fn Health.takes(h: Health, now: u64, pause: u64) -> bool needs { sys.Linux } {
+    let until = h.fact(UNTIL)
+    if until == 0 { return true }
+    if until > now || sys.Linux.change_fact(h.slot, UNTIL, until, now + pause) == 0 { return false }
+    let _ = sys.Linux.set_fact(h.slot, TRIED, 1)
+    true
+}
+
+/// A request goes there although it is left out, because there is nobody else.
+fn Health.try_anyway(h: Health) needs { sys.Linux } {
+    if h.is(UNTIL) { let _ = sys.Linux.set_fact(h.slot, TRIED, 1) }
+}
+
+/// A request has got no answer. After so many in a row it is left out for a while, or until its checks pass.
+fn Health.has_failed(h: Health, failures: u32, pause: u64, why: str, now: u64) needs { sys.Linux } {
+    if failures == 0 || h.slot <= 0 { return }
+    let was_out = h.is(UNTIL)
+    if !was_out && sys.Linux.add_fact(h.slot, FAILED_NOW, 1) < failures.to_u64() { return }
+    let _ = sys.Linux.set_fact(h.slot, FAILED_NOW, 0)
+    let _ = sys.Linux.set_fact(h.slot, TRIED, 0)
+    let until = if h.is(CHECKED) { OUT } else { now + pause }
+    if was_out { let _ = sys.Linux.set_fact(h.slot, UNTIL, until) } else { h.set(until, why, now) }
+}
+
+fn Health.has_answered(h: Health, now: u64) needs { sys.Linux } {
+    if h.is(FAILED_NOW) { let _ = sys.Linux.set_fact(h.slot, FAILED_NOW, 0) }
+    // Answers that were under way before it failed say nothing.
+    if h.is(UNTIL) && !h.is(CHECKED) && sys.Linux.set_fact(h.slot, TRIED, 0) != 0 { h.set(0, "", now) }
+}
+
+/// Its checks have failed. Returns whether that is new.
+fn Health.leave_out(h: Health, why: str, now: u64) -> bool needs { sys.Linux } {
+    let is_new = !h.is_out()
+    if is_new { h.set(OUT, why, now) } else { let _ = sys.Linux.note(h.slot, std.bytes.of_str(why)) }
+    is_new
+}
+
+/// Its checks pass again. Returns for how many thousandths of a second it was left out.
+fn Health.take_back(h: Health, now: u64) -> u64 needs { sys.Linux } {
+    let since = h.fact(SINCE)
+    h.set(0, "", now)
+    now.saturating_sub(since)
+}
+
+priv fn Health.set(h: Health, until: u64, why: str, now: u64) needs { sys.Linux } {
+    let _ = sys.Linux.set_fact(h.slot, SINCE, now)
+    let _ = sys.Linux.note(h.slot, std.bytes.of_str(why))
+    if until == 0 { h.is_back(now) }
+    let _ = sys.Linux.set_fact(h.slot, UNTIL, until)
+}
+
+fn Health.is_back(h: Health, now: u64) needs { sys.Linux } { let _ = sys.Linux.set_fact(h.slot, BACK, if now == 0 { 1 } else { now }) }
+
+/// For how long it has been back, if it was away.
+fn Health.back_for(h: Health, now: u64) -> Option<u64> needs { sys.Linux } {
+    let back = h.fact(BACK)
+    if back > 0 { .Some(now.saturating_sub(back)) } else { .None }
+}
+
+fn Health.state(h: Health, now: u64) -> State needs { sys.Linux } {
+    let until = h.fact(UNTIL)
+    if until == 0 { .Well } else if until == OUT { .Out } else if until > now { .OutFor(until - now) } else { .Unsure }
+}
+
+/// Why it is left out.
+fn Health.why(h: Health) -> str needs { sys.Linux } {
+    let room: [u8; 240] = [0; 240]
+    let length = sys.Linux.noted(h.slot, mut room)
+    std.text.from_utf8_lossy(room[0..(if length < 0 { 0 } else { length.to_u64() })].to_vec())
+}

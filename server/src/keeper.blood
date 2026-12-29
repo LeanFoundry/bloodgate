@@ -19,6 +19,8 @@ struct Mate {
     /// Which of the sockets of each door it has. None if it belongs to a configuration from before.
     place: Option<u64>
     since: u64
+    /// Where [[sys.Linux]] counts what it works on.
+    seat: i32
 }
 
 struct Keeper {
@@ -135,6 +137,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     let own: i32 = -1
     let other: i32 = -1
     let _ = sys.Linux.line(mut own, mut other)?
+    let seat = k.free_seat()
     let process = sys.Linux.fork() catch { std.os.Errno { code } => {
         let _ = sys.Linux.close(own)
         let _ = sys.Linux.close(other)
@@ -142,11 +145,12 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     } }
     if process > 0 {
         let _ = sys.Linux.close(other)
-        k.mates.push(Mate { process, line: own, place: .Some(place), since: steady() })
+        k.mates.push(Mate { process, line: own, place: .Some(place), since: steady(), seat })
         return
     }
     let code: i32 = 1
     let _ = sys.Linux.deaf() ?? 0
+    let _ = sys.Linux.sit(seat)
     // Otherwise another worker would not hear when the keeper is gone.
     let _ = sys.Linux.close(own)
     let _ = sys.Linux.close(k.signals)
@@ -172,6 +176,18 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
         }
     }
     let _ = sys.Linux.leave(code)
+}
+
+/// A seat that no worker has.
+priv fn Keeper.free_seat(k: Keeper) -> i32 {
+    let seat: i32 = 0
+    while true {
+        let is_taken = false
+        for mate in k.mates { if mate.seat == seat { is_taken = true } }
+        if !is_taken { break }
+        seat += 1
+    }
+    seat
 }
 
 priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
@@ -221,6 +237,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     setup.open_to_tls(sources)?
     setup.count_by(k.counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
+    setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
@@ -315,6 +332,7 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
             let _ = sys.Linux.close(k.mates[i].line)
             let place = k.mates[i].place
             let since = k.mates[i].since
+            let _ = sys.Linux.vacate(k.mates[i].seat)
             let _ = k.mates.swap_remove(i) ?? break
             if status != 0 {
                 let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "status ${status >> 8}" }
@@ -381,6 +399,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     let counting = std.crypto.SipKey.random() catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.count_by(counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
+    setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
     let office = open_office() catch { std.os.Errno { code } => {
         announce("commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32

@@ -199,7 +199,7 @@ fn Worker.free_job(mut w: Worker, j: u64) needs { sys.Linux } {
 }
 
 /// Who works on it has one request less.
-fn Worker.uncount(mut w: Worker, j: u64) {
+fn Worker.uncount(mut w: Worker, j: u64) needs { sys.Linux } {
     if !w.jobs[j].is_counted { return }
     w.jobs[j].is_counted = false
     w.ups_of.free(w.jobs[j].party, w.jobs[j].member)
@@ -984,7 +984,7 @@ fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) ne
         let name = w.ups_of.parties[party].members[member].name.clone()
         w.desk.said.say(w.setup, w.jobs[j].visit, "$name: $why")
     }
-    w.ups_of.has_failed(party, member, w.now.steady)
+    w.ups_of.has_failed(party, member, if why == "" { "it has answered with $status" } else { why }, w.now.steady)
     if member < 64 { w.jobs[j].tried |= 1u64 << member.to_u32() }
     if w.may_go_on(j, status, was_sent) {
         w.ask(j, mut s)
@@ -996,7 +996,7 @@ fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) ne
 }
 
 /// Whether another member may get the request after this.
-priv fn Worker.may_go_on(w: Worker, j: u64, status: u16, was_sent: bool) -> bool {
+priv fn Worker.may_go_on(w: Worker, j: u64, status: u16, was_sent: bool) -> bool needs { sys.Linux } {
     let job: view Job = w.jobs[j]
     let settings: view config.Settings = w.setup.settings_of(job.area)
     let count = w.ups_of.parties[job.party].members.len()
@@ -1307,7 +1307,7 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
         w.uncount(j)
         if member < 64 { w.jobs[j].tried |= 1u64 << member.to_u32() }
         if w.may_go_on(j, status, true) {
-            w.ups_of.has_failed(party, member, w.now.steady)
+            w.ups_of.has_failed(party, member, "it has answered with $status", w.now.steady)
             w.drop_up(u)
             w.jobs[j].is_again = false
             w.ask(j, mut s)
@@ -1346,7 +1346,7 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
 }
 
 /// Gives a connection back whose answer nobody wants, if all of it is here. `here` bytes have come, whose head is in `s.head`.
-priv fn Worker.leave_up(mut w: Worker, u: u64, here: u64) needs { std.sys.Net, tls.Engine } {
+priv fn Worker.leave_up(mut w: Worker, u: u64, here: u64) needs { std.sys.Net, sys.Linux, tls.Engine } {
     let _ = here
     w.uncount(w.ups[u].job)
     w.drop_up(u)
@@ -1540,7 +1540,7 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
 priv const SPARE_TIME: u64 = 1000
 
 /// All of an answer is here. Its connection may serve the next request.
-priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Net, std.sys.Poll, tls.Engine } {
+priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
     let j = w.ups[u].job
     w.jobs[j].is_over = true
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked

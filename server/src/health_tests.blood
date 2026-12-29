@@ -1,0 +1,98 @@
+/// What all workers know about an application, with the examples of jetgate.
+namespace bloodgate
+
+priv const PAUSE_OF_TEN: u64 = 10_000
+
+priv fn fails(health: Health, failures: u32, now: u64) needs { sys.Linux } { health.has_failed(failures, PAUSE_OF_TEN, "nobody listens there", now) }
+
+priv fn one_called(name: str) -> Health needs { sys.Linux } {
+    let _ = sys.Linux.slots() ?? 0
+    health_of("health", name) ?? Health {}
+}
+
+test "it is left out after failures in a row" {
+    provide { sys.Linux } {
+        let health = one_called("a")
+        assert health.slot > 0
+        fails(health, 0, 100)
+        assert health.takes(100, PAUSE_OF_TEN)
+        for _ in 0..2 { fails(health, 3, 100) }
+        health.has_answered(100)
+        for _ in 0..2 { fails(health, 3, 100) }
+        assert health.is_open(100) && health.takes(100, PAUSE_OF_TEN)
+        fails(health, 3, 100)
+        assert !health.is_open(101) && !health.takes(101, PAUSE_OF_TEN)
+        assert health.state(101) == .OutFor(9999) && health.why() == "nobody listens there"
+    }
+}
+
+test "a single request finds out whether it is back" {
+    provide { sys.Linux } {
+        let health = one_called("b")
+        fails(health, 1, 100)
+        // An answer that was under way says nothing.
+        health.has_answered(100)
+        assert !health.is_open(100)
+        assert health.state(20_000) == .Unsure && health.is_open(20_000) && health.takes(20_000, PAUSE_OF_TEN)
+        assert !health.takes(20_000, PAUSE_OF_TEN)
+        health.has_answered(20_000)
+        assert health.takes(20_001, PAUSE_OF_TEN) && health.takes(20_001, PAUSE_OF_TEN) && health.state(20_001) == .Well
+        assert health.back_for(20_500) == .Some(500)
+        fails(health, 1, 21_000)
+        assert health.takes(40_000, PAUSE_OF_TEN)
+        fails(health, 5, 40_000)
+        assert !health.is_open(40_001)
+    }
+}
+
+test "only checks bring back what they look after" {
+    provide { sys.Linux } {
+        let health = one_called("c")
+        health.expect_checks(true, 0)
+        assert health.is_new() && !health.is_new()
+        fails(health, 1, 100)
+        assert health.is_out() && !health.takes(0xffff_ffff_ffff, PAUSE_OF_TEN)
+        health.try_anyway()
+        health.has_answered(200)
+        assert health.is_out() && !health.leave_out("GET /health was answered with 503", 200)
+        assert health.why() == "GET /health was answered with 503"
+        assert health.take_back(5100) == 5000 && health.state(5100) == .Well && health.why() == ""
+        assert health.leave_out("no", 6000)
+        // A configuration without checks would never bring it back.
+        health.expect_checks(false, 6000)
+        assert health.takes(6000, PAUSE_OF_TEN)
+    }
+}
+
+test "all processes count together, and what a dead one was busy with is given back" {
+    provide { sys.Linux } {
+        let health = one_called("d")
+        assert one_called("d") == health && one_called("e") != health
+        assert sys.Linux.begin(health.slot, 3) == 1
+        let child = sys.Linux.fork()?
+        if child == 0 {
+            let _ = sys.Linux.sit(5)
+            let _ = sys.Linux.begin(health.slot, 3)
+            let _ = sys.Linux.begin(health.slot, 3)
+            let _ = sys.Linux.leave(sys.Linux.begin(health.slot, 3))
+        }
+        let status: i32 = 1
+        while (sys.Linux.ended(mut status) ?? child) != child {}
+        assert status == 0 && health.fact(UNDER_WAY) == 3 && sys.Linux.begin(health.slot, 3) == 0
+        assert sys.Linux.vacate(5) == 2 && health.fact(UNDER_WAY) == 1
+        let _ = sys.Linux.finish(health.slot)
+        assert health.fact(UNDER_WAY) == 0
+    }
+}
+
+test "a slot is used again once two configurations did without it" {
+    provide { sys.Linux } {
+        let old = one_called("old")
+        let kept = one_called("kept")
+        let _ = sys.Linux.set_fact(kept.slot, PAUSED, 1)
+        for _ in 0..3 { let _ = sys.Linux.slots() ?? 0 }
+        let new = health_of("health", "new") ?? Health {}
+        assert new.slot > 0 && new.slot <= old.slot && new.fact(SINCE) == 0
+        assert health_of("health", "kept") == .Some(kept) && kept.is(PAUSED)
+    }
+}

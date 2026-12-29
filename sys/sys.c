@@ -600,3 +600,169 @@ int32_t bloodgate_close_one(uint64_t key) {
     give(row);
     return 0;
 }
+
+/* What is known about applications, in memory that all workers share. What the facts mean is decided elsewhere. */
+#define SLOTS 16384
+#define SEATS 256
+#define FACTS 10
+#define BUSY 0
+#define KEPT 1
+struct slot {
+    uint64_t key, round;
+    uint64_t facts[FACTS];
+    uint32_t lock, length;
+    uint8_t text[240];
+    /* How much of what is busy each worker has. It is taken off if the worker falls. */
+    uint32_t seats[SEATS];
+};
+static struct slot *slots;
+/* The first one is no slot: it says how many are in use, and counts the configurations. */
+static int32_t own_seat = SEATS - 1;
+
+static void hold(uint32_t *lock) {
+    for (uint32_t n = 0; __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE); n++) {
+        if (n > 1000)
+            break;
+        if (n > 20)
+            sched_yield();
+    }
+}
+
+static void loose(uint32_t *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE); }
+
+static struct slot *slot_at(int32_t number) { return slots && number > 0 && number < SLOTS ? &slots[number] : 0; }
+
+/* Another configuration begins. Processes that are forked later share all that is noted. */
+int32_t bloodgate_slots(void) {
+    if (!slots) {
+        void *all = mmap(0, SLOTS * sizeof(struct slot), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (all == MAP_FAILED)
+            return -1;
+        slots = all;
+        slots[0].facts[0] = 1;
+    }
+    slots[0].round++;
+    return 0;
+}
+
+/* The slot with this key, or a new one. One that the last two configurations did not have, and where nothing is left, is used again.
+ * -1 if there is none. */
+int32_t bloodgate_slot(uint64_t key) {
+    if (!slots)
+        return -1;
+    int32_t found = -1;
+    hold(&slots[0].lock);
+    uint64_t used = slots[0].facts[0], round = slots[0].round;
+    for (uint64_t n = 1; n < used; n++) {
+        struct slot *s = &slots[n];
+        if (s->key == key) {
+            s->round = round;
+            loose(&slots[0].lock);
+            return (int32_t)n;
+        }
+        if (found < 0 && s->round + 2 < round && !s->facts[BUSY] && !s->facts[KEPT])
+            found = (int32_t)n;
+    }
+    if (found < 0 && used < SLOTS) {
+        found = (int32_t)used;
+        slots[0].facts[0]++;
+    }
+    if (found > 0) {
+        memset(&slots[found], 0, sizeof(struct slot));
+        slots[found].key = key;
+        slots[found].round = round;
+    }
+    loose(&slots[0].lock);
+    return found;
+}
+
+uint64_t bloodgate_fact(int32_t slot, uint32_t which) {
+    struct slot *s = slot_at(slot);
+    return s && which < FACTS ? __atomic_load_n(&s->facts[which], __ATOMIC_SEQ_CST) : 0;
+}
+
+/* Gives back what it was before. */
+uint64_t bloodgate_set_fact(int32_t slot, uint32_t which, uint64_t to) {
+    struct slot *s = slot_at(slot);
+    return s && which < FACTS ? __atomic_exchange_n(&s->facts[which], to, __ATOMIC_SEQ_CST) : 0;
+}
+
+/* Gives back what it is now. */
+uint64_t bloodgate_add_fact(int32_t slot, uint32_t which, uint64_t more) {
+    struct slot *s = slot_at(slot);
+    return s && which < FACTS ? __atomic_add_fetch(&s->facts[which], more, __ATOMIC_SEQ_CST) : 0;
+}
+
+/* 1 if it was `from` and is `to` now. */
+int32_t bloodgate_change_fact(int32_t slot, uint32_t which, uint64_t from, uint64_t to) {
+    struct slot *s = slot_at(slot);
+    return s && which < FACTS && __atomic_compare_exchange_n(&s->facts[which], &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/* The place in the list of workers that this one has. */
+int32_t bloodgate_sit(int32_t seat) {
+    own_seat = seat >= 0 && seat < SEATS ? seat : SEATS - 1;
+    return own_seat;
+}
+
+/* One more that is busy, if there are fewer than `most` or `most` is 0. 1 if so. */
+int32_t bloodgate_begin(int32_t slot, uint32_t most) {
+    struct slot *s = slot_at(slot);
+    if (!s)
+        return 1;
+    uint64_t busy = __atomic_load_n(&s->facts[BUSY], __ATOMIC_SEQ_CST);
+    do {
+        if (most && busy >= most)
+            return 0;
+    } while (!__atomic_compare_exchange_n(&s->facts[BUSY], &busy, busy + 1, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    __atomic_add_fetch(&s->seats[own_seat], 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int32_t bloodgate_finish(int32_t slot) {
+    struct slot *s = slot_at(slot);
+    if (!s)
+        return 0;
+    __atomic_sub_fetch(&s->seats[own_seat], 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&s->facts[BUSY], 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* Whoever had this seat is gone, and with it all that it was busy with. Says how much that was. */
+int32_t bloodgate_vacate(int32_t seat) {
+    int32_t left = 0;
+    if (!slots || seat < 0 || seat >= SEATS)
+        return 0;
+    for (uint64_t n = 1; n < slots[0].facts[0]; n++) {
+        uint32_t busy = __atomic_exchange_n(&slots[n].seats[seat], 0, __ATOMIC_SEQ_CST);
+        if (busy)
+            __atomic_sub_fetch(&slots[n].facts[BUSY], busy, __ATOMIC_SEQ_CST);
+        left += (int32_t)busy;
+    }
+    return left;
+}
+
+/* Notes a text there, as much of it as there is room for. */
+int32_t bloodgate_note(int32_t slot, const uint8_t *text, uint64_t length) {
+    struct slot *s = slot_at(slot);
+    if (!s)
+        return 0;
+    if (length > sizeof s->text)
+        length = sizeof s->text;
+    hold(&s->lock);
+    memcpy(s->text, text, length);
+    s->length = (uint32_t)length;
+    loose(&s->lock);
+    return 0;
+}
+
+int64_t bloodgate_noted(int32_t slot, uint8_t *into, uint64_t room) {
+    struct slot *s = slot_at(slot);
+    if (!s)
+        return 0;
+    hold(&s->lock);
+    uint64_t length = s->length < room ? s->length : room;
+    memcpy(into, s->text, length);
+    loose(&s->lock);
+    return (int64_t)length;
+}

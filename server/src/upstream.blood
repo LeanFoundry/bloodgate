@@ -1,5 +1,5 @@
 // Translated from jetgate (Apache-2.0).
-/// The applications behind this server: who gets the next request, how they are, and where they are. Each worker has its own view.
+/// The applications behind this server: who gets the next request, how they are, and where they are.
 namespace bloodgate
 
 /// So many addresses that are known only with the request are kept at once.
@@ -27,16 +27,9 @@ struct Member {
     limit: u32 = 0
     slow_start: u64 = 0
     credit: i64 = 0
-    /// Requests that it works on.
+    health: Health = Health {}
+    /// Requests of this worker that it works on.
     busy: u32 = 0
-    /// Failures since the last answer, and when they began.
-    failed: u32 = 0
-    since: u64 = 0
-    /// Nobody asks it before this, but for one who finds out whether it is back.
-    shut: u64 = 0
-    is_shut: bool = false
-    /// When it has come back.
-    back: u64 = 0
     /// How long it takes to begin an answer, how often that was measured, and when.
     usual: f64 = 0.0
     answers: u32 = 0
@@ -89,7 +82,7 @@ priv fn Upstream.name(mut all: Upstream, name: str) -> u64 {
     all.names.len() - 1
 }
 
-fn Upstream.new(model: config.Config) -> Upstream {
+fn Upstream.new(model: config.Config) -> Upstream needs { sys.Linux } {
     let all = Upstream {}
     for group in model.groups {
         let members: Vec<Member> = []
@@ -99,8 +92,10 @@ fn Upstream.new(model: config.Config) -> Upstream {
                 .Name(name, port) => .Named(all.name(name), port)
                 .Unix(path) => .Local(path.clone())
             }
+            let name = member.address.written()
             members.push(Member {
-                name: member.address.written()
+                health: health_of(group.name, name) ?? Health {}
+                name
                 place
                 weight: member.weight
                 is_backup: member.backup
@@ -220,17 +215,27 @@ fn Upstream.addresses(all: Upstream, party: u64, member: u64) -> u64 {
 }
 
 /// Its share of the requests, with a thousand for each unit of its weight. One that has just come back begins with nearly nothing.
-priv fn Member.share(m: Member, now: u64) -> i64 {
+priv fn Member.share(m: Member, now: u64) -> i64 needs { sys.Linux } {
     let whole = (if m.weight == 0 { 1 } else { m.weight }).to_i64() * 1000
-    if m.slow_start == 0 || m.back == 0 || now >= m.back + m.slow_start { return whole }
-    let part = whole * (now - m.back).to_i64() / m.slow_start.to_i64()
+    if m.slow_start == 0 { return whole }
+    let time = m.health.back_for(now) ?? m.slow_start
+    if time >= m.slow_start { return whole }
+    let part = whole * time.to_i64() / m.slow_start.to_i64()
     if part < 1 { 1 } else { part }
 }
 
-/// Whether requests go there.
-priv fn Member.is_open(m: Member, now: u64) -> bool { !m.is_shut || now >= m.shut }
+/// Whether requests may go there at all.
+priv fn Member.is_wanted(m: Member) -> bool needs { sys.Linux } { !m.is_down && !m.health.is(PAUSED) }
 
-priv fn Member.has_room(m: Member) -> bool { m.limit == 0 || m.busy < m.limit }
+/// Whether it may get one more request. All workers share the limit.
+priv fn Member.has_room(m: Member) -> bool needs { sys.Linux } { m.limit == 0 || m.health.fact(UNDER_WAY) < m.limit.to_u64() }
+
+/// Counts one more request, unless it has as many as it may.
+priv fn Member.takes_one(mut m: Member) -> bool needs { sys.Linux } {
+    if sys.Linux.begin(m.health.slot, m.limit) == 0 { return false }
+    m.busy += 1
+    true
+}
 
 /// How long it is likely to take. One that nobody has asked for some time gets another chance.
 priv fn Member.expected(m: Member, now: u64) -> Option<f64> {
@@ -241,50 +246,67 @@ priv fn Member.expected(m: Member, now: u64) -> Option<f64> {
 priv fn is_tried(tried: u64, n: u64) -> bool { n < 64 && tried >> n.to_u32() & 1 == 1 }
 
 /// Whether there is somebody who was not asked yet, and who has room.
-fn Party.has_more(party: Party, tried: u64) -> bool {
+fn Party.has_more(party: Party, tried: u64) -> bool needs { sys.Linux } {
     for n in 0..party.members.len() {
         let m: view Member = party.members[n]
-        if !m.is_down && !is_tried(tried, n) && m.has_room() { return true }
+        if !is_tried(tried, n) && m.is_wanted() && m.has_room() { return true }
     }
     false
 }
 
+/// Whether nobody gets a request because somebody has said so.
+fn Party.is_paused(party: Party) -> bool needs { sys.Linux } {
+    let has_paused = false
+    for m in party.members {
+        if m.is_wanted() { return false }
+        if !m.is_down { has_paused = true }
+    }
+    has_paused
+}
+
 /// Chooses who gets a request, and counts it there. `tried` has one bit for each that has failed with it.
-fn Party.choose(mut party: Party, key: [u8], tried: u64, now: u64, chance: std.crypto.SipKey) -> Choice {
+fn Party.choose(mut party: Party, key: [u8], tried: u64, now: u64, chance: std.crypto.SipKey) -> Choice needs { sys.Linux } {
     if party.members.len() == 1 {
-        if is_tried(tried, 0) || party.members[0].is_down { return .Nobody }
-        if !party.members[0].has_room() { return .Full }
-        party.members[0].busy += 1
+        if is_tried(tried, 0) || !party.members[0].is_wanted() { return .Nobody }
+        if !party.members[0].takes_one() { return .Full }
+        party.members[0].health.try_anyway()
         return .Is(0)
     }
-    let usual: Vec<u64> = []
-    let spare: Vec<u64> = []
-    let any: Vec<u64> = []
     let is_full = false
-    for n in 0..party.members.len() {
-        let m: view Member = party.members[n]
-        if m.is_down || is_tried(tried, n) { continue }
-        any.push(n)
-        if !m.is_open(now) { continue }
-        // Room at one that is well is worth more than an answer from one that is not.
-        if !m.has_room() { is_full = true } else if m.is_backup { spare.push(n) } else { usual.push(n) }
+    while true {
+        let usual: Vec<u64> = []
+        let spare: Vec<u64> = []
+        for n in 0..party.members.len() {
+            let m: view Member = party.members[n]
+            if is_tried(tried, n) || !m.is_wanted() || !m.health.is_open(now) { continue }
+            // Room at one that is well is worth more than an answer from one that is not.
+            if !m.has_room() { is_full = true } else if m.is_backup { spare.push(n) } else { usual.push(n) }
+        }
+        let from = if !usual.is_empty() { usual } else if !spare.is_empty() { spare } else { break }
+        let n = party.pick_from(from, key, now, chance)
+        // Another worker may have been faster.
+        if !party.members[n].takes_one() { continue }
+        // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
+        if party.members[n].health.takes(now, party.members[n].pause) { return .Is(n) }
+        party.members[n].gives_back()
     }
+    if is_full { return .Full }
+    // All of them have failed lately. One of them may be back.
+    let any: Vec<u64> = []
+    for n in 0..party.members.len() { if !is_tried(tried, n) && party.members[n].is_wanted() { any.push(n) } }
     if any.is_empty() { return .Nobody }
-    let from = if !usual.is_empty() { usual } else if !spare.is_empty() { spare } else if is_full { return .Full } else { any }
-    let n = party.pick_from(from, key, now, chance)
-    if !party.members[n].has_room() { return .Full }
-    // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
-    if party.members[n].is_shut { party.members[n].shut = now + party.members[n].pause }
-    party.members[n].busy += 1
+    let n = party.pick_from(any, key, now, chance)
+    if !party.members[n].takes_one() { return .Full }
+    party.members[n].health.try_anyway()
     .Is(n)
 }
 
-priv fn Party.load(party: Party, n: u64, now: u64) -> f64 {
+priv fn Party.load(party: Party, n: u64, now: u64) -> f64 needs { sys.Linux } {
     let m: view Member = party.members[n]
     (m.busy + 1).to_f64() / m.share(now).to_f64()
 }
 
-priv fn Party.pick_from(mut party: Party, from: [u64], key: [u8], now: u64, chance: std.crypto.SipKey) -> u64 {
+priv fn Party.pick_from(mut party: Party, from: [u64], key: [u8], now: u64, chance: std.crypto.SipKey) -> u64 needs { sys.Linux } {
     party.turn += 1
     if from.len() == 1 { return from[0] }
     if party.pick is .By(_) && !key.is_empty() {
@@ -350,20 +372,21 @@ priv fn Party.pick_from(mut party: Party, from: [u64], key: [u8], now: u64, chan
 }
 
 /// It works on one request less.
-fn Upstream.free(mut all: Upstream, party: u64, member: u64) {
-    all.parties[party].members[member].busy = all.parties[party].members[member].busy.saturating_sub(1)
+fn Upstream.free(mut all: Upstream, party: u64, member: u64) needs { sys.Linux } { all.parties[party].members[member].gives_back() }
+
+fn Member.gives_back(mut m: Member) needs { sys.Linux } {
+    m.busy = m.busy.saturating_sub(1)
+    let _ = sys.Linux.finish(m.health.slot)
 }
 
 /// It has begun an answer, after so many thousandths of a second.
-fn Upstream.has_answered(mut all: Upstream, party: u64, member: u64, status: u16, time: u64, now: u64) {
+fn Upstream.has_answered(mut all: Upstream, party: u64, member: u64, status: u16, time: u64, now: u64) needs { sys.Linux } {
     let is_timed = all.parties[party].pick is .Fastest
+    all.parties[party].members[member].health.has_answered(now)
     all.parties[party].members[member].answers_after(status, time, now, is_timed)
 }
 
 priv fn Member.answers_after(mut m: Member, status: u16, time: u64, now: u64, is_timed: bool) {
-    if m.is_shut { m.back = now }
-    m.is_shut = false
-    m.failed = 0
     if !is_timed { return }
     let new = time.to_f64()
     if status >= 500 {
@@ -379,20 +402,8 @@ priv fn Member.answers_after(mut m: Member, status: u16, time: u64, now: u64, is
     m.measured = now
 }
 
-/// It has not answered as it should. Enough of that in its time, and the others get its requests for as long.
-fn Upstream.has_failed(mut all: Upstream, party: u64, member: u64, now: u64) {
-    all.parties[party].members[member].fails_at(now)
-}
-
-priv fn Member.fails_at(mut m: Member, now: u64) {
-    if m.failures == 0 || m.pause == 0 { return }
-    if m.failed == 0 || now > m.since + m.pause {
-        m.failed = 0
-        m.since = now
-    }
-    m.failed += 1
-    if m.failed >= m.failures || m.is_shut {
-        m.is_shut = true
-        m.shut = now + m.pause
-    }
+/// It has not answered as it should. After enough of that in a row the others get its requests for a while.
+fn Upstream.has_failed(all: Upstream, party: u64, member: u64, why: str, now: u64) needs { sys.Linux } {
+    let m: view Member = all.parties[party].members[member]
+    m.health.has_failed(m.failures, m.pause, why, now)
 }

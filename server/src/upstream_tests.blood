@@ -1,21 +1,23 @@
 namespace bloodgate
 
-priv fn some(count: u64, move pick: config.Pick) -> Party {
+/// Members of a group with this name, which the tests of this file do not share.
+priv fn some(group: str, count: u64, move pick: config.Pick) -> Party needs { sys.Linux } {
+    let _ = sys.Linux.slots() ?? 0
     let members: Vec<Member> = []
-    for n in 0..count { members.push(Member { name: "m$n", place: .Local("/m$n") }) }
+    for n in 0..count { members.push(Member { name: "m$n", place: .Local("/m$n"), health: health_of(group, "m$n") ?? Health {} }) }
     Party { members, pick }
 }
 
 priv fn chance() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7; 16]) }
 
 /// Who gets each of so many requests, that end at once or never.
-priv fn asked(mut party: Party, count: u64, ends: bool, now: u64) -> str {
+priv fn asked(mut party: Party, count: u64, ends: bool, now: u64) -> str needs { sys.Linux } {
     let all = ""
     for _ in 0..count {
         match party.choose(b"", 0, now, chance()) {
             .Is(n) => {
                 all = "$all$n"
-                if ends { party.members[n].busy -= 1 }
+                if ends { party.members[n].gives_back() }
             }
             .Full => { all = "$all!" }
             .Nobody => { all = "$all-" }
@@ -25,70 +27,80 @@ priv fn asked(mut party: Party, count: u64, ends: bool, now: u64) -> str {
 }
 
 test "members take turns by their weight, and those for need wait" {
-    let party = some(3, .Turns)
-    party.members[0].weight = 2
-    party.members[2].is_backup = true
-    assert asked(mut party, 6, true, 0) == "010010"
-    party.members[0].is_down = true
-    party.members[1].is_down = true
-    assert asked(mut party, 2, true, 0) == "22"
-    party.members[2].is_down = true
-    assert asked(mut party, 1, true, 0) == "-"
+    provide { sys.Linux } {
+        let party = some("g1a", 3, .Turns)
+        party.members[0].weight = 2
+        party.members[2].is_backup = true
+        assert asked(mut party, 6, true, 0) == "010010"
+        party.members[0].is_down = true
+        party.members[1].is_down = true
+        assert asked(mut party, 2, true, 0) == "22"
+        party.members[2].is_down = true
+        assert asked(mut party, 1, true, 0) == "-"
+    }
 }
 
 test "whoever fails is left out, and one request finds out whether it is back" {
-    let all = Upstream { parties: [some(2, .Turns)] }
-    all.has_failed(0, 0, 1000)
-    assert asked(mut all.parties[0], 3, true, 2000) == "111"
-    let later = asked(mut all.parties[0], 4, true, 11_000)
-    assert later == "0111" || later == "1011"
-    all.has_answered(0, 0, 200, 5, 11_001)
-    let two = asked(mut all.parties[0], 4, true, 11_001)
-    assert two.contains("0") && two.contains("1")
-    // If all have failed, one of them may be back all the same.
-    all.has_failed(0, 0, 12_000)
-    all.has_failed(0, 1, 12_000)
-    assert !asked(mut all.parties[0], 4, true, 12_001).contains("-")
-    // The only one is never left out.
-    let one = Upstream { parties: [some(1, .Turns)] }
-    one.has_failed(0, 0, 0)
-    assert asked(mut one.parties[0], 2, true, 1) == "00"
+    provide { sys.Linux } {
+        let all = Upstream { parties: [some("g2a", 2, .Turns)] }
+        all.has_failed(0, 0, "no", 1000)
+        assert asked(mut all.parties[0], 3, true, 2000) == "111"
+        let later = asked(mut all.parties[0], 4, true, 11_000)
+        assert later == "0111" || later == "1011"
+        all.has_answered(0, 0, 200, 5, 11_001)
+        let two = asked(mut all.parties[0], 4, true, 11_001)
+        assert two.contains("0") && two.contains("1")
+        // If all have failed, one of them may be back all the same.
+        all.has_failed(0, 0, "no", 12_000)
+        all.has_failed(0, 1, "no", 12_000)
+        assert !asked(mut all.parties[0], 4, true, 12_001).contains("-")
+        // The only one is never left out.
+        let one = Upstream { parties: [some("g2b", 1, .Turns)] }
+        one.has_failed(0, 0, "no", 0)
+        assert asked(mut one.parties[0], 2, true, 1) == "00"
+    }
 }
 
 test "a limit holds, and nobody is asked twice" {
-    let party = some(2, .LeastBusy)
-    party.members[0].limit = 1
-    party.members[1].limit = 2
-    let order = asked(mut party, 4, false, 0)
-    assert order == "011!" || order == "101!"
-    assert !party.has_more(0)
-    let other = some(2, .Turns)
-    assert other.choose(b"", 1, 0, chance()) == .Is(1) && other.choose(b"", 3, 0, chance()) == .Nobody
-    assert other.has_more(1) && !other.has_more(3)
+    provide { sys.Linux } {
+        let party = some("g3a", 2, .LeastBusy)
+        party.members[0].limit = 1
+        party.members[1].limit = 2
+        let order = asked(mut party, 4, false, 0)
+        assert order == "011!" || order == "101!"
+        assert !party.has_more(0)
+        let other = some("g3b", 2, .Turns)
+        assert other.choose(b"", 1, 0, chance()) == .Is(1) && other.choose(b"", 3, 0, chance()) == .Nobody
+        assert other.has_more(1) && !other.has_more(3)
+    }
 }
 
 test "a key always leads to the same one, also when another leaves" {
-    let party = some(4, .By(config.Text.fixed("x")))
-    let before: Vec<Choice> = []
-    let seen: Set<u64> = Set.new()
-    for n in 0u64..40 {
-        let choice = party.choose(std.bytes.of_str("key $n").view_of(), 0, 0, chance())
-        if choice is .Is(member) { seen.insert(member) }
-        before.push(choice)
-    }
-    assert seen.len() == 4
-    party.members[3].is_down = true
-    for n in 0u64..40 {
-        let choice = party.choose(std.bytes.of_str("key $n").view_of(), 0, 0, chance())
-        assert before[n] == .Is(3) || before[n] == choice
+    provide { sys.Linux } {
+        let party = some("g4a", 4, .By(config.Text.fixed("x")))
+        let before: Vec<Choice> = []
+        let seen: Set<u64> = Set.new()
+        for n in 0u64..40 {
+            let choice = party.choose(std.bytes.of_str("key $n").view_of(), 0, 0, chance())
+            if choice is .Is(member) { seen.insert(member) }
+            before.push(choice)
+        }
+        assert seen.len() == 4
+        party.members[3].is_down = true
+        for n in 0u64..40 {
+            let choice = party.choose(std.bytes.of_str("key $n").view_of(), 0, 0, chance())
+            assert before[n] == .Is(3) || before[n] == choice
+        }
     }
 }
 
 test "the fastest gets more" {
-    let all = Upstream { parties: [some(2, .Fastest)] }
-    all.has_answered(0, 0, 200, 500, 1000)
-    all.has_answered(0, 1, 200, 10, 1000)
-    assert asked(mut all.parties[0], 4, true, 1001) == "1111"
+    provide { sys.Linux } {
+        let all = Upstream { parties: [some("g5a", 2, .Fastest)] }
+        all.has_answered(0, 0, 200, 500, 1000)
+        all.has_answered(0, 1, 200, 10, 1000)
+        assert asked(mut all.parties[0], 4, true, 1001) == "1111"
+    }
 }
 
 test "addresses that a request names" {

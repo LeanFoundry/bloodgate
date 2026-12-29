@@ -100,7 +100,7 @@ fn Upstream.is_unknown(all: Upstream, party: u64, member: u64) -> bool {
 }
 
 test "names keep their addresses if nobody finds them any more" {
-    let all = Upstream.new(config.Config {})
+    let all = Upstream {}
     let _ = all.other("app.test:80")
     let _ = all.other("other.test:80")
     assert all.is_new && all.is_unknown(0, 0)

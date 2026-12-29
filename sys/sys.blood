@@ -67,6 +67,18 @@ pub extern service Linux {
     fn judge(key: u64, rate: u64, is_bad: i32, held: i32, came: u64) -> i32 = "bloodgate_judge"
     fn open_one(key: u64, most: u32) -> i32 = "bloodgate_open_one"
     fn close_one(key: u64) -> i32 = "bloodgate_close_one"
+    fn slots() -> i32 fails { std.os.Errno } = "bloodgate_slots"
+    fn slot(key: u64) -> i32 = "bloodgate_slot"
+    fn fact(slot: i32, which: u32) -> u64 = "bloodgate_fact"
+    fn set_fact(slot: i32, which: u32, to: u64) -> u64 = "bloodgate_set_fact"
+    fn add_fact(slot: i32, which: u32, more: u64) -> u64 = "bloodgate_add_fact"
+    fn change_fact(slot: i32, which: u32, from_: u64, to: u64) -> i32 = "bloodgate_change_fact"
+    fn sit(seat: i32) -> i32 = "bloodgate_sit"
+    fn begin(slot: i32, most: u32) -> i32 = "bloodgate_begin"
+    fn finish(slot: i32) -> i32 = "bloodgate_finish"
+    fn vacate(seat: i32) -> i32 = "bloodgate_vacate"
+    fn note(slot: i32, text: [u8]) -> i32 = "bloodgate_note"
+    fn noted(slot: i32, mut into: [u8]) -> i64 = "bloodgate_noted"
 }
 
 /// Numbers of signals.
