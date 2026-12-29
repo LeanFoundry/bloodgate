@@ -1,4 +1,4 @@
 /// bloodgate: one server for static files, reverse proxying and Kubernetes ingress.
 Workspace {
-    members: ["config", "http", "passwords", "server", "sys"]
+    members: ["config", "http", "passwords", "server", "sys", "tls"]
 }

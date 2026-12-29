@@ -1,0 +1,192 @@
+namespace tls
+
+priv fn text_of(name: str) -> Vec<u8> needs { std.sys.Fs } { if name == "" { [] } else { std.bytes.of_str(std.sys.Fs.read_text("tls/tests/$name") ?? "") } }
+
+priv fn side_with(checks: i32, authorities: str) -> i32 needs { Engine, std.sys.Fs } { Engine.side(0, checks, text_of(authorities), b"", b"") }
+
+priv fn server_with(name: str) -> i32 needs { Engine, std.sys.Fs } { Engine.side(1, ANY, b"", text_of("$name.pem"), text_of("$name.key")) }
+
+/// Both ends of one connection.
+struct Ends {
+    ours: i32
+    theirs: i32
+    sockets: (i32, i32)
+}
+
+/// Lets both speak in turn until each is done or broken.
+priv fn meet(client: i32, server: i32, name: str) -> Ends needs { Engine, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let sockets = (std.os.into_raw(move a), std.os.into_raw(move b))
+    let ends = Ends { ours: Engine.open(client, sockets.0, std.bytes.of_str(name), b"app"), theirs: Engine.open(server, sockets.1, b"", b""), sockets }
+    for _ in 0..10 {
+        let _ = Engine.shake(ends.ours)
+        let _ = Engine.shake(ends.theirs)
+    }
+    ends
+}
+
+priv fn part(ends: Ends) needs { Engine, std.sys.Net } {
+    let _ = Engine.close(ends.ours)
+    let _ = Engine.close(ends.theirs)
+    std.sys.Net.close_quiet(std.os.from_raw(ends.sockets.0))
+    std.sys.Net.close_quiet(std.os.from_raw(ends.sockets.1))
+}
+
+/// All that comes to a line now, and what the last read said.
+priv fn all_from(line: i32) -> (std.bytes.Bytes, i64) needs { Engine } {
+    let room: Vec<u8> = Vec.filled(ROOM, 0)
+    let all = std.bytes.Bytes.new()
+    let n = Engine.read(line, mut room)
+    while n > 0 {
+        all.push_bytes(room.view_of()[0..n.to_u64()])
+        n = Engine.read(line, mut room)
+    }
+    (all, n)
+}
+
+test "a certificate counts only with its authority, its name and its time" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        // Who is asked, who is trusted, with what name, and what comes of it.
+        let table: Vec<(str, str, str, Option<Break>)> = [
+            ("site", "ca.pem", "site.test", .None),
+            ("site", "ca.pem", "127.0.0.1", .None),
+            ("site", "ca.pem", "::1", .None),
+            ("site", "ca.pem", "SITE.test", .None),
+            // Somebody in between has signed it.
+            ("deep", "ca.pem", "deep.test", .None),
+            ("self", "self.pem", "self.test", .None),
+            ("site", "ca.pem", "other.test", .Some(.OtherName)),
+            ("site", "ca.pem", "127.0.0.2", .Some(.OtherName)),
+            // The name of the owner is no name of a machine.
+            ("deep", "ca.pem", "deep", .Some(.OtherName)),
+            ("site", "self.pem", "site.test", .Some(.UnknownAuthority)),
+            ("self", "ca.pem", "self.test", .Some(.SelfSigned)),
+            ("old", "ca.pem", "site.test", .Some(.Expired)),
+            ("early", "ca.pem", "site.test", .Some(.NotYet)),
+            // Nobody asks.
+            ("old", "", "other.test", .None),
+            ("self", "", "127.0.0.1", .None),
+        ]
+        for row in table {
+            let client = side_with(if row.1 == "" { ANY } else { CHECKED }, row.1)
+            let server = server_with(row.0)
+            assert client >= 0 && server >= 0
+            let ends = meet(client, server, row.2)?
+            let result = break_of(Engine.why(ends.ours))
+            assert "${row.0} as ${row.2} with ${row.1}: $result" == "${row.0} as ${row.2} with ${row.1}: ${row.3}"
+            assert (Engine.shake(ends.ours) == DONE) == row.3.is_none()
+            // Nothing goes out to somebody who is not the right one.
+            assert (Engine.write(ends.ours, b"secret", b"") == 6) == row.3.is_none()
+            part(ends)
+            let _ = Engine.forget(client)
+            let _ = Engine.forget(server)
+        }
+        assert Engine.count() == 0
+    }
+}
+
+test "both parts of a long text arrive, however little the socket takes" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, server) = (side_with(CHECKED, "ca.pem"), server_with("site"))
+        let ends = meet(client, server, "site.test")?
+        let all = std.bytes.Bytes.new()
+        for i in 0u64..700_000 { all.push_byte((i * 31 % 251).to_u8()) }
+        for border in [0u64, 1, 16383, 16384, 100_000, 699_999, 700_000] {
+            let (sent, rounds) = (0u64, 0u64)
+            let came = std.bytes.Bytes.new()
+            while came.len() < all.len() {
+                let middle = if sent > border { sent } else { border }
+                let n = Engine.write(ends.ours, all.view_of()[sent..middle], all.view_of()[middle..])
+                assert n >= 0
+                sent += n.to_u64()
+                rounds += 1
+                // Nothing more goes out until somebody reads.
+                assert sent == all.len() || Engine.write(ends.ours, all.view_of()[sent..], b"") == BLOCKED
+                let (more, _) = all_from(ends.theirs)
+                came.push_bytes(more.view_of())
+            }
+            assert came.view_of().eq(all.view_of())
+            assert rounds > 1
+        }
+        part(ends)
+    }
+}
+
+test "an end that is said differs from one that is not" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, server) = (side_with(CHECKED, "ca.pem"), server_with("site"))
+        for is_said in [true, false] {
+            let ends = meet(client, server, "site.test")?
+            assert all_from(ends.ours).1 == BLOCKED
+            assert Engine.is_over(ends.ours) == 0
+            assert Engine.write(ends.theirs, b"last", b" words") == 10
+            if is_said { let _ = Engine.end(ends.theirs) } else {
+                let socket = std.os.from_raw(ends.sockets.1)
+                std.sys.Net.shutdown_write(socket) ?? ()
+                let _ = std.os.into_raw(move socket)
+            }
+            let room: Vec<u8> = Vec.filled(ROOM, 0)
+            assert Engine.read(ends.ours, mut room) == 10
+            // The text and the end came together, and nobody would say so again.
+            assert Engine.is_over(ends.ours) == 1
+            assert Engine.read(ends.ours, mut room) == (if is_said { 0 } else { FAILED })
+            part(ends)
+        }
+    }
+}
+
+test "the next connection goes on with the session, but only to the same application" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, other, server) = (side_with(CHECKED, "ca.pem"), side_with(ANY, ""), server_with("site"))
+        // Which side asks, by which name, and whether a session is known then.
+        for (side, name, is_known) in [(client, "site.test", 0i32), (client, "site.test", 1), (client, "127.0.0.1", 0), (other, "site.test", 0), (client, "site.test", 1)] {
+            let ends = meet(side, server, name)?
+            assert Engine.shake(ends.ours) == DONE
+            assert Engine.is_resumed(ends.ours) == is_known
+            // The session comes behind the handshake.
+            assert Engine.write(ends.theirs, b"a", b"") == 1
+            assert all_from(ends.ours).0.len() == 1
+            part(ends)
+        }
+        let _ = Engine.forget(client)
+        let again = side_with(CHECKED, "ca.pem")
+        let ends = meet(again, server, "site.test")?
+        assert Engine.is_resumed(ends.ours) == 0
+        part(ends)
+    }
+}
+
+test "files that are no good are refused" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live } {
+        let (broken, chain) = (text_of("ca.pem"), text_of("site.pem"))
+        broken[30] = 'A'
+        broken[31] = 'A'
+        assert Engine.side(0, CHECKED, b"nothing", b"", b"") == -2
+        assert Engine.side(0, CHECKED_STRICTLY, broken, b"", b"") == -3
+        assert Engine.side(0, CHECKED, broken, b"", b"") == -2
+        assert Engine.side(1, ANY, b"", b"nothing", text_of("site.key")) == -4
+        assert Engine.side(1, ANY, b"", chain, b"nothing") == -5
+        assert Engine.side(1, ANY, b"", chain, text_of("self.key")) == -6
+        assert trouble_of(-6) == "the key belongs to another certificate"
+        assert Engine.open(99, 0, b"a.test", b"") == -1
+        assert Engine.open(server_with("site"), 0, b"a\0b", b"") == -1
+        assert Engine.shake(99) == -1
+        assert Engine.close(-1) == -1
+    }
+}
+
+test "somebody who speaks no TLS is known as such" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        for (said, why) in [("HTTP/1.1 400 Bad Request\r\n\r\n", Break.NotTls), ("", Break.Closed)] {
+            let (a, b) = std.sys.Unix.pair()?
+            let line = Engine.open(side_with(ANY, ""), std.os.into_raw(move a), b"a.test", b"")
+            assert Engine.shake(line) == WANTS_READ
+            if said != "" { std.sys.Net.send(b, std.bytes.of_str(said)) ?? () }
+            std.sys.Net.shutdown_write(b) ?? ()
+            assert Engine.shake(line) == -1
+            assert break_of(Engine.why(line)) == .Some(why)
+            let _ = Engine.close(line)
+            std.sys.Net.close_quiet(move b)
+        }
+    }
+}
