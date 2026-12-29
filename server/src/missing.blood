@@ -6,10 +6,6 @@ priv fn add(mut all: Vec<str>, what: str, title: str) {
     if !all.contains(line) { all.push(line) }
 }
 
-priv fn miss_of(app: config.App, mut all: Vec<str>, title: str) {
-    if app.is_grpc { add(mut all, "gRPC", title) }
-}
-
 /// Everything that is missing, with the block that wants it.
 fn missing(model: config.Config) -> Vec<str> {
     let all: Vec<str> = []
@@ -27,8 +23,6 @@ fn missing(model: config.Config) -> Vec<str> {
         let how = settings.compress
         if how.zstd.is_some() && how.gzip.is_none() && how.brotli.is_none() { add(mut all, "compress with zstd alone", area.title) }
         if !settings.replace.is_empty() { add(mut all, "replace", area.title) }
-        if area.answer is .App(app) { miss_of(app, mut all, area.title) }
-        if settings.tries is .Some(tries) && tries.1 is .Answer(answer) && answer is .App(app) { miss_of(app, mut all, area.title) }
         if area.answer is .Metrics(_) { add(mut all, "metrics", area.title) }
     }
     all

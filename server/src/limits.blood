@@ -43,7 +43,8 @@ fn Setup.share_counters(setup: Setup) needs { sys.Linux } fails { std.os.Errno }
 fn hold_back(setup: Setup, mut visit: Visit) -> Option<Next> needs { std.sys.Fs, sys.Linux } {
     let number = setup.config.areas[visit.area].settings
     let settings: view config.Settings = setup.config.settings[number]
-    if visit.head.body is .Length(length) && settings.upload > 0 && length > settings.upload { return .Some(.Refuse(413)) }
+    let is_call = setup.app_of(visit.area, false) is .Some(app) && app.is_grpc
+    if !is_call && visit.head.body is .Length(length) && settings.upload > 0 && length > settings.upload { return .Some(.Refuse(413)) }
     if settings.limits.is_empty() { return .None }
     let now = visit.now.steady
     let is_deed = !visit.is_safe()

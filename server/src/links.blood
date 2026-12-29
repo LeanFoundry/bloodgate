@@ -1,0 +1,429 @@
+/// Applications with gRPC. One connection with HTTP/2 carries many calls, and each of them has a place in the table of connections to
+/// applications, as if it had one of its own: what it sends and gets passes through [[http2.Connection]] instead of a socket.
+// The rules and the sentences are translated from jetgate (Apache-2.0).
+namespace bloodgate
+
+/// A connection with HTTP/2 to an application.
+struct Link {
+    connection: http2.Connection
+    /// The place of its socket, or `NONE` if that is gone.
+    up: u64 = NONE
+    party: u64 = 0
+    member: u64 = 0
+    side: i32 = -1
+    name: str = ""
+    /// The places of its calls.
+    calls: Vec<u64> = []
+    is_busy: bool = false
+    /// There may be more to read, and the socket will not say so again.
+    has_more: bool = false
+    /// When the application has said something last, and how long it may be silent after that.
+    heard: u64 = 0
+    pause: u64 = SILENCE
+    /// When it was asked whether it is still there, or 0.
+    asked: u64 = 0
+    /// Why it is over.
+    why: str = ""
+}
+
+struct Links {
+    all: Vec<Link> = []
+    free: Vec<u64> = []
+    /// Those with something to do before the worker waits again.
+    busy: Vec<u64> = []
+}
+
+/// A connection without calls stays open for so long.
+priv const UNUSED: u64 = 60_000
+/// An application with open calls that is silent for so long is asked whether it is still there.
+priv const SILENCE: u64 = 20_000
+/// If that is all it says, it is asked again after this time. Common servers end a connection that asks more often than every five minutes.
+priv const LONG_SILENCE: u64 = 310_000
+/// So long it may take to say so.
+priv const ECHO_TIME: u64 = 10_000
+/// The length of the frame that says so.
+priv const ECHO: i64 = 17
+/// The head of an answer has to fit into this.
+priv const MOST_FIELDS: u64 = 65536
+/// So often a connection may go on before it is the turn of the others.
+priv const TURNS_OF_LINK: u64 = 32
+/// So much of a request is kept until its answer begins, because another member may get it.
+priv const MOST_KEPT: u64 = 65536
+
+/// What gRPC calls the ways in which a call fails.
+const CALL_LATE: u8 = 4
+const CALL_TOO_LONG: u8 = 8
+const CALL_BROKEN: u8 = 13
+const CALL_AWAY: u8 = 14
+
+/// A sentence about each of them.
+fn told_of_call(code: u8, is_invalid: bool) -> str {
+    match code {
+        4 => "The application did not answer in time."
+        8 => "The request is longer than this server allows."
+        13 => if is_invalid { "The answer of the application is not valid." } else { "The application did not complete its answer." }
+        _ => "The application is not available."
+    }
+}
+
+/// Reads `grpc-timeout`, up to eight digits and a unit, as thousandths of a second.
+fn time_of_call(value: [u8]) -> Option<u64> {
+    if value.len() < 2 || value.len() > 9 { return .None }
+    let number = http.number(value[0..value.len() - 1]) ?? return .None
+    match value[value.len() - 1] {
+        'H' => .Some(number * 3_600_000)
+        'M' => .Some(number * 60_000)
+        'S' => .Some(number * 1000)
+        'm' => .Some(number)
+        'u' => .Some(number / 1000)
+        'n' => .Some(number / 1_000_000)
+        _ => .None
+    }
+}
+
+fn Links.touch(mut links: Links, l: u64) {
+    if links.all[l].is_busy { return }
+    links.all[l].is_busy = true
+    links.busy.push(l)
+}
+
+/// Adds what the application has said to a call, as [[receive]] does.
+fn Links.read(mut links: Links, up: Up, mut rx: std.bytes.Bytes) -> i64 {
+    links.touch(up.link)
+    links.all[up.link].connection.read_stream(up.stream, mut rx, CHUNK)
+}
+
+/// Sends more of a request.
+fn Links.write(mut links: Links, up: Up, a: [u8], b: [u8]) -> i64 {
+    links.touch(up.link)
+    links.all[up.link].connection.write_stream(up.stream, a, b)
+}
+
+/// A call is over, or nobody wants the rest of it.
+fn Links.drop_call(mut links: Links, u: u64, up: Up) {
+    links.all[up.link].connection.close_stream(up.stream)
+    links.all[up.link].calls.retain({ other => other != u })
+    links.touch(up.link)
+}
+
+/// Reads whether a request is a call, and what it says about its time.
+fn Worker.prepare_call(mut w: Worker, j: u64) {
+    w.jobs[j].is_call = w.setup.app_of(w.jobs[j].area, w.jobs[j].is_other) is .Some(app) && app.is_grpc
+    w.jobs[j].visit.call_code = 0
+    w.jobs[j].deadline = NEVER
+    if !w.jobs[j].is_call { return }
+    let kind = w.jobs[j].visit.header("content-type") ?? b""
+    if kind.len() >= 16 && http.same(kind[0..16], "application/grpc") { w.jobs[j].visit.call_code = CALL_AWAY }
+    if time_of_call(w.jobs[j].visit.header("grpc-timeout") ?? b"") is .Some(time) {
+        w.jobs[j].deadline = w.now.steady + time
+        if w.jobs[j].deadline < w.soonest { w.soonest = w.jobs[j].deadline }
+    }
+}
+
+/// Notes how a call fails, for visitors that speak gRPC.
+fn Worker.blame(mut w: Worker, j: u64, code: u8, is_invalid: bool) {
+    if w.jobs[j].visit.call_code == 0 { return }
+    w.jobs[j].visit.call_code = code
+    w.jobs[j].visit.is_call_invalid = is_invalid
+}
+
+/// Begins a call on a connection that is open or about to be, or else on a new one.
+fn Worker.call(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let (party, member, side) = (w.jobs[j].party, w.jobs[j].member, w.jobs[j].side_of_tls)
+    for l in 0..w.links.all.len() {
+        let link: view Link = w.links.all[l]
+        if link.up == NONE || link.party != party || link.member != member || link.side != side || link.name != w.jobs[j].name { continue }
+        if link.connection.room_for_calls() == 0 { continue }
+        w.place_call(l, j, mut s)
+        return
+    }
+    for u in 0..w.ups.len() {
+        let up: view Up = w.ups[u]
+        if up.stage != .Connecting && up.stage != .Securing || up.party != party || up.member != member { continue }
+        if !w.jobs[up.job].is_call || w.jobs[up.job].side_of_tls != side || w.jobs[up.job].name != w.jobs[j].name || up.others.len() >= 99 { continue }
+        w.ups[u].others.push(j)
+        w.jobs[j].behind = u
+        w.tend(j)
+        return
+    }
+    w.dial(j, mut s)
+}
+
+/// Gives a call a place on a connection that has room, and sends it.
+priv fn Worker.place_call(mut w: Worker, l: u64, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let u = w.new_up()
+    w.ups[u] = Up { link: l, stage: .Busy, job: j, party: w.jobs[j].party, member: w.jobs[j].member }
+    w.links.all[l].calls.push(u)
+    w.jobs[j].up = u
+    w.jobs[j].visit.reply.is_reached = true
+    w.jobs[j].visit.reply.connected = w.now.steady - w.jobs[j].asked
+    w.send_request(u, mut s)
+}
+
+/// Sends the head of a call, and as much of its body as there is room for.
+fn Worker.begin_call(mut w: Worker, u: u64, j: u64) -> i64 {
+    let l = w.ups[u].link
+    w.links.touch(l)
+    let is_secure = w.links.all[l].side >= 0
+    let stream = w.links.all[l].connection.begin_call(w.jobs[j].request.view_of(), is_secure)
+    if stream == 0 { return FAILED }
+    w.ups[u].stream = stream
+    let sent = w.links.all[l].connection.write_stream(stream, w.jobs[j].held.view_of(), b"")
+    if sent == FAILED { return FAILED }
+    w.jobs[j].request.len().to_i64() + (if sent > 0 { sent } else { 0 })
+}
+
+/// An application with gRPC is there. All calls that have waited for that begin.
+fn Worker.is_linked(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let j = w.ups[u].job
+    if w.ups[u].line >= 0 {
+        let name: Vec<u8> = Vec.filled(16, 0)
+        let length = tls.Engine.fact(w.ups[u].line, tls.PROTOCOL, mut name)
+        if length != 2 || !name.view_of()[0..2].eq(b"h2") {
+            w.fault(j, 502, "it does not speak HTTP/2 there, and gRPC needs it", mut s)
+            return
+        }
+    }
+    let link = Link {
+        connection: http2.Connection.calling(MOST_FIELDS)
+        up: u
+        party: w.ups[u].party
+        member: w.ups[u].member
+        side: w.ups[u].side
+        name: w.ups[u].name.clone()
+        heard: w.now.steady
+    }
+    let l: u64 = w.links.free.pop() ?? NONE
+    if l == NONE {
+        w.links.all.push(move link)
+        l = w.links.all.len() - 1
+    } else {
+        w.links.all[l] = move link
+    }
+    let waiting = std.mem.take(mut w.ups[u].others)
+    w.ups[u].stage = .Linked
+    w.ups[u].link = l
+    w.ups[u].job = NONE
+    w.ups[u].due = NEVER
+    w.links.all[l].has_more = w.ups[u].line >= 0
+    w.watch_up(u, R)
+    w.jobs[j].up = NONE
+    w.place_call(l, j, mut s)
+    for other in waiting {
+        if w.jobs[other].behind != u { continue }
+        w.jobs[other].behind = NONE
+        w.call(other, mut s)
+    }
+}
+
+/// A request does not wait any more for a connection that others may still wait for.
+fn Worker.leave_dial(mut w: Worker, j: u64) {
+    let behind = w.jobs[j].behind
+    if behind != NONE {
+        w.jobs[j].behind = NONE
+        w.ups[behind].others.retain({ other => other != j })
+        return
+    }
+    let u = w.jobs[j].up
+    if u == NONE || w.ups[u].others.is_empty() { return }
+    // The next one takes the connection over.
+    let next = w.ups[u].others.remove(0) ?? return
+    w.jobs[next].behind = NONE
+    w.jobs[next].up = u
+    w.jobs[next].dials = w.jobs[j].dials
+    w.ups[u].job = next
+    w.jobs[j].up = NONE
+}
+
+/// Something has happened on a connection that carries calls.
+fn Worker.on_link(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, sys.Linux, tls.Engine } {
+    let l = w.ups[u].link
+    w.links.touch(l)
+    if event.readable && w.ups[u].interest & R != 0 { w.hear_link(l, mut s) } else if event.hangup || event.error { w.lose_link(l, "") }
+}
+
+/// Reads what an application says to all its calls.
+priv fn Worker.hear_link(mut w: Worker, l: u64, mut s: Scratch) needs { std.sys.Net, tls.Engine } {
+    s.rx.clear()
+    let came = w.receive_up(w.links.all[l].up, mut s.rx)
+    // What is encrypted may be here already, and the socket does not know that.
+    w.links.all[l].has_more = came > 0 && w.links.all[l].side >= 0
+    if came == BLOCKED { return }
+    if came <= 0 {
+        w.lose_link(l, "")
+        return
+    }
+    let is_fine = w.links.all[l].connection.receive(s.rx.view_of())
+    w.links.all[l].pause = if w.links.all[l].asked > 0 && w.links.all[l].connection.has_echo && came == ECHO { LONG_SILENCE } else { SILENCE }
+    w.links.all[l].heard = w.now.steady
+    w.links.all[l].asked = 0
+    if is_fine { return }
+    // The application learns why, if it wants to.
+    let u = w.links.all[l].up
+    let last = std.mem.take(mut w.links.all[l].connection.output)
+    let _ = send_up(w.ups[u], mut w.links, last.view_of(), b"")
+    w.lose_link(l, if w.links.all[l].connection.is_known() { "its answer is not valid" } else { "it does not speak HTTP/2 there, and gRPC needs it" })
+}
+
+/// The connection is gone. Its calls learn of it one after the other.
+priv fn Worker.lose_link(mut w: Worker, l: u64, why: str) needs { std.sys.Net, tls.Engine } {
+    w.links.all[l].connection.lose_all()
+    w.links.all[l].why = why.clone()
+    w.links.all[l].has_more = false
+    let u = w.links.all[l].up
+    w.links.all[l].up = NONE
+    w.drop_up(u)
+    w.links.touch(l)
+}
+
+/// Lets every connection go on that has something to do.
+fn Worker.serve_links(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let busy = std.mem.take(mut w.links.busy)
+    for l in busy {
+        w.links.all[l].is_busy = false
+        w.serve_link(l, mut s)
+    }
+}
+
+priv fn Worker.serve_link(mut w: Worker, l: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let is_moving = true
+    let rounds: u64 = 0
+    while is_moving && rounds < TURNS_OF_LINK {
+        rounds += 1
+        if w.links.all[l].has_more { w.hear_link(l, mut s) }
+        is_moving = w.links.all[l].has_more
+        let calls = w.links.all[l].calls.clone()
+        for u in calls {
+            if w.is_on(u, l, R) && w.links.all[l].connection.can_read(w.ups[u].stream) {
+                is_moving = true
+                w.on_up(u, event_of(true), mut s)
+            }
+            if w.is_on(u, l, W) && w.links.all[l].connection.can_write(w.ups[u].stream) {
+                is_moving = true
+                w.on_up(u, event_of(false), mut s)
+            }
+        }
+        let up = w.links.all[l].up
+        if up == NONE || w.links.all[l].connection.output.is_empty() { continue }
+        let output = std.mem.take(mut w.links.all[l].connection.output)
+        let sent = send_up(w.ups[up], mut w.links, output.view_of(), b"")
+        if sent == FAILED {
+            w.lose_link(l, "")
+            is_moving = true
+            continue
+        }
+        if sent > 0 { output.consume(sent.to_u64()) }
+        is_moving = is_moving || output.is_empty()
+        w.links.all[l].connection.output = move output
+        if !w.links.all[l].connection.output.is_empty() { break }
+    }
+    w.tend_link(l, is_moving)
+}
+
+/// Whether this is a call on this connection, which waits for that.
+priv fn Worker.is_on(w: Worker, u: u64, l: u64, bits: u8) -> bool {
+    w.ups[u].stage == .Busy && w.ups[u].fd < 0 && w.ups[u].link == l && w.ups[u].interest & bits != 0
+}
+
+/// Sets what is waited for, and how long.
+priv fn Worker.tend_link(mut w: Worker, l: u64, is_moving: bool) needs { std.sys.Net, std.sys.Poll, tls.Engine } {
+    let is_unused = w.links.all[l].calls.is_empty()
+    let u = w.links.all[l].up
+    let waits = w.links.all[l].connection.output.len()
+    if is_unused && (u == NONE || waits == 0 && (w.is_leaving || !w.links.all[l].connection.takes_calls())) {
+        w.links.all[l].up = NONE
+        w.drop_up(u)
+        let is_busy = w.links.all[l].is_busy
+        w.links.all[l] = Link { connection: http2.Connection.none() }
+        // Whoever comes next must not be served twice.
+        if is_busy { w.links.busy.retain({ other => other != l }) }
+        w.links.free.push(l)
+        return
+    }
+    if is_moving && waits == 0 { w.links.touch(l) }
+    if u == NONE { return }
+    let bits: u8 = if waits > 0 { W } else { 0 }
+    // Whoever does not take our calls is not heard either.
+    if waits < 2 * http2.AHEAD { bits |= R }
+    w.watch_up(u, bits)
+    let link: view Link = w.links.all[l]
+    let due = if is_unused { link.heard + UNUSED } else if link.asked > 0 { link.asked + ECHO_TIME } else { link.heard + link.pause }
+    w.ups[u].due = due
+    if due < w.soonest { w.soonest = due }
+}
+
+/// Nothing was said on a connection for its time.
+fn Worker.is_link_late(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine } {
+    let l = w.ups[u].link
+    w.ups[u].due = NEVER
+    if w.links.all[l].calls.is_empty() {
+        w.lose_link(l, "")
+    } else if w.links.all[l].asked > 0 {
+        w.lose_link(l, "it said nothing for a long time, not even that it is still there")
+    } else {
+        w.links.all[l].asked = w.now.steady
+        w.links.all[l].connection.ask_for_echo()
+        w.links.touch(l)
+    }
+}
+
+/// There is no whole answer to a call. The same member or another one may get it if nobody has worked on it.
+fn Worker.lost_call(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let j = w.ups[u].job
+    let l = w.ups[u].link
+    let loss = w.links.all[l].connection.loss_of(w.ups[u].stream) ?? .Wrong
+    let is_whole = w.jobs[j].is_whole || !w.jobs[j].is_spent
+    let why = ""
+    match loss {
+        .Refused => {
+            why = "it refused the call"
+            if is_whole && !w.jobs[j].is_again {
+                w.drop_up(u)
+                w.jobs[j].is_again = true
+                w.jobs[j].dials = w.ups_of.addresses(w.jobs[j].party, w.jobs[j].member)
+                w.ask(j, mut s)
+                return
+            }
+            w.jobs[j].is_refused = is_whole
+        }
+        .GivenUp(code) => {
+            why = "it gave up the call with the code $code of HTTP/2"
+            w.blame(j, CALL_BROKEN, false)
+        }
+        .Wrong => {
+            why = "its answer is not valid"
+            w.blame(j, CALL_BROKEN, true)
+        }
+        .Gone => {
+            why = w.links.all[l].why.clone()
+            if why == "" { why = "it closed the connection before its answer was complete. The log of the application may say why" }
+            w.blame(j, if w.links.all[l].connection.is_broken() { CALL_BROKEN } else { CALL_AWAY }, true)
+        }
+    }
+    if w.jobs[j].rest is .Head { w.fault(j, 502, why, mut s) } else { w.cut(j, why, mut s) }
+}
+
+/// The visitor has given the call only so much time, and that is over.
+fn Worker.is_call_late(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    w.jobs[j].deadline = NEVER
+    w.blame(j, CALL_LATE, false)
+    if w.jobs[j].is_over { return }
+    if w.jobs[j].is_begun { w.cut(j, "the time was over that the visitor gave it", mut s) } else { w.settle(j, .Refuse(504), mut s) }
+}
+
+/// Keeps what an application has got of a request, as long as another one may still have to get it.
+fn Job.keep_sent(mut job: Job, part: [u8]) {
+    if job.is_whole || job.is_spent { return }
+    if job.is_begun || job.held.len() + part.len() > MOST_KEPT {
+        job.is_spent = true
+        job.held = std.bytes.Bytes.new()
+        return
+    }
+    job.held.push_bytes(part)
+}
+
+/// Writes the end of an answer in words of gRPC: what is missing never comes.
+fn push_call_end(visit: Visit, mut out: std.bytes.Bytes) {
+    let code = if visit.call_code == 0 { CALL_AWAY } else { visit.call_code }
+    out.push_str("0\r\ngrpc-status: $code\r\ngrpc-message: ${told_of_call(code, visit.is_call_invalid)}\r\n\r\n")
+}

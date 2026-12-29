@@ -103,7 +103,7 @@ fn Worker.serve_carriers(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std
     }
 }
 
-priv fn event_of(is_reading: bool) -> std.sys.PollEvent {
+fn event_of(is_reading: bool) -> std.sys.PollEvent {
     std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: is_reading, writable: !is_reading, hangup: false, error: false }
 }
 

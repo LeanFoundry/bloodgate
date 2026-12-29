@@ -94,6 +94,15 @@ fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut ou
 fn refuse(setup: Setup, mut visit: Visit, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
     let status = visit.status
     if status < 400 || visit.is_beside { return say_text(setup, mut visit, status, .None, "", std.bytes.Bytes.new(), mut out) }
+    if visit.call_code > 0 {
+        // Whoever speaks gRPC does not understand a status such as 502. The log has it.
+        push_start(200, mut out)
+        out.push_str("content-length: 0\r\ncontent-type: application/grpc\r\ngrpc-status: ${visit.call_code}\r\n")
+        push_field("grpc-message", std.bytes.of_str(told_of_call(visit.call_code, visit.is_call_invalid)), mut out)
+        push_lines(setup, mut visit, 200, true, mut out)
+        visit.status = status
+        return .Text(std.bytes.Bytes.new())
+    }
     let text = std.bytes.Bytes.new()
     let kind = push_error(visit, status, mut text)
     visit.extra.push_str("vary: accept\r\n")

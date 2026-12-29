@@ -163,6 +163,7 @@ struct Worker {
     clients: Vec<Client> = []
     free: Vec<u64> = []
     carriers: Carriers = Carriers {}
+    links: Links = Links {}
     /// Places that become free when all events of this round are handled, because one of them may still mean who was there.
     freed: Vec<u64> = []
     freed_ups: Vec<u64> = []
@@ -924,7 +925,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         for log in w.logs { if !log.lines.is_empty() && time > WRITTEN { time = WRITTEN } }
         // Their memory goes back soon, and so does that of requests, even if nobody comes any more.
         if (!w.desk.encoders.all.is_empty() || !w.is_trimmed || w.requests != w.seen) && time > 1000 { time = 1000 }
-        if !w.again.is_empty() || !w.carriers.busy.is_empty() { time = 0 }
+        if !w.again.is_empty() || !w.carriers.busy.is_empty() || !w.links.busy.is_empty() { time = 0 }
         let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(time * 1_000_000))?
         w.now = look(w.now)
         for event in events {
@@ -957,6 +958,11 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             w.answer_all(i, mut s)
         }
         w.serve_carriers(mut s)
+        if !w.links.busy.is_empty() {
+            w.serve_links(mut s)
+            // What the applications have said goes on at once.
+            w.serve_carriers(mut s)
+        }
         w.look_up()
         w.check_passwords()
         if w.now.steady >= w.soonest { w.look_around(mut s) }

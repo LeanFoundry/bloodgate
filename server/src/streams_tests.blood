@@ -9,7 +9,7 @@ priv const LEAVE_FRAME: u8 = 7
 priv const ROOM_FRAME: u8 = 8
 
 /// What has come of one answer.
-priv struct Heard {
+struct Heard {
     stream: u32 = 0
     head: str = ""
     body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -18,7 +18,7 @@ priv struct Heard {
 }
 
 /// A visitor on one connection, with TLS or without.
-priv struct Browser {
+struct Browser {
     guest: Guest
     encoder: http2.Encoder = http2.Encoder.new()
     decoder: http2.Decoder = http2.Decoder.new()
@@ -33,7 +33,7 @@ priv struct Browser {
 
 priv fn put_u32(mut out: std.bytes.Bytes, n: u64) { for shift in [24u64, 16, 8, 0] { out.push_byte((n >> shift & 255).to_u8()) } }
 
-priv fn Browser.sends(mut b: Browser, bytes: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.sends(mut b: Browser, bytes: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let at: u64 = 0
     while at < bytes.len() {
         let n = if b.guest.line >= 0 { tls.Engine.write(b.guest.line, bytes[at..], b"") } else { send(b.guest.socket, bytes[at..], b"") }
@@ -41,7 +41,7 @@ priv fn Browser.sends(mut b: Browser, bytes: [u8]) needs { std.sys.Net, std.sys.
     }
 }
 
-priv fn Browser.frame(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.frame(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let out = std.bytes.Bytes.new()
     put_u32(mut out, payload.len() << 8 | kind.to_u64())
     out.push_byte(flags)
@@ -50,7 +50,7 @@ priv fn Browser.frame(mut b: Browser, kind: u8, flags: u8, stream: u32, payload:
     b.sends(out.view_of())
 }
 
-priv fn Browser.allows(mut b: Browser, stream: u32, more: u64) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.allows(mut b: Browser, stream: u32, more: u64) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let out = std.bytes.Bytes.new()
     put_u32(mut out, more)
     b.frame(ROOM_FRAME, 0, stream, out.view_of())
@@ -63,7 +63,7 @@ priv fn browser(move guest: Guest) -> Browser needs { std.sys.Net, std.sys.Clock
     b
 }
 
-priv fn Browser.goes(b: Browser) needs { std.sys.Net, tls.Engine } {
+fn Browser.goes(b: Browser) needs { std.sys.Net, tls.Engine } {
     if b.guest.line >= 0 { let _ = tls.Engine.close(b.guest.line) }
     hang_up(b.guest.socket)
 }
@@ -77,7 +77,7 @@ priv fn come_plainly(path: str) -> Browser needs { std.sys.Unix, std.sys.Net, st
     browser(move Guest { line: -1, socket: -1 })
 }
 
-priv fn Browser.starts(mut b: Browser, fields: Vec<(str, str)>, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.starts(mut b: Browser, fields: Vec<(str, str)>, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let block = std.bytes.Bytes.new()
     b.encoder.start(mut block)
     for field in fields { b.encoder.field(std.bytes.of_str(field.0), std.bytes.of_str(field.1), mut block) }
@@ -90,12 +90,12 @@ priv fn Browser.starts(mut b: Browser, fields: Vec<(str, str)>, is_whole: bool) 
 }
 
 /// Asks for something, and gives the place of the answer in `heard`.
-priv fn Browser.asks_for(mut b: Browser, method: str, host: str, path: str, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.asks_for(mut b: Browser, method: str, host: str, path: str, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     b.starts([(":method", method.clone()), (":scheme", "https"), (":authority", host.clone()), (":path", path.clone())], is_whole)
 }
 
 /// Reads what is here. False at the end of the connection.
-priv fn Browser.reads_on(mut b: Browser) -> bool needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.reads_on(mut b: Browser) -> bool needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let n: i64 = 0
     if b.guest.line >= 0 {
         let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
@@ -121,7 +121,7 @@ priv fn Browser.reads_on(mut b: Browser) -> bool needs { std.sys.Net, std.sys.Cl
     true
 }
 
-priv fn Browser.takes(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.takes(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let is_last = flags & 1 == 1
     if kind == SETTINGS_FRAME && flags == 0 { b.frame(SETTINGS_FRAME, 1, 0, b"") }
     if kind == 6 && flags == 0 { b.frame(6, 1, 0, payload) }
@@ -152,7 +152,7 @@ priv fn Browser.takes(mut b: Browser, kind: u8, flags: u8, stream: u32, payload:
 }
 
 /// Waits until there is so much of an answer, or all of it. No answer here takes more than a few seconds.
-priv fn Browser.waits_for(mut b: Browser, at: u64, most: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.waits_for(mut b: Browser, at: u64, most: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     for _ in 0..8000 {
         if b.heard[at].is_over || b.heard[at].body.len() >= most { break }
         if !b.reads_on() { break }
@@ -160,15 +160,15 @@ priv fn Browser.waits_for(mut b: Browser, at: u64, most: u64) -> str needs { std
     std.text.from_utf8_lossy(b.heard[at].body.view_of().to_vec())
 }
 
-priv fn Browser.answer(mut b: Browser, at: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } { b.waits_for(at, 0xffff_ffff) }
+fn Browser.answer(mut b: Browser, at: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } { b.waits_for(at, 0xffff_ffff) }
 
-priv fn Browser.gets(mut b: Browser, host: str, path: str) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.gets(mut b: Browser, host: str, path: str) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     let at = b.asks_for("GET", host, path, true)
     b.answer(at)
 }
 
 /// Waits for the end of the connection, and says why the server has left. -1 if it has not said so, or stays.
-priv fn Browser.sees_the_end(mut b: Browser) -> i64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.sees_the_end(mut b: Browser) -> i64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
     for _ in 0..4000 { if !b.reads_on() { return b.left } }
     -1
 }

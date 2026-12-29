@@ -1,0 +1,190 @@
+/// The server between a visitor with gRPC and applications that answer it. Both ends are played by the test.
+namespace bloodgate
+
+/// A connection that the application has.
+struct Callee {
+    socket: i32
+    connection: http2.Connection
+    number: u64
+    /// What it knows of each call: its stream, its path, and whether its answer has begun.
+    calls: Vec<(u32, str)> = []
+    is_over: bool = false
+}
+
+/// Plays an application with gRPC. It says in each answer which connection the call came on.
+priv fn play_calls(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    let _ = std.sys.Net.set_nonblocking(door, true) ?? ()
+    let all: Vec<Callee> = []
+    while true {
+        if (try std.sys.Unix.accept(door)) is .Ok(connection) {
+            let _ = std.sys.Net.set_nonblocking(connection, true) ?? ()
+            all.push(Callee { socket: std.os.into_raw(move connection), connection: http2.Connection.new(65536, 1), number: all.len() + 1 })
+        }
+        for at in 0..all.len() { if !all[at].is_over { all[at].goes_on() } }
+        // The test ends it long before that.
+        if all.len() > 1000 { break }
+        rest_a_little()
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+fn Callee.goes_on(mut d: Callee) needs { std.sys.Net } {
+    let came = std.bytes.Bytes.new()
+    let n = receive(d.socket, mut came, 65536)
+    if n == 0 || n == FAILED {
+        hang_up(d.socket)
+        d.is_over = true
+        return
+    }
+    if n > 0 { let _ = d.connection.receive(came.view_of()) }
+    let fresh = std.mem.take(mut d.connection.fresh)
+    for stream in fresh {
+        let head = std.bytes.Bytes.new()
+        let _ = d.connection.read_stream(stream, mut head, 0)
+        let text = std.text.from_utf8_lossy(head.into_vec())
+        let path = text.split(" ")[1].clone()
+        d.calls.push((stream, path.clone()))
+        let end = text.find("\r\n\r\n") ?? 0
+        if path == "/none" { d.says(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ngrpc-status: 5\r\ncontent-length: 0\r\n\r\n") } else if path != "/silent" {
+            d.says(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\nx-connection: ${d.number}\r\ntransfer-encoding: chunked\r\n\r\n")
+        }
+        d.hears(stream, path, text[end + 4..].clone())
+        if path == "/leave" { d.connection.leave() }
+    }
+    for at in 0..d.calls.len() {
+        let (stream, path) = (d.calls[at].0, d.calls[at].1.clone())
+        let part = std.bytes.Bytes.new()
+        while d.connection.read_stream(stream, mut part, 16384) > 0 {}
+        d.hears(stream, path, std.text.from_utf8_lossy(part.into_vec()))
+        if path == "/die" && !d.is_over && d.connection.output.is_empty() {
+            hang_up(d.socket)
+            d.is_over = true
+            return
+        }
+    }
+    if !d.connection.output.is_empty() {
+        let sent = send(d.socket, d.connection.output.view_of(), b"")
+        if sent > 0 { d.connection.output.consume(sent.to_u64()) }
+    }
+}
+
+/// Says the same as the visitor, and good bye.
+fn Callee.hears(mut d: Callee, stream: u32, path: str, text: str) {
+    if text == "" || path == "/silent" || path == "/none" { return }
+    let is_end = text.ends_with("0\r\n\r\n")
+    d.says(stream, if is_end && path == "/die" { text[0..text.len() - 5].clone() } else if is_end { "${text[0..text.len() - 2]}grpc-status: 0\r\n\r\n" } else { text.clone() })
+}
+
+fn Callee.says(mut d: Callee, stream: u32, text: str) { let _ = d.connection.write_stream(stream, std.bytes.of_str(text), b"") }
+
+fn Browser.begins(mut b: Browser, path: str, more: Vec<(str, str)>) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let all: Vec<(str, str)> = [(":method", "POST"), (":scheme", "http"), (":authority", "a.test"), (":path", path.clone()), ("content-type", "application/grpc"), ("te", "trailers")]
+    for one in more { all.push((one.0.clone(), one.1.clone())) }
+    b.starts(all, false)
+}
+
+fn Browser.says(mut b: Browser, call: u64, text: str, is_last: bool) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let stream = b.heard[call].stream
+    b.frame(DATA_FRAME, if is_last { 1 } else { 0 }, stream, std.bytes.of_str(text))
+}
+
+fn Browser.calls(mut b: Browser, path: str, text: str) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let call = b.begins(path, [])
+    b.says(call, text, true)
+    let _ = b.answer(call)
+    call
+}
+
+test "calls with gRPC share a connection" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let root = std.sys.Fs.read_link("/proc/self/cwd")?
+        let place = "$root/local/server-test-links"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let text = "workers 1\nuser root\ngroup calls { unix:$place/calls }\ngroup some {\n unix:$place/nobody\n unix:$place/calls\n}\ngroup away { unix:$place/nobody }\ngroup old { unix:$place/own }\n"
+        text = "${text}http://a.test {\n listen unix:$place/plain\n log $place/log\n app grpc://calls\n upload 1KB\n"
+        text = "$text /some app grpc://some\n /away app grpc://away\n /old app grpc://old\n}\n"
+        std.sys.write_text("$place/a.conf", text)?
+        let started: [i32; 3] = [0; 3]
+        defer { for at in 0u64..3 { if started[at] > 0 { let _ = sys.Linux.kill(started[at], sys.KILL) ?? 0 } } }
+        for which in 0u64..3 {
+            let one = sys.Linux.fork()?
+            if one == 0 {
+                if which == 0 { play_calls("$place/calls") } else if which == 1 { play_behind("$place/own") } else { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+                let _ = sys.Linux.leave(1)
+            }
+            started[which] = one
+        }
+        let b = come_plainly("$place/plain")
+        for _ in 0..200 {
+            if (std.sys.Fs.exists("$place/calls") ?? false) && (std.sys.Fs.exists("$place/own") ?? false) { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+
+        // Each piece comes back before the next one goes, and the end has a status.
+        let chat = b.begins("/talk", [])
+        for word in ["one ", "two ", "three"] {
+            let before = b.heard[chat].body.len()
+            b.says(chat, word, false)
+            expect(b.waits_for(chat, before + word.len()).ends_with(word), "the answer to \"$word\"")?
+        }
+        // Others share its connection, however they end.
+        let none = b.calls("/none", "x")
+        expect(b.heard[none].head.contains("grpc-status: 5\n") && b.heard[none].body.is_empty(), "only a status: ${b.heard[none].head}")?
+        let other = b.calls("/talk", "hello")
+        let head = b.heard[other].head.clone()
+        expect(head.contains(":status: 200\n") && head.contains("x-connection: 1\n") && head.contains("grpc-status: 0\n"), "a second call: $head")?
+
+        // A visitor's time is over, or it sends too much.
+        let late = b.begins("/silent", [("grpc-timeout", "100m")])
+        let _ = b.answer(late)
+        expect(b.heard[late].head.contains(":status: 200\n") && b.heard[late].head.contains("grpc-status: 4\n"), "late: ${b.heard[late].head}")?
+        let long = b.calls("/talk", "x".repeat(2000))
+        expect(b.heard[long].head.contains("grpc-status: 8\n"), "too long: ${b.heard[long].head}")?
+
+        // Nobody is there, or somebody who speaks something else. Another member gets the call if there is one.
+        for path in ["/away", "/old"] {
+            let call = b.calls(path, "x")
+            expect(b.heard[call].head.contains(if path == "/old" { "grpc-status: 13\n" } else { "grpc-status: 14\n" }), "$path: ${b.heard[call].head}")?
+        }
+        for _ in 0..2 {
+            let some = b.calls("/some", "hello")
+            expect(b.answer(some) == "hello" && b.heard[some].head.contains("grpc-status: 0\n"), "the other member: ${b.heard[some].head}")?
+        }
+
+        // The application leaves. The open call goes on, and the next one gets a new connection.
+        let _ = b.calls("/leave", "x")
+        let after = b.calls("/talk", "x")
+        expect(!b.heard[after].head.contains("x-connection: 1\n"), "a call goes to one that leaves")?
+        b.says(chat, "!", true)
+        expect(b.answer(chat) == "one two three!" && b.heard[chat].head.contains("grpc-status: 0\n"), "the first call: ${b.answer(chat)}")?
+
+        // It breaks off in the middle of an answer.
+        let dead = b.calls("/die", "half")
+        expect(b.answer(dead) == "half" && b.heard[dead].head.contains("grpc-status: 14\n") && b.heard[dead].reset == -1, "broken off: ${b.heard[dead].head}")?
+        expect(b.heard[b.calls("/talk", "x")].head.contains("grpc-status: 0\n"), "nobody else suffers")?
+        b.goes()
+
+        let old = talk("$place/plain", "POST /talk HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        expect(old.starts_with("HTTP/1.1 505 ") && old.ends_with("Calls with gRPC need HTTP/2.\n"), "HTTP/1.1: $old")?
+        let log = ""
+        for _ in 0..3000 {
+            log = std.text.from_utf8_lossy(std.sys.Fs.read("$place/log") ?? [])
+            if log.contains(" 505 ") { break }
+            rest_a_little()
+        }
+        for line in ["/silent HTTP/2.0\" 504 ", "/away HTTP/2.0\" 502 ", "/talk HTTP/2.0\" 413 "] { expect(log.contains(line), "the log has the real status: $line in $log")? }
+    }
+}
+
+test "the time of a call" {
+    for case in [("300m", 300u64), ("2H", 7_200_000), ("3S", 3000), ("1M", 60_000), ("5000u", 5), ("7000000n", 7), ("12345678m", 12_345_678)] {
+        assert time_of_call(std.bytes.of_str(case.0)) == .Some(case.1)
+    }
+    for wrong in ["", "m", "3", "+3S", "123456789S", "3x"] { assert time_of_call(std.bytes.of_str(wrong)).is_none() }
+}

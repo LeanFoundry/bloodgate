@@ -138,6 +138,9 @@ struct Visit {
     /// Header lines that belong to the answer, whoever gives it.
     extra: std.bytes.Bytes = std.bytes.Bytes.new()
     reply: Reply = Reply {}
+    /// The visitor speaks gRPC, and this is the status there if nothing better comes. 0 for all others.
+    call_code: u8 = 0
+    is_call_invalid: bool = false
 
     /// How deep texts are in each other at the moment.
     depth: u64 = 0

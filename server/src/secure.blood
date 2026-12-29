@@ -8,30 +8,39 @@ priv const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"
 priv struct Way {
     check: config.AppCheck
     identity: Option<(str, str)>
+    is_call: bool
     side: i32
 }
 
-fn Setup.side_of(setup: Setup, area: u64) -> i32 { setup.sides[setup.config.areas[area].settings] }
+fn Setup.side_of(setup: Setup, area: u64, is_call: bool) -> i32 {
+    let at = setup.config.areas[area].settings
+    if is_call { setup.sides_of_calls[at] } else { setup.sides[at] }
+}
 
 /// Reads all files that connections with HTTPS need. Blocks that say the same share the result.
 fn Setup.secure(mut setup: Setup) needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
-    let sides: Vec<i32> = Vec.filled(setup.config.settings.len(), -1)
     let ways: Vec<Way> = []
+    setup.sides = setup.secure_for(false, mut ways)?
+    setup.sides_of_calls = setup.secure_for(true, mut ways)?
+}
+
+priv fn Setup.secure_for(setup: Setup, is_call: bool, mut ways: Vec<Way>) -> Vec<i32> needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+    let sides: Vec<i32> = Vec.filled(setup.config.settings.len(), -1)
     for number in 0..setup.config.areas.len() {
-        if !setup.asks_with_tls(number) { continue }
+        if !setup.asks_with_tls(number, is_call) { continue }
         let at = setup.config.areas[number].settings
         if sides[at] >= 0 { continue }
         let settings: view config.Settings = setup.config.settings[at]
-        for way in ways { if way.check == settings.app_certificate && way.identity == settings.app_identity { sides[at] = way.side } }
+        for way in ways { if way.is_call == is_call && way.check == settings.app_certificate && way.identity == settings.app_identity { sides[at] = way.side } }
         if sides[at] >= 0 { continue }
-        let side = side_for(settings) catch { Unfit { why } => {
+        let side = side_for(settings, is_call) catch { Unfit { why } => {
             for way in ways { let _ = tls.Engine.forget(way.side) }
             fail Unfit { why }
         } }
         sides[at] = side
-        ways.push(Way { check: settings.app_certificate.clone(), identity: settings.app_identity.clone(), side })
+        ways.push(Way { check: settings.app_certificate.clone(), identity: settings.app_identity.clone(), is_call, side })
     }
-    setup.sides = sides
+    sides
 }
 
 /// Reads the certificates that visitors get. `sources` tells where they were named.
@@ -95,16 +104,17 @@ priv fn version_of(version: config.Version) -> i32 { match version { .V12 => 12,
 /// Nobody makes new connections with these. Those that are open go on.
 fn Setup.forget_sides(setup: Setup) needs { tls.Engine } {
     for side in setup.sides { let _ = tls.Engine.forget(side) }
+    for side in setup.sides_of_calls { let _ = tls.Engine.forget(side) }
     for side in setup.doors { let _ = tls.Engine.forget(side) }
     let _ = tls.Engine.forget(setup.front)
 }
 
-priv fn Setup.asks_with_tls(setup: Setup, area: u64) -> bool {
-    for is_other in [false, true] { if setup.app_of(area, is_other) is .Some(app) && app.tls { return true } }
+priv fn Setup.asks_with_tls(setup: Setup, area: u64, is_call: bool) -> bool {
+    for is_other in [false, true] { if setup.app_of(area, is_other) is .Some(app) && app.tls && app.is_grpc == is_call { return true } }
     false
 }
 
-priv fn side_for(settings: config.Settings) -> i32 needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+priv fn side_for(settings: config.Settings, is_call: bool) -> i32 needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
     let place = ""
     let checks = tls.CHECKED
     match settings.app_certificate {
@@ -124,7 +134,10 @@ priv fn side_for(settings: config.Settings) -> i32 needs { std.sys.Fs, std.sys.E
         key = file_for(files.1, "")?
     }
     let side = tls.Engine.side(0, checks, authorities, chain, key)
-    if side >= 0 { return side }
+    if side >= 0 {
+        if is_call { let _ = tls.Engine.rules(side, 12, 13, 0, 0, 1, b"") }
+        return side
+    }
     // The first troubles are those of the authorities.
     let name = if side >= -3 { place } else if settings.app_identity is .Some(files) { if side == -4 { files.0.clone() } else { files.1.clone() } } else { place }
     fail Unfit { why: "$name: ${tls.trouble_of(side)}" }

@@ -77,6 +77,7 @@ bloodgate words                                        # lists every line of the
 - Reverse proxy: several addresses per application, retries, time limits, kept
   connections, WebSocket, streamed answers, HTTPS to the application.
 - HTTP/2 for visitors, with priorities and WebSocket.
+- gRPC to applications (`app grpc://` and `grpcs://`). Many calls share a connection, and faults have a status of gRPC.
 - HTTPS for visitors: TLS 1.2 and 1.3 with your own certificates, client certificates,
   session resumption, X25519MLKEM768.
 - Access: address lists, htpasswd logins, signed links, questions to a login
@@ -87,7 +88,7 @@ bloodgate words                                        # lists every line of the
 ## What is missing
 
 - HTTP/3 and automatic certificates.
-- gRPC, `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
+- `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
 - Health checks, and a Kubernetes ingress or gateway controller.
 - A reload closes idle kept connections. A request sent at that moment is lost.
 - Limits and logins are tested by the package tests, but nobody has audited the code.
