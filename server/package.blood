@@ -4,6 +4,7 @@ Package {
     src: "src"
     entry: "bloodgate.main"
     deps: [
+        Dep { name: "compress" }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "http" }
         Dep { name: "passwords" }

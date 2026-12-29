@@ -54,6 +54,7 @@ enum Turn {
 struct Desk {
     files: Files
     books: Books
+    encoders: Encoders = Encoders {}
     said: Said = Said {}
 }
 

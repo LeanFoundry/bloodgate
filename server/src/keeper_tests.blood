@@ -49,7 +49,7 @@ test "people read why nothing can wait in a folder" {
 test "what this server cannot do yet is named" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/a")?
-        std.sys.write_text("/etc/a/x.conf", "dns 1.1.1.1\nhttp://a.test {\n files /a\n /b/* { login \"b\" /etc/a/users; files /a }\n /c/* {\n app http://127.0.0.1:1\n replace a b\n }\n /d/* app https://127.0.0.1:1\n}\n")?
+        std.sys.write_text("/etc/a/x.conf", "dns 1.1.1.1\nhttp://a.test {\n files /a\n /b/* { login \"b\" /etc/a/users; files /a }\n /c/* {\n app http://127.0.0.1:1\n replace a b\n }\n /d/* app https://127.0.0.1:1\n /e/* {\n compress zstd\n files /a\n }\n}\n")?
         std.sys.write_text("/etc/a/users", "a:{SHA}x\n")?
         let checked = config.check("/etc/a/x.conf", config.Options {})
         let .Some(model) = checked.config.clone() else {
@@ -57,7 +57,7 @@ test "what this server cannot do yet is named" {
             return
         }
         let all = std.text.join(missing(model), "; ")
-        assert all == "dns; replace, in \"/c/*\""
+        assert all == "dns; replace, in \"/c/*\"; compress with zstd alone, in \"/e/*\""
     }
 }
 

@@ -133,6 +133,9 @@ struct Job {
     is_begun: bool = false
     rest: Rest = .Head
     in_chunks: bool = false
+    /// The encoder that makes it smaller while it comes. Or all of it is smaller already, and waits in `Encoders.out`.
+    encoder: u64 = NONE
+    is_pressed: bool = false
     /// The visitor wants nothing but the head, and the application was asked for more.
     is_mute: bool = false
     can_stay: bool = false
@@ -164,6 +167,7 @@ fn Worker.new_job(mut w: Worker) -> u64 {
 /// Gives back everything that a request has, but for its visitor.
 fn Worker.free_job(mut w: Worker, j: u64) needs { sys.Linux } {
     if w.jobs[j].file >= 0 { let _ = sys.Linux.close(w.jobs[j].file) }
+    w.drop_encoder(j)
     if w.jobs[j].side is .Copies(bytes) {
         w.copies -= 1
         w.copied -= bytes
@@ -414,7 +418,7 @@ fn Job.take(mut job: Job, bytes: [u8], most: u64, in_chunks: bool, mut into: std
     (used, 0)
 }
 
-priv fn push_run(run: [u8], in_chunks: bool, mut into: std.bytes.Bytes) {
+fn push_run(run: [u8], in_chunks: bool, mut into: std.bytes.Bytes) {
     if in_chunks {
         into.push_hex(run.len(), 1, .Lower)
         into.push_bytes(b"\r\n")
@@ -1299,13 +1303,15 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     w.jobs[j].is_mute = w.jobs[j].visit.is_head() && w.jobs[j].visit.gets
     if i == NONE && w.jobs[j].side is .No { return }
     let is_new = w.jobs[j].visit.head.is_http11
-    w.jobs[j].in_chunks = i != NONE && is_open && is_new && !is_tunnel
+    let pressed = if i == NONE { Pressed {} } else { w.press(j, s.head, all) }
+    w.jobs[j].in_chunks = i != NONE && !w.jobs[j].is_pressed && (is_open && is_new && !is_tunnel || w.jobs[j].encoder != NONE)
     w.jobs[j].visit.starts_at = 0
     let told = Told {
         area: w.jobs[j].area
         is_other: w.jobs[j].is_other
         member: w.ups_of.parties[w.jobs[j].party].members[w.jobs[j].member].name.clone()
         in_chunks: w.jobs[j].in_chunks
+        pressed
     }
     push_answer(w.setup, mut w.jobs[j].visit, told, s.head, all, mut s.out)
     if i == NONE {
@@ -1315,7 +1321,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     }
     w.jobs[j].visit.count_status(w.setup)
     if !w.jobs[j].is_in { w.clients[i].lingers = true }
-    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving || w.clients[i].lingers || is_open && !is_new
+    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving || w.clients[i].lingers || is_open && !is_new && pressed.length.is_none()
     if is_tunnel {
         w.clients[i].is_last = true
         w.clients[i].lingers = false
@@ -1378,25 +1384,34 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
                 used = run.next
                 if run.to > run.from {
                     w.jobs[j].visit.reply.size += run.to - run.from
-                    push_run(here[run.from..run.to], w.jobs[j].in_chunks, mut s.out)
+                    if w.jobs[j].encoder == NONE { push_run(here[run.from..run.to], w.jobs[j].in_chunks, mut s.out) } else { s.text.push_bytes(here[run.from..run.to]) }
                 }
             }
             is_done = own.is_done()
             is_bad = own.is_bad()
-            if is_done && w.jobs[j].in_chunks { s.out.push_bytes(b"0\r\n\r\n") }
+            if is_done && w.jobs[j].in_chunks && w.jobs[j].encoder == NONE { s.out.push_bytes(b"0\r\n\r\n") }
             w.jobs[j].rest = .Chunks(own)
         }
         .UntilClose => {
-            if w.jobs[j].in_chunks { if !here.is_empty() { push_run(here, true, mut s.out) } } else { plain = here.len() }
+            if w.jobs[j].in_chunks && w.jobs[j].encoder == NONE { if !here.is_empty() { push_run(here, true, mut s.out) } } else { plain = here.len() }
             w.jobs[j].visit.reply.size += here.len() - plain
         }
         .Tunnel => { plain = here.len() }
         .Head => ()
     }
     w.jobs[j].visit.reply.size += plain
-    if w.jobs[j].is_mute {
+    if w.jobs[j].encoder != NONE {
+        if plain > 0 { w.press_part(j, here[0..plain], is_done, mut s.out) } else if !s.text.is_empty() || is_done { w.press_part(j, s.text.view_of(), is_done, mut s.out) }
+        s.text.clear()
+        plain = 0
+    }
+    if w.jobs[j].is_mute || w.jobs[j].is_pressed {
         s.out.truncate(head)
         plain = 0
+    }
+    if w.jobs[j].is_pressed {
+        w.jobs[j].is_pressed = false
+        s.out.push_bytes(w.desk.encoders.out.view_of())
     }
     if is_done { w.release(u, used < here.len()) }
     if i == NONE {
@@ -1492,8 +1507,10 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
             return
         }
         if w.jobs[j].in_chunks && !w.jobs[j].is_mute {
-            w.jobs[j].visit.sent += 5
-            if !w.pass(i, b"0\r\n\r\n", b"") {
+            s.out.clear()
+            if w.jobs[j].encoder == NONE { s.out.push_bytes(b"0\r\n\r\n") } else { w.press_part(j, b"", true, mut s.out) }
+            w.jobs[j].visit.sent += s.out.len()
+            if !w.pass(i, s.out.view_of(), b"") {
                 w.close(i)
                 return
             }

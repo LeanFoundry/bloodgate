@@ -172,7 +172,7 @@ priv fn Asker.pass(mut asker: Asker, answer: str, in_chunks: bool) -> str needs 
     head.read_answer(bytes, false)
     if !(head.state is .Whole) { return "bad" }
     let out = std.bytes.Bytes.new()
-    let told = Told { area: asker.visit.area, is_other: false, member: "10.0.0.1:81", in_chunks }
+    let told = Told { area: asker.visit.area, is_other: false, member: "10.0.0.1:81", in_chunks, pressed: Pressed {} }
     push_answer(asker.setup, mut asker.visit, told, head, bytes, mut out)
     let lines: Vec<str> = []
     for line in std.text.split(std.text.from_utf8_lossy(out.into_vec()), "\r\n") {

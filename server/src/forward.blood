@@ -39,6 +39,11 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         if field.ends || field.odd && !settings.underscores { continue }
         let name = visit.head.name(all, number)
         if ready.replaces(name) || http.same(name, "content-length") || field.odd && ready.replaces(usual_name(name).view_of()) { continue }
+        // An application knows the names that it has given.
+        if (name.len() == 8 && http.same(name, "if-match") || name.len() == 13 && http.same(name, "if-none-match")) {
+            push_own_names(name, visit.head.value(all, number), mut out)
+            continue
+        }
         push_kept(all, field, mut out)
     }
     match framing {
@@ -127,6 +132,7 @@ struct Told {
     member: str
     /// The visitor gets the body in chunks.
     in_chunks: bool
+    pressed: Pressed
 }
 
 /// Writes the head of an answer as the visitor gets it, but for the lines about the connection.
@@ -146,6 +152,8 @@ fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all:
         push_start(status, mut out)
     }
     let has_date = false
+    let is_pressed = told.pressed.coding.is_some()
+    let tells_vary = if good { ready.tells_vary_if_good } else { ready.tells_vary }
     let moves = head.status == 201 || head.status >= 300 && head.status < 400
     for number in 0..head.fields.len() {
         let field = head.fields[number]
@@ -154,6 +162,20 @@ fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all:
         if ready.drops_line(name, head.value(all, number), good) { continue }
         match name.len() {
             4 if http.same(name, "date") => { has_date = true }
+            4 if told.pressed.is_text && http.same(name, "vary") => {
+                let list = head.value(all, number)
+                if http.has_word(list, "*") || http.has_word(list, "accept-encoding") { tells_vary = true }
+            }
+            4 if (is_pressed || head.status == 304) && http.same(name, "etag") => {
+                let etag = head.value(all, number)
+                if smaller_name(etag) is .Some(new) && (is_pressed || knows_name(visit, new.view_of())) {
+                    push_field("etag", new.view_of(), mut out)
+                    continue
+                }
+            }
+            13 if is_pressed && http.same(name, "accept-ranges") => { continue }
+            14 if is_pressed && http.same(name, "content-length") => { continue }
+            16 if is_pressed && http.same(name, "content-encoding") => { continue }
             8 if moves && http.same(name, "location") => {
                 if seen_from_outside(setup, mut visit, told, head.value(all, number)) is .Some(new) {
                     push_field("location", new.view_of(), mut out)
@@ -181,8 +203,17 @@ fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all:
     }
     if !has_date { push_date(visit.now, mut out) }
     if told.in_chunks { out.push_str("transfer-encoding: chunked\r\n") }
+    if told.pressed.length is .Some(length) { out.push_str("content-length: $length\r\n") }
+    if told.pressed.coding is .Some(coding) { push_field("content-encoding", std.bytes.of_str(name_of_coding(coding)), mut out) }
+    if told.pressed.is_text && !tells_vary { out.push_str("vary: accept-encoding\r\n") }
     if !visit.extra.is_empty() { out.push_bytes(visit.extra.view_of()) }
     push_lines(setup, mut visit, status, false, mut out)
+}
+
+/// Whether the visitor has a content with this name already.
+fn knows_name(visit: Visit, etag: [u8]) -> bool {
+    let all = visit.bytes.view_of()
+    if visit.head.find(all, "if-none-match", 0) is .Some(at) { http.lists_tag(visit.head.value(all, at), .Some(etag), true) } else { false }
 }
 
 /// What follows the start of an address, if it is this one.

@@ -39,7 +39,7 @@ fn give(setup: Setup, mut desk: Desk, mut visit: Visit, move first: Next, mut ou
             .Forward { area, is_other } => { return .Forward { area, is_other } }
             .Hold(pending) => { return .Hold(pending) }
             .File(place) => {
-                match (try send_file(setup, desk.files, mut visit, place, mut out)) {
+                match (try send_file(setup, mut desk, mut visit, place, mut out)) {
                     .Ok(given) => { return given }
                     .Err(refused) => { status = refused.status }
                 }
@@ -270,8 +270,8 @@ fn has_line(lines: [u8], name: str) -> bool {
 }
 
 /// Finds out what is sent of a file, and writes the head for it.
-priv fn send_file(setup: Setup, files: Files, mut visit: Visit, place: u64, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } fails { Refused } {
-    let .File(number) = files.places[place].what else { fail Refused { status: 404 } }
+priv fn send_file(setup: Setup, mut desk: Desk, mut visit: Visit, place: u64, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } fails { Refused } {
+    let .File(number) = desk.files.places[place].what else { fail Refused { status: 404 } }
     if !visit.is_page && !visit.is_get_or_head() {
         visit.extra.push_str("allow: GET, HEAD\r\n")
         fail Refused { status: 405 }
@@ -279,14 +279,14 @@ priv fn send_file(setup: Setup, files: Files, mut visit: Visit, place: u64, mut 
     let ready = setup.ready_for(visit.area)
     let coding: Option<Coding> = .None
     let has_forms = false
-    if setup.settings_of(visit.area).compress.ready_made && !files.places[place].lying.is_empty() {
+    if setup.settings_of(visit.area).compress.ready_made && !desk.files.places[place].lying.is_empty() {
         has_forms = true
         let (has_brotli, has_zstd, has_gzip) = (false, false, false)
-        for lying in files.places[place].lying {
+        for lying in desk.files.places[place].lying {
             match lying.0 { .Brotli => { has_brotli = true }, .Zstd => { has_zstd = true }, .Gzip => { has_gzip = true } }
         }
         let wants = http.codings(visit.head, visit.bytes.view_of(), has_brotli, has_zstd, has_gzip)
-        for lying in files.places[place].lying {
+        for lying in desk.files.places[place].lying {
             let is_wanted = match lying.0 { .Brotli => wants.brotli > 0, .Zstd => wants.zstd > 0, .Gzip => wants.gzip > 0 }
             if is_wanted {
                 coding = .Some(lying.0)
@@ -295,15 +295,36 @@ priv fn send_file(setup: Setup, files: Files, mut visit: Visit, place: u64, mut 
             }
         }
     }
-    let file: view File = files.all[number]
     let status = visit.page_status ?? 200
-    let (from, to) = (0u64, file.length)
+    let (from, to) = (0u64, desk.files.all[number].length)
     if status == 200 {
-        let (now, start, end) = wanted(mut visit, file)?
+        let (now, start, end) = wanted(mut visit, desk.files.all[number])?
         status = now
         from = start
         to = end
     }
+    let is_made = false
+    if coding.is_none() {
+        let how: view config.Compress = setup.settings_of(visit.area).compress
+        if is_pressed_file(how, kind_of(setup, visit.area, visit.path_now()), desk.files.all[number].length) {
+            has_forms = true
+            // A part is one of the text as it is, and whoever has that keeps it.
+            if status != 206 && status != 304 && coding_for(how, visit) is .Some(one) {
+                let made = desk.smaller_file(number, one)
+                if made != NONE {
+                    is_made = true
+                    coding = .Some(if one == .Gzip { .Gzip } else { .Brotli })
+                    number = made
+                    to = desk.files.all[made].length
+                    if visit.page_status.is_none() && knows_name(visit, std.bytes.of_str(desk.files.all[made].etag)) {
+                        status = 304
+                        to = 0
+                    }
+                }
+            }
+        }
+    }
+    let file: view File = desk.files.all[number]
     push_start(status, mut out)
     if status != 304 {
         if is_free(ready, visit, "content-type") { push_kind(setup, visit.area, visit.path_now(), "", mut out) }
@@ -324,7 +345,7 @@ priv fn send_file(setup: Setup, files: Files, mut visit: Visit, place: u64, mut 
             out.push_str(file.etag)
             out.push_str("\r\n")
         }
-        out.push_str("accept-ranges: bytes\r\n")
+        if !is_made { out.push_str("accept-ranges: bytes\r\n") }
     }
     if has_forms && !ready.tells_vary_if_good { out.push_str("vary: accept-encoding\r\n") }
     push_lines(setup, mut visit, status, true, mut out)

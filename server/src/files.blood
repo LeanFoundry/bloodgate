@@ -54,6 +54,10 @@ struct File {
     descriptor: i32
     /// So many places and answers need it.
     users: u64
+    /// So much memory is counted for it.
+    weight: u64
+    /// Its smaller forms, with gzip and with Brotli, once somebody has wanted them.
+    made: [u64; 2] = [0xffff_ffff; 2]
 }
 
 struct Files {
@@ -86,11 +90,20 @@ fn Files.keep(mut files: Files, file: u64) { files.all[file].users += 1 }
 fn Files.leave(mut files: Files, file: u64) needs { sys.Linux } {
     files.all[file].users -= 1
     if files.all[file].users > 0 { return }
-    if files.all[file].is_held { files.held -= files.all[file].length }
+    files.held -= files.all[file].weight
     if files.all[file].descriptor >= 0 { let _ = sys.Linux.close(files.all[file].descriptor) }
     files.all[file].descriptor = -1
     files.all[file].bytes = std.bytes.Bytes.new()
     files.free.push(file)
+    for made in files.all[file].made { if made < NOT_SMALLER { files.leave(made) } }
+}
+
+fn Files.has_room(files: Files, bytes: u64) -> bool { files.held + bytes <= TOGETHER }
+
+/// Whether an open file is still what it was.
+fn Files.is_unchanged(files: Files, file: u64) -> bool needs { sys.Linux } {
+    let about = sys.Status {}
+    (try sys.Linux.status(files.all[file].descriptor, mut about)) is .Ok(_) && is_same(files.all[file].about, about)
 }
 
 priv fn Files.leave_place(mut files: Files, place: u64) needs { sys.Linux } {
@@ -136,13 +149,58 @@ priv fn Files.add(mut files: Files, descriptor: i32, about: sys.Status) -> u64 n
         is_held
         descriptor: if is_held { -1 } else { descriptor }
         users: 1
+        weight: if is_held { about.size } else { 0 }
     }
+    files.keep_new(file)
+}
+
+priv fn Files.keep_new(mut files: Files, move file: File) -> u64 {
     if (try files.free.pop()) is .Ok(at) {
         files.all[at] = file
         return at
     }
     files.all.push(file)
     files.all.len() - 1
+}
+
+/// Adds the smaller form of a file. Whoever has the file in the table has this one too. [[NONE]] if there is no room.
+fn Files.add_made(mut files: Files, of: u64, bytes: [u8]) -> u64 needs { sys.Linux } {
+    let is_held = bytes.len() <= SMALL
+    let descriptor: i32 = -1
+    let held = std.bytes.Bytes.new()
+    if is_held {
+        held.push_bytes(bytes)
+    } else {
+        // The system can send it by itself, so that slow visitors need no copies.
+        descriptor = sys.Linux.memory() ?? -1
+        if descriptor < 0 { return NONE }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let written = sys.Linux.write_at(descriptor, bytes[at..], at) ?? 0
+            if written <= 0 { break }
+            at += written.to_u64()
+        }
+        if at < bytes.len() {
+            let _ = sys.Linux.close(descriptor)
+            return NONE
+        }
+    }
+    files.held += bytes.len()
+    let name = smaller_name(std.bytes.of_str(files.all[of].etag)) ?? std.bytes.Bytes.new()
+    let file = File {
+        about: files.all[of].about.clone()
+        is_program: false
+        length: bytes.len()
+        modified: files.all[of].modified
+        date: files.all[of].date.clone()
+        etag: name.into_str_lossy()
+        bytes: held
+        is_held
+        descriptor
+        users: 1
+        weight: bytes.len()
+    }
+    files.keep_new(file)
 }
 
 /// Finds out what lies at a path. If a file is the same as the one of these, that one is taken again.

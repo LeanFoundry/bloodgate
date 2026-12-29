@@ -1,0 +1,196 @@
+/// Texts that get smaller on their way to a visitor.
+namespace bloodgate
+
+/// A text of this length, as an application would give it.
+priv fn listed(length: u64) -> str {
+    let all = "["
+    let number: u64 = 0
+    while all.len() < length {
+        all.push("{\"id\": ${number * 7919 % 1000}, \"name\": \"model-$number\", \"is_on\": true}, ")
+        number += 1
+    }
+    all[0..length].clone()
+}
+
+test "applications hear the names that they have given" {
+    for (list, wanted) in [
+        ("\"a\"", "\"a\""),
+        ("W/\"a~gate\"", "\"a\""),
+        ("W/\"a~gate\", \"b~gate\" ,W/\"c\"", "\"a\", \"b~gate\" ,W/\"c\""),
+        ("*", "*"),
+        ("W/", "W/"),
+        ("W/\"a~gate", "W/\"a~gate"),
+        ("W/\"~gate\"", "\"\""),
+        ("", ""),
+    ] {
+        let out = std.bytes.Bytes.new()
+        push_own_names(b"if-match", std.bytes.of_str(list), mut out)
+        assert out.into_str_lossy() == "if-match: $wanted\r\n"
+    }
+    let made: fn(str) -> str = { etag => (smaller_name(std.bytes.of_str(etag)) ?? std.bytes.Bytes.new()).into_str_lossy() }
+    assert made("\"a\"") == "W/\"a~gate\"" && made("W/\"a\"") == "" && made("\"") == "" && made("a") == ""
+}
+
+test "encoders are used again, and go after a while" {
+    let e = Encoders {}
+    let numbers: Vec<u64> = []
+    for _ in 0..64 { numbers.push(e.begin(.Gzip, .None)) }
+    assert e.begin(.Gzip, .None) == NONE && !e.press(.Gzip, b"a text that nobody has time for")
+    for number in numbers { e.end(number) }
+    assert e.begin(.Brotli, .None) != NONE && e.all.len() == 64
+    e.end(63)
+    e.tidy(1000)
+    e.tidy(5999)
+    assert e.all.len() == 64
+    e.tidy(6000)
+    assert e.all.is_empty() && e.free.is_empty()
+}
+
+/// Plays an application. The path says how the text comes, and the query with which line.
+priv fn play_texts(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    while true {
+        let .Ok(connection) = (try std.sys.Unix.accept(door)) else { break }
+        let all = std.bytes.Bytes.new()
+        while !is_all(std.text.from_utf8_lossy(all.view_of().to_vec())) {
+            if (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) == 0 { break }
+        }
+        let request = std.text.from_utf8_lossy(all.into_vec())
+        let asked = request.split(" ")[1].split("?")
+        let line = if asked.len() > 1 { asked[1].replace("%20", " ") } else { "Content-Type: application/json" }
+        let text = listed(if asked[0] == "/short" { 200 } else { 5000 })
+        let head = "HTTP/1.1 200 OK\r\nETag: \"one\"\r\nAccept-Ranges: bytes\r\n$line\r\n"
+        let answer = match asked[0] {
+            "/chunks" | "/short" => "${head}Transfer-Encoding: chunked\r\n\r\n64\r\n${text[0..100]}\r\n${if asked[0] == "/short" { "64" } else { "1324" }}\r\n${text[100..text.len()]}\r\n0\r\n\r\n"
+            "/close" => "$head\r\n$text"
+            "/cut" => "${head}Content-Length: 6000\r\n\r\n$text"
+            "/known" => if request.contains("If-None-Match: \"two\", \"one\"\r\n") { "HTTP/1.1 304 Not Modified\r\nETag: \"one\"\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: ${request.len()}\r\n\r\n$request" }
+            _ => "${head}Content-Length: ${text.len()}\r\n\r\n$text"
+        }
+        let is_head = request.starts_with("HEAD ")
+        let end = if is_head { (answer.find("\r\n\r\n") ?? 0) + 4 } else { answer.len() }
+        std.sys.Net.send(connection, std.bytes.of_str(answer[0..end])) ?? ()
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// The head of an answer in small letters, and its body as the visitor reads it.
+priv fn fetch(door: str, line: str, accept: str) -> (str, str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let all = std.bytes.Bytes.new()
+    let connection = std.sys.Unix.connect(door) catch { std.sys.IoError { path } => { return ("no way to $path", "") } }
+    std.sys.Net.send(connection, std.bytes.of_str("${asks(line)}$accept\r\n")) ?? ()
+    while (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move connection)
+    let bytes = all.view_of()
+    let end = std.bytes.find(bytes, 0, bytes.len(), b"\r\n\r\n")
+    let head = std.text.from_utf8_lossy(bytes[0..end].to_vec()).ascii_lower_str()
+    let body: Vec<u8> = bytes[(if end + 4 < bytes.len() { end + 4 } else { bytes.len() })..].to_vec()
+    if head.contains("transfer-encoding: chunked") {
+        let whole: Vec<u8> = []
+        let chunks = http.Chunks.new()
+        let at: u64 = 0
+        while at < body.len() && !chunks.is_done() && !chunks.is_bad() {
+            let run = chunks.next(body.view_of(), at)
+            whole.push_bytes(body.view_of()[run.from..run.to])
+            at = run.next
+        }
+        body = whole
+    }
+    if head.contains("content-encoding: gzip") && !body.is_empty() {
+        body = std.compress.gzip.decompress(body.view_of(), 10_000_000) ?? std.bytes.of_str("it is not whole")
+    }
+    (head, std.text.from_utf8_lossy(body))
+}
+
+/// What of these lines an answer has.
+priv fn seen(head: str) -> str {
+    let all = ""
+    for line in head.lines() {
+        for name in ["content-encoding: ", "vary: ", "etag: ", "accept-ranges: "] { if line.starts_with(name) { all.push("$line|") } }
+    }
+    all
+}
+
+test "texts get smaller for those who can read them" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-press"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/www/a.json", listed(5000))?
+        std.sys.write_text("$place/www/large.css", listed(700_000))?
+        std.sys.write_text("$place/www/short.css", "a {}")?
+        std.sys.write_text("$place/www/a.png", listed(5000))?
+        let door = "$place/door"
+        std.sys.write_text("$place/a.conf", "workers 1\nuser root\nhttp://a.test {\n listen unix:$door\n app unix:$place/app\n /off/* {\n compress off\n }\n /own/* {\n compress types model/obj\n }\n /www/* files $place/www\n}\n")?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play_texts("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let _ = comes(door, "${asks("GET /page")}\r\n", "200 OK")
+
+        let gzip = "Accept-Encoding: gzip\r\n"
+        let text = listed(5000)
+        for path in ["/page", "/chunks", "/close"] {
+            let (head, body) = fetch(door, "GET $path", gzip)
+            expect(seen(head) == "etag: w/\"one~gate\"|content-encoding: gzip|vary: accept-encoding|" && body == text, "$path: $head")?
+            expect(head.contains("content-length: ") != (path == "/close"), "the length of $path: $head")?
+        }
+        let (both, _) = fetch(door, "GET /page", "Accept-Encoding: gzip, br\r\n")
+        expect(both.contains("content-encoding: br"), "the best one: $both")?
+        let (silent, nothing) = fetch(door, "HEAD /page", gzip)
+        expect(seen(silent).contains("content-encoding: gzip|") && !silent.contains("content-length") && nothing == "", "only a head: $silent")?
+        let (cut, half) = fetch(door, "GET /cut", gzip)
+        expect(cut.contains("chunked") && half == "it is not whole", "nobody takes a half for the whole: $cut")?
+
+        // Whoever does not ask gets it as it is, and everybody else what cannot or must not be changed.
+        for (path, asks_for_it, vary) in [
+            ("/page", false, "vary: accept-encoding|"),
+            ("/short", true, "vary: accept-encoding|"),
+            ("/page?Content-Type:%20image/png", true, ""),
+            ("/page?Content-Type:%20text/event-stream", true, ""),
+            ("/page?Content-Type:%20model/obj", true, ""),
+            ("/off/x", true, ""),
+        ] {
+            let (head, body) = fetch(door, "GET $path", if asks_for_it { "Accept-Encoding: gzip\r\n" } else { "" })
+            expect(seen(head) == "etag: \"one\"|accept-ranges: bytes|$vary" && body == listed(if path == "/short" { 200 } else { 5000 }), "$path: $head")?
+        }
+        let (own, _) = fetch(door, "GET /own/x?Content-Type:%20model/obj", gzip)
+        expect(own.contains("content-encoding: gzip"), "a type of the configuration: $own")?
+
+        // The application hears its own names again, and the visitor the one that it knows.
+        let (known, _) = fetch(door, "GET /known", "${gzip}If-None-Match: \"two\", W/\"one~gate\"\r\n")
+        expect(known.starts_with("http/1.1 304 ") && seen(known) == "etag: w/\"one~gate\"|", "a known one: $known")?
+        let (_, request) = fetch(door, "PUT /known", "If-Match: W/\"one~gate\", W/\"x\"\r\n")
+        expect(request.contains("If-Match: \"one\", W/\"x\"\r\n"), "a name to change: $request")?
+
+        // Files, twice because the second one is there already.
+        let tag = ""
+        for path in ["/www/a.json", "/www/large.css"] {
+            for _ in 0..2 {
+                let (head, body) = fetch(door, "GET $path", gzip)
+                expect(head.contains("content-encoding: gzip") && head.contains("vary: accept-encoding") && !head.contains("accept-ranges"), "$path: $head")?
+                expect(body == listed(if path == "/www/a.json" { 5000 } else { 700_000 }), "$path as it was")?
+                for line in head.lines() { if line.starts_with("etag: ") { tag = "W/\"${line[9..line.len()]}" } }
+            }
+        }
+        expect(tag.starts_with("W/\"") && tag.ends_with("~gate\""), "the name of a file: $tag")?
+        let (still, _) = fetch(door, "GET /www/large.css", "${gzip}If-None-Match: $tag\r\n")
+        expect(still.starts_with("http/1.1 304 ") && still.contains("~gate"), "a known file: $still")?
+        let (part, five) = fetch(door, "GET /www/a.json", "${gzip}Range: bytes=1-5\r\n")
+        expect(part.starts_with("http/1.1 206 ") && !part.contains("content-encoding") && five == text[1..6], "a part of the text: $part")?
+        for path in ["/www/short.css", "/www/a.png"] {
+            let (head, _) = fetch(door, "GET $path", gzip)
+            expect(!head.contains("content-encoding") && !head.contains("vary"), "$path: $head")?
+        }
+    }
+}

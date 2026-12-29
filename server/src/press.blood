@@ -1,0 +1,268 @@
+/// Texts get smaller on their way to a visitor: which ones, for whom, and what is kept for the next one.
+namespace bloodgate
+
+/// Stands behind the name of a content that has been made smaller, so that nobody takes one form for the other.
+const SMALLER: str = "~gate"
+/// So many answers a worker makes smaller at the same time. Each needs 320 KB for as long as it lasts.
+priv const BUSY: u64 = 64
+/// The encoders wait so long for the next answer.
+priv const SPARE_ENCODERS: u64 = 5000
+/// Longer files are sent as they are, because everybody else waits while one gets smaller.
+priv const LONGEST_FILE: u64 = 8_388_608
+
+/// Files have at most one smaller form of each kind, which is made when somebody wants it. Marks that it would not be smaller.
+const NOT_SMALLER: u64 = 0xffff_fffe
+
+/// The encoders of a worker.
+struct Encoders {
+    all: Vec<compress.Encoder> = []
+    free: Vec<u64> = []
+    /// What came out of the last one, and room for a text that comes in pieces.
+    out: Vec<u8> = []
+    text: Vec<u8> = []
+    /// Somebody has needed one since the last look, and when that was.
+    is_used: bool = false
+    used: u64 = 0
+}
+
+/// The number of an encoder that has begun a text, or [[NONE]] if all of them are at work.
+fn Encoders.begin(mut e: Encoders, coding: compress.Coding, length: Option<u64>) -> u64 {
+    let number: u64 = e.free.pop() ?? NONE
+    if number == NONE {
+        if e.all.len() >= BUSY { return NONE }
+        number = e.all.len()
+        e.all.push(compress.Encoder.new())
+    }
+    e.is_used = true
+    e.all[number].begin(coding, length)
+    number
+}
+
+/// Adds a part. What comes out of it lies behind what is in `out`.
+fn Encoders.add(mut e: Encoders, number: u64, text: [u8], then: compress.Then) { e.all[number].add(text, then, mut e.out) }
+
+fn Encoders.end(mut e: Encoders, number: u64) { e.free.push(number) }
+
+/// Makes a whole text smaller, into `out`. False if it would not be smaller, or nobody has time.
+fn Encoders.press(mut e: Encoders, coding: compress.Coding, text: [u8]) -> bool {
+    let number = e.begin(coding, .Some(text.len()))
+    if number == NONE { return false }
+    e.out.clear()
+    e.add(number, text, .Nothing)
+    e.end(number)
+    e.out.len() < text.len()
+}
+
+/// Gives the memory back that nobody has needed for a while.
+fn Encoders.tidy(mut e: Encoders, now: u64) {
+    if e.is_used || e.free.len() < e.all.len() {
+        e.is_used = false
+        e.used = now
+    } else if !e.all.is_empty() && now >= e.used + SPARE_ENCODERS {
+        e.all = []
+        e.free = []
+        e.out = []
+        e.text = []
+    }
+}
+
+/// Whether the types of the texts in a block have this one.
+priv fn is_pressed(how: config.Compress, kind: str) -> bool {
+    if config.is_text(kind) { return true }
+    if how.types.is_empty() { return false }
+    let bare = config.bare(kind).ascii_lower_str()
+    how.types.contains(bare)
+}
+
+/// What the visitor can read of what a block offers. Brotli needs no more time here, and gives less.
+priv fn coding_for(how: config.Compress, visit: Visit) -> Option<compress.Coding> {
+    let wants = http.codings(visit.head, visit.bytes.view_of(), how.brotli.is_some(), false, how.gzip.is_some())
+    if wants.brotli > 0 { .Some(.Brotli) } else if wants.gzip > 0 { .Some(.Gzip) } else { .None }
+}
+
+fn name_of_coding(coding: compress.Coding) -> str { match coding { .Brotli => "br", .Gzip => "gzip" } }
+
+/// Whether an answer of an application can get smaller, by what its head says.
+fn can_shrink(how: config.Compress, head: http.Head, all: [u8]) -> bool {
+    if how.gzip.is_none() && how.brotli.is_none() { return false }
+    let status = head.status
+    if status < 200 || status == 204 || status == 206 || status == 304 { return false }
+    if head.body is .Length(length) && length > 0 && length < how.least { return false }
+    let is_text = false
+    for number in 0..head.fields.len() {
+        let name = head.name(all, number)
+        match name.len() {
+            6 if http.same(name, "digest") => { return false }
+            11 if http.same(name, "repr-digest") || http.same(name, "content-md5") => { return false }
+            12 if http.same(name, "content-type") => {
+                if is_text || !is_pressed(how, std.bytes.to_str(head.value(all, number)) ?? "") { return false }
+                is_text = true
+            }
+            13 if http.same(name, "cache-control") => { if http.has_word(head.value(all, number), "no-transform") { return false } }
+            // The answer to HEAD says how long the other one would be.
+            14 if http.same(name, "content-length") => {
+                let length: Option<u64> = try std.num.parse_u64(std.bytes.to_str(head.value(all, number)) ?? "")
+                if (length ?? how.least) < how.least { return false }
+            }
+            14 if http.same(name, "content-digest") => { return false }
+            16 if http.same(name, "content-encoding") => { if !http.same(head.value(all, number), "identity") { return false } }
+            _ => ()
+        }
+    }
+    is_text
+}
+
+/// How the text of an application goes to the visitor.
+@derive(Copy)
+struct Pressed {
+    /// It could be smaller, so the answer depends on what the visitor can read.
+    is_text: bool = false
+    coding: Option<compress.Coding> = .None
+    /// The whole of it is in `Encoders.out`, and has this length.
+    length: Option<u64> = .None
+}
+
+/// Finds out whether an answer gets smaller, and makes it so if all of it is here. Otherwise the job has an encoder for its parts.
+fn Worker.press(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> Pressed {
+    let how: view config.Compress = w.setup.settings_of(w.jobs[j].visit.area).compress
+    if !can_shrink(how, head, all) { return Pressed {} }
+    let least = how.least
+    let .Some(coding) = coding_for(how, w.jobs[j].visit) else { return Pressed { is_text: true } }
+    if w.jobs[j].visit.is_head() { return Pressed { is_text: true, coding: .Some(coding) } }
+    let here = all[head.used..]
+    let known: Option<u64> = .None
+    let is_whole = false
+    let is_small = false
+    match head.body {
+        .Length(length) => {
+            known = .Some(length)
+            if here.len() >= length {
+                is_whole = true
+                is_small = w.desk.encoders.press(coding, here[0..length])
+            }
+        }
+        .Chunked => {
+            let text = std.mem.take(mut w.desk.encoders.text)
+            text.clear()
+            let chunks = http.Chunks.new()
+            let at: u64 = 0
+            while at < here.len() && !chunks.is_done() && !chunks.is_bad() {
+                let run = chunks.next(here, at)
+                at = run.next
+                if run.to > run.from { text.push_bytes(here[run.from..run.to]) }
+            }
+            if chunks.is_done() {
+                is_whole = true
+                is_small = text.len() >= least && w.desk.encoders.press(coding, text.view_of())
+            }
+            w.desk.encoders.text = text
+        }
+        .UntilClose => ()
+    }
+    if is_whole {
+        if !is_small { return Pressed { is_text: true } }
+        w.jobs[j].is_pressed = true
+        return Pressed { is_text: true, coding: .Some(coding), length: .Some(w.desk.encoders.out.len()) }
+    }
+    // Without chunks nobody could tell a part from the whole.
+    if !w.jobs[j].visit.head.is_http11 { return Pressed { is_text: true } }
+    let number = w.desk.encoders.begin(coding, known)
+    if number == NONE { return Pressed { is_text: true } }
+    w.jobs[j].encoder = number
+    Pressed { is_text: true, coding: .Some(coding) }
+}
+
+/// Adds a part of an answer to what goes to the visitor, in chunks.
+fn Worker.press_part(mut w: Worker, j: u64, text: [u8], is_last: bool, mut out: std.bytes.Bytes) {
+    let number = w.jobs[j].encoder
+    w.desk.encoders.out.clear()
+    // Nothing waits here for what comes later.
+    w.desk.encoders.add(number, text, if is_last { .Nothing } else { .Pause })
+    let made = w.desk.encoders.out.view_of()
+    if !made.is_empty() { push_run(made, true, mut out) }
+    if !is_last { return }
+    out.push_bytes(b"0\r\n\r\n")
+    w.drop_encoder(j)
+}
+
+fn Worker.drop_encoder(mut w: Worker, j: u64) {
+    if w.jobs[j].encoder == NONE { return }
+    w.desk.encoders.end(w.jobs[j].encoder)
+    w.jobs[j].encoder = NONE
+}
+
+/// The name of a content in its smaller form. One that is weak already fits both.
+fn smaller_name(etag: [u8]) -> Option<std.bytes.Bytes> {
+    if etag.len() < 2 || etag[0] != '"' || etag[etag.len() - 1] != '"' { return .None }
+    let new = std.bytes.Bytes.with_capacity(etag.len() + 8)
+    new.push_str("W/")
+    new.push_bytes(etag[0..etag.len() - 1])
+    new.push_str(SMALLER)
+    new.push_byte('"')
+    .Some(new)
+}
+
+/// Writes a list of names as the application has given them.
+fn push_own_names(name: [u8], list: [u8], mut out: std.bytes.Bytes) {
+    out.push_bytes(name)
+    out.push_str(": ")
+    let at: u64 = 0
+    while at < list.len() {
+        let quote = if std.bytes.starts_with(list[at..], "W/\"") { at + 2 } else { at }
+        if list[quote] != '"' {
+            out.push_byte(list[at])
+            at += 1
+            continue
+        }
+        let end = std.bytes.find_byte(list, quote + 1, list.len(), '"')
+        let is_smaller = quote > at && end < list.len() && std.bytes.ends_with(list[quote + 1..end], SMALLER)
+        let stop = if end < list.len() { end + 1 } else { end }
+        if is_smaller {
+            out.push_bytes(list[quote..end - SMALLER.len()])
+            out.push_byte('"')
+        } else {
+            out.push_bytes(list[at..stop])
+        }
+        at = stop
+    }
+    out.push_str("\r\n")
+}
+
+/// The smaller form of a file, as a number in the table, or [[NONE]] if there is none.
+fn Desk.smaller_file(mut desk: Desk, number: u64, coding: compress.Coding) -> u64 needs { sys.Linux } {
+    let slot: u64 = if coding == .Gzip { 0 } else { 1 }
+    let known = desk.files.all[number].made[slot]
+    if known == NOT_SMALLER { return NONE }
+    if known != NONE { return known }
+    let length = desk.files.all[number].length
+    if length > LONGEST_FILE || !desk.files.has_room(length / 2) { return NONE }
+    let is_small = false
+    if desk.files.all[number].is_held {
+        is_small = desk.encoders.press(coding, desk.files.all[number].bytes.view_of())
+    } else {
+        let encoder = desk.encoders.begin(coding, .Some(length))
+        if encoder == NONE { return NONE }
+        let part: Vec<u8> = Vec.filled(CHUNK, 0u8)
+        let at: u64 = 0
+        desk.encoders.out.clear()
+        while at < length {
+            let read = sys.Linux.read_at(desk.files.all[number].descriptor, mut part.view_of_mut(), at) ?? 0
+            if read <= 0 { break }
+            let count = std.num.min(read.to_u64(), length - at)
+            at += count
+            desk.encoders.add(encoder, part.view_of()[0..count], if at == length { .Nothing } else { .More })
+        }
+        desk.encoders.end(encoder)
+        // It may be changed right now. The next look finds the new one.
+        if at < length || !desk.files.is_unchanged(number) { return NONE }
+        is_small = desk.encoders.out.len() < length
+    }
+    let made = if is_small { desk.files.add_made(number, desk.encoders.out.view_of()) } else { NOT_SMALLER }
+    if made != NONE { desk.files.all[number].made[slot] = made }
+    if made == NOT_SMALLER { NONE } else { made }
+}
+
+/// Whether a file gets smaller for those who can read that.
+fn is_pressed_file(how: config.Compress, kind: str, length: u64) -> bool {
+    (how.gzip.is_some() || how.brotli.is_some()) && length > 0 && length >= how.least && length <= LONGEST_FILE && is_pressed(how, kind)
+}

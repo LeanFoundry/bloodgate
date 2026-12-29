@@ -128,6 +128,8 @@ struct Ear {
 struct Scratch {
     rx: std.bytes.Bytes
     out: std.bytes.Bytes
+    /// A part of an answer, without its chunks.
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
     visit: Visit = Visit {}
     /// The head of an application's answer.
     head: http.Head = http.Head.new()
@@ -804,6 +806,8 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         let now = w.now.steady
         if w.soonest < now + time { time = if w.soonest > now + GRAIN { w.soonest - now } else { GRAIN } }
         for log in w.logs { if !log.lines.is_empty() && time > WRITTEN { time = WRITTEN } }
+        // Their memory goes back soon.
+        if !w.desk.encoders.all.is_empty() && time > 1000 { time = 1000 }
         if !w.again.is_empty() { time = 0 }
         let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(time * 1_000_000))?
         w.now = look(w.now)
@@ -844,6 +848,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         if w.now.steady >= w.tidied + 1000 {
             w.tidied = w.now.steady
             w.desk.files.tidy(w.now.steady)
+            w.desk.encoders.tidy(w.now.steady)
         }
         if w.now.steady >= w.written + WRITTEN { w.write_logs() }
         if !w.desk.said.waiting.is_empty() {
