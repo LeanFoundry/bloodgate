@@ -3,7 +3,7 @@ namespace config
 
 /// Every line that the language knows: its name, where it may stand, lines that are right with the usual one first, and what it does.
 /// Messages and the manual are made from this.
-pub const LINES: [Known; 68] = [
+pub const LINES: [Known; 69] = [
     Known { name: "files", place: .Anywhere, example: "files /var/www", about: "Answers with the files of a folder." },
     Known { name: "file", place: .Anywhere, example: "file /var/www/{1}.png", about: "Answers with one file." },
     Known { name: "app", place: .Anywhere, example: "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp grpc://127.0.0.1:50051", about: "Passes requests on to an application. Several addresses share the work." },
@@ -33,6 +33,7 @@ pub const LINES: [Known; 68] = [
     Known { name: "signed", place: .Anywhere, example: "signed {query.s} until {query.until} of \"{query.until}{path} my-secret\"\nsigned {query.md5},{query.expires} of \"{query.expires}{path} my-secret\" md5\nsigned off", about: "Lets in only those whose link carries the right signature: the SHA-256 or MD5 of this text, in base64 or hexadecimal digits. The time is in seconds since 1970." },
     Known { name: "except", place: .Anywhere, example: "except GET { deny all }", about: "Rules for all other methods." },
     Known { name: "internal", place: .Anywhere, example: "internal", about: "Only the server itself may come here." },
+    Known { name: "separate", place: .Anywhere, example: "/api/* { separate; app 127.0.0.1:3000 }", about: "This block for a path takes nothing from the blocks of shorter paths, only from the site." },
     Known { name: "limit", place: .Anywhere, example: "limit 20/s per client\nlimit 20/s per client burst 40 wait 10\nlimit 5/m per client for 401 403\nlimit 10 connections per client\nlimit none", about: "How many requests or connections one visitor may have. With \"for\", only requests that end with these numbers count." },
     Known { name: "limit-status", place: .Anywhere, example: "limit-status 429", about: "The number for those over a limit." },
     Known { name: "upload", place: .Anywhere, example: "upload 50MB\nupload unlimited", about: "How large the body of a request may be." },

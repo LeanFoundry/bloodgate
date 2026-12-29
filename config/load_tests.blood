@@ -392,6 +392,29 @@ test "values get names" {
     assert if answer_at(config, 0, "/") is .App(app) { app.to is .Text(_) } else { false }
 }
 
+test "a separate block has what the site has, and nothing from shorter paths" {
+    let config = good("localhost {
+        header X-Site yes
+        /* { header X-All yes; if {method} is POST { respond 201 } else { respond 404 } }
+        /a/* { separate; header X-A yes; respond 200 }
+        = /a/b { separate; respond 200 }
+        /a/c/* respond 200
+    }")?
+    for one in [("/", "X-Site X-All "), ("/a/x", "X-Site X-A "), ("/a/b", "X-Site "), ("/a/c/x", "X-Site X-A ")] {
+        let names = ""
+        for header in settings_at(config, 0, one.0).headers { names.push("${header.name} ") }
+        assert names == one.1
+    }
+    for text in ["localhost { separate; respond 200 }", "localhost { /a { if {method} is POST { separate }; respond 200 } }"] { assert check_text("test.conf", text, Options {}).problems.len() == 1 }
+}
+
+test "one chain of conditions may be long, and it does not multiply" {
+    let chain = "if {query.q} is x0 { app 127.0.0.1:3000 }"
+    for n in 1..400 { chain.push(" else if {query.q} is x$n { app 127.0.0.1:3000 }") }
+    let _ = good("localhost { if {method} is POST { header X-P yes }\n /a { $chain\n } }")?
+    assert !check_text("test.conf", "localhost { $chain\n $chain\n respond 200 }", Options {}).problems.is_empty()
+}
+
 test "conditions make cases" {
     let config = good("localhost {
         app :1

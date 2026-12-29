@@ -24,7 +24,9 @@ struct Block {
 }
 
 /// A block has at most so many cases. Every condition that can be met together with the others makes twice as many.
+/// A first chain of conditions that exclude each other only adds to them, so it may be as long as it likes.
 const MOST_CASES: u64 = 256
+const MOST_ALONE: u64 = 2
 
 /// Whether a line begins with a path or with a pattern.
 priv fn has_head(line: Line) -> bool {
@@ -233,6 +235,10 @@ priv fn Loader.settle(mut loader: Loader, lines: Vec<Line>, mut own: Base, head:
         if (name == "allow" || name == "deny") && access.is_none() { access = .Some(std.mem.take(mut own.settings.access)) }
         if is_files { has_files = true }
         if name == "try" { said_try = true }
+        if name == "separate" {
+            if head.is_none() || is_condition { loader.wrong(line.at(), "\"separate\" is for the block of a path", .Do("Write it into the block: /path/* { separate; ... }")) }
+            continue
+        }
         if loader.is_left_out(line) || loader.second(line, mut own, head) || loader.setting(line, mut own.settings) { continue }
         if loader.problems.len() > problems { continue }
         let found = loader.answer(line, mut own.settings, head)
@@ -319,7 +325,7 @@ priv fn Loader.choice(mut loader: Loader, lines: Vec<Line>, mut cases: Vec<Base>
         let place = before + cases.len()
         let steps = loader.steps(level.moves, mut inner, place, head)
         let has_only_steps = level.rest.is_empty() && inner.len() == around.len()
-        if !has_only_steps && !loader.alone && cases.len() + inner.len() > MOST_CASES {
+        if !has_only_steps && !loader.alone && around.len() > MOST_ALONE && cases.len() + inner.len() > MOST_CASES {
             let text = "with this condition, the block has more than $MOST_CASES cases, because all that are met count together"
             let fix: Fix = .Do("Put conditions that exclude each other into one chain: if ... { } else if ... { } else { }")
             loader.wrong(line.at(), text, fix)
@@ -413,7 +419,7 @@ priv fn Loader.blocks(mut loader: Loader, blocks: Vec<Block>, own: Around, aroun
         let path = block.head.path()
         loader.check_reached(block, around)
         let from = own.clone()
-        if path is .Some(path) && !loader.alone {
+        if path is .Some(path) && !loader.alone && !block.inner.any({ line => line.name() == "separate" }) {
             for start in starts {
                 if path.starts_with(start.0) { from = start.1.clone() }
             }
