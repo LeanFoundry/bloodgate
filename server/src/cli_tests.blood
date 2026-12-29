@@ -50,23 +50,72 @@ test "words and values are shown" {
 test "wrong commands say so" {
     provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
         for case in [
-            ("bogus", "There is no command \"bogus\"."),
-            ("check --jsn", "\"check\" has no option --jsn."),
-            ("words --json", "\"words\" has no option --json."),
-            ("check a b", "\"check\" has no use for \"b\"."),
-            ("explain", "\"explain\" needs an address, like https://example.org/shop/."),
-            ("pause", "Which application? See all of them with \"bloodgate apps\". For example: bloodgate pause 10.0.0.5:8080."),
-            ("pause a:1 --wait --end", "Say how long to wait before the rest is ended. For example: bloodgate pause a:1 --wait 30s --end."),
+            ("bogus", "There is no command \"bogus\", and no file or folder with this name. See all with: bloodgate help"),
+            ("chekc", "There is no command \"chekc\". Did you mean: bloodgate check"),
+            ("relaod a.conf", "There is no command \"relaod\". Did you mean: bloodgate reload"),
+            ("start", "There is no command \"start\", because it starts without one: bloodgate PATH"),
+            ("--jsn", "There is no option --jsn. Did you mean: --json"),
+            ("-x", "There is no option -x. See all with: bloodgate help"),
+            ("check --jsn", "There is no option --jsn. Did you mean: --json"),
+            ("--force", "A start does not take --force. This belongs to \"bloodgate pause\"."),
+            ("a.conf --all", "A start does not take --all. This belongs to \"bloodgate check\"."),
+            ("a.conf check", "A start takes one path, so leave out \"check\"."),
+            ("words --json", "\"bloodgate words\" does not take --json. This belongs to \"bloodgate check\" and \"bloodgate apps\"."),
+            ("words -c a.conf", "\"bloodgate words\" does not take -c."),
+            ("check a b", "\"bloodgate check\" has no use for \"b\"."),
+            ("check a -c b", "\"bloodgate check\" has no use for \"b\"."),
+            ("version a", "\"bloodgate version\" has no use for \"a\"."),
+            ("-c", "-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf"),
+            ("check -c", "-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf"),
+            ("help chekc", "There is no command \"chekc\". Did you mean: bloodgate help check"),
+            ("help bogus", "There is no command \"bogus\". See all with: bloodgate help"),
+            ("explain", "Which address? For example: bloodgate explain https://example.org/"),
+            ("explain -c a.conf", "Which address? For example: bloodgate explain https://example.org/"),
+            ("pause", "Which application? See all of them with \"bloodgate apps\". For example: bloodgate pause 10.0.0.5:8080"),
+            ("pause a:1 --wait --end", "Say how long to wait before the rest is ended. For example: bloodgate pause a:1 --wait 30s --end"),
             ("pause a:1 --wait 30", "A time needs its unit: --wait 30s. The process of a server stands before --wait."),
-            ("resume a:1 --force", "\"resume\" has no option --force."),
-            ("apps --all", "\"apps\" has no option --all."),
+            ("resume a:1 --force", "\"bloodgate resume\" does not take --force. This belongs to \"bloodgate pause\"."),
         ] {
-            let args: Vec<str> = []
-            for word in case.0.split(" ") { args.push(word.clone()) }
-            let answered = answer(args, "/")
-            assert answered.code == 2 && answered.out == ""
-            assert answered.err == "${case.1} See all with: bloodgate help\n"
+            let answered = answer(words_of(case.0), "/")
+            expect(answered.code == 2 && answered.out == "" && answered.err == "${case.1}\n", "${case.0}: ${answered.err}")?
         }
         assert answer([], "/").code == 2
     }
+}
+
+test "what is there is a path, unless it has the name of a command" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+        for folder in ["/a/chek", "/a/check"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.write_text("/a/good", "http://a.test respond 200\n")?
+        for case in [
+            ("chek", "/a/chek"), ("good", "/a/good"), ("./check", "/a/check"), ("gone.conf", "/a/gone.conf"),
+            ("-c good", "/a/good"), ("-cgood", "/a/good"), ("-c gone", "/a/gone"), ("check", ""), ("chekc", ""), ("good --all", ""), ("good -c good", ""),
+        ] {
+            let path = served(words_of(case.0), "/a") ?? ""
+            expect(path == case.1, "${case.0}: $path")?
+        }
+        let checked = answer(["check", "good"], "/a")
+        assert checked.code == 0 && checked.out.starts_with("/a/good is valid")
+        assert checked.err == "There is also a file or folder named check here. If you mean that one: bloodgate ./check\n"
+        for asked in ["check -c good", "check -cgood", "explain http://a.test/ -c good"] { assert answer(words_of(asked), "/a").code == 0 }
+        assert answer(["check", "-c", "good"], "/a").out == checked.out
+    }
+}
+
+test "one command is explained alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+        let shown = answer(["help", "resume"], "/").out
+        assert shown == "bloodgate resume ADDRESS [PATH] [--wait [TIME]]\n\nSends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough\nfor an ADDRESS if no other application has it.\n"
+        for asked in ["resume -h", "resume --help", "--help resume", "-h resume", "resume a:1 --wait 5s -h"] { assert answer(words_of(asked), "/").out == shown }
+        assert answer(["help", "version"], "/").out == "bloodgate version\n\nShows the version of this program.\n"
+        // Whatever the list names can be asked for, and the other way round.
+        for command in COMMANDS { assert answer(["help", command.0.clone()], "/").out.starts_with("bloodgate ${command.0}") }
+        for asked in ["-h", "--help"] { assert answer([asked.clone()], "/").out == HELP }
+    }
+}
+
+priv fn words_of(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in line.split(" ") { words.push(word.clone()) }
+    words
 }

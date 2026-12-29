@@ -71,6 +71,7 @@ bloodgate reload site.conf                             # takes over a changed co
 bloodgate restart site.conf                            # has a newly installed version take over
 bloodgate status site.conf                             # says how the running server is
 bloodgate words                                        # lists every line of the language, with examples
+bloodgate help pause                                   # explains one command
 ```
 
 ## What it does

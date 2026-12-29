@@ -4,7 +4,7 @@ namespace bloodgate
 /// Where the configuration is if nobody says it.
 priv const USUAL_PATH: str = "/etc/bloodgate"
 
-priv const HELP: str = "bloodgate, a web server
+const HELP: str = "bloodgate, a web server
 
 bloodgate PATH                    Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
                                   the logs again, USR2 has a new version take over, QUIT ends after the last answers, and TERM ends soon.
@@ -32,10 +32,30 @@ bloodgate COMMAND
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   version                         Shows the version of this program.
-  help                            Shows this list.
+  help [COMMAND]                  Shows this list, or only what it says about one command.
 
-If several servers run, reload, restart, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
+If several servers run, reload, restart, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate. -c PATH
+says the same as PATH.
 "
+
+/// Every command, how many words can follow it, and its options.
+const COMMANDS: [(str, u64, str); 15] = [
+    ("check", 1, "--all --json -c"),
+    ("explain", 2, "-c"),
+    ("words", 1, ""),
+    ("values", 1, ""),
+    ("reload", 1, "-c"),
+    ("restart", 1, "-c"),
+    ("apps", 1, "--json -c"),
+    ("pause", 2, "--wait --end --force -c"),
+    ("resume", 2, "--wait -c"),
+    ("status", 1, "-c"),
+    ("reopen", 1, "-c"),
+    ("quit", 1, "-c"),
+    ("stop", 1, "-c"),
+    ("version", 0, ""),
+    ("help", 1, ""),
+]
 
 /// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
 struct Answered {
@@ -44,7 +64,59 @@ struct Answered {
     err: str = ""
 }
 
-priv fn misused(why: str) -> Answered { Answered { code: 2, err: "$why See all with: bloodgate help\n" } }
+priv fn misused(why: str) -> Answered { Answered { code: 2, err: "$why\n" } }
+
+priv const ALL: str = "See all with: bloodgate help"
+
+priv fn command_of(word: str) -> Option<(str, u64, str)> {
+    for command in COMMANDS { if command.0 == word { return .Some(command.clone()) } }
+    .None
+}
+
+/// Whether a command, by its options, takes this one.
+priv fn has_option(options: str, option: str) -> bool {
+    for one in options.split(" ") { if one == option { return true } }
+    false
+}
+
+/// What somebody probably wanted who has typed the name of a command wrong.
+priv fn unknown(word: str, before: str, otherwise: str) -> Answered {
+    let names: Vec<str> = []
+    for command in COMMANDS { names.push(command.0.clone()) }
+    if config.nearest(word, names) is .Some(near) { return misused("There is no command \"$word\". Did you mean: bloodgate $before$near") }
+    misused("There is no command \"$word\"$otherwise. $ALL")
+}
+
+/// Says who takes an option that `who` does not take.
+priv fn misplaced(who: str, option: str) -> Answered {
+    if option == "-c" { return misused("$who does not take -c.") }
+    let takers: Vec<str> = []
+    for command in COMMANDS { if has_option(command.2, option) { takers.push("\"bloodgate ${command.0}\"") } }
+    if takers.is_empty() {
+        let near = config.nearest(option, ["--all", "--json", "--wait", "--force", "--end", "--help", "--version"])
+        return misused("There is no option $option. ${if near is .Some(one) { "Did you mean: $one" } else { ALL.clone() }}")
+    }
+    let last = takers.len() - 1
+    let all = takers[0].clone()
+    for i in 1..takers.len() { all = "$all${if i == last { " and " } else { ", " }}${takers[i]}" }
+    misused("$who does not take $option. This belongs to $all.")
+}
+
+/// What the list says about one command.
+priv fn help_for(name: str) -> str {
+    let out = ""
+    for line in HELP.split("\n") {
+        let starts = line.starts_with("  ") && !line.starts_with("   ")
+        if out != "" && (starts || line == "") { break }
+        if starts && (line.starts_with("  $name ")) {
+            // What is too long for its column has the explanation on the next line.
+            if line.len() > 34 && line[33..34] == " " && line[32..33] == " " {
+                out = "bloodgate ${line[2..34].trim()}\n\n${line[34..line.len()]}\n"
+            } else { out = "bloodgate ${line.trim()}\n\n" }
+        } else if out != "" { out = "$out${line.trim()}\n" }
+    }
+    out
+}
 
 /// The whole path, so that people find the file from anywhere.
 fn whole(path: str, folder: str) -> str {
@@ -55,17 +127,67 @@ fn whole(path: str, folder: str) -> str {
     if folder.ends_with("/") { "$folder$own" } else { "$folder/$own" }
 }
 
-/// The configuration to serve, if that is what somebody wants. A word with a dot or a slash is a path, and no command has one.
-fn served(args: [str], folder: str) -> Option<str> {
-    if args.len() != 1 || args[0].starts_with("-") || !args[0].contains("/") && !args[0].contains(".") { return .None }
-    .Some(whole(args[0], folder))
+/// Takes `-c PATH` out of the words. The path is empty if nothing follows.
+priv fn without_file(args: [str]) -> (Vec<str>, Option<str>) {
+    let others: Vec<str> = []
+    let file: Option<str> = .None
+    let is_open = false
+    for arg in args {
+        if is_open {
+            file = .Some(arg.clone())
+            is_open = false
+        } else if arg == "-c" {
+            file = .Some("")
+            is_open = true
+        } else if arg.starts_with("-c") { file = .Some(arg[2..arg.len()].clone()) } else { others.push(arg.clone()) }
+    }
+    (others, file)
+}
+
+priv fn is_path(word: str) -> bool { !word.starts_with("-") && (word.contains("/") || word.contains(".")) }
+
+priv fn is_there(word: str, folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(whole(word, folder)) ?? false }
+
+/// The configuration to serve, if that is what somebody wants. A word with a dot or a slash is a path, and so is one that is there and is
+/// no command.
+fn served(args: [str], folder: str) -> Option<str> needs { std.sys.Fs } {
+    let (others, file) = without_file(args)
+    if file is .Some(path) { return if others.is_empty() && path != "" { .Some(whole(path, folder)) } else { .None } }
+    if others.len() != 1 { return .None }
+    let word = others[0].clone()
+    if is_path(word) || !word.starts_with("-") && command_of(word).is_none() && is_there(word, folder) { .Some(whole(word, folder)) } else { .None }
 }
 
 /// Does what the words after the name of the program say. The folder is where the program was started.
 fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
-    let options = config.Options {}
     if args.is_empty() { return Answered { code: 2, err: HELP } }
-    let command = args[0].clone()
+    let answered = carry_out(args, folder)
+    if command_of(args[0]).is_some() && is_there(args[0], folder) {
+        answered.err = "There is also a file or folder named ${args[0]} here. If you mean that one: bloodgate ./${args[0]}\n${answered.err}"
+    }
+    answered
+}
+
+priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+    let options = config.Options {}
+    let (args, file) = without_file(given)
+    if args.is_empty() || (file ?? "-") == "" { return misused("-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf") }
+    let command = match args[0] {
+        "-h" | "--help" => "help"
+        "--version" => "version"
+        _ => args[0].clone()
+    }
+    let .Some((_, most, taken)) = command_of(command) else {
+        if command.starts_with("-") { return misplaced("A start", command) }
+        if command == "start" || command == "run" {
+            return misused("There is no command \"$command\", because it starts without one: bloodgate PATH")
+        }
+        if !is_path(command) && !is_there(command, folder) { return unknown(command, "", ", and no file or folder with this name") }
+        let more = if args.len() > 1 { args[1].clone() } else { file ?? "" }
+        return if more.starts_with("-") { misplaced("A start", more) } else { misused("A start takes one path, so leave out \"$more\".") }
+    }
+    for arg in args[1..args.len()] { if arg == "-h" || arg == "--help" { return Answered { out: help_for(command) } } }
+    if file.is_some() && !has_option(taken, "-c") { return misplaced("\"bloodgate $command\"", "-c") }
     let is_json = false
     let is_all = false
     let (is_forced, ends) = (false, false)
@@ -82,26 +204,28 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
                 continue
             }
         }
+        if !arg.starts_with("-") {
+            names.push(arg.clone())
+            continue
+        }
+        if !has_option(taken, arg) { return misplaced("\"bloodgate $command\"", arg) }
         match arg {
-            "--wait" if command == "pause" || command == "resume" => {
+            "--wait" => {
                 wait = .Some(.None)
                 is_wait_open = true
             }
-            "--force" if command == "pause" => { is_forced = true }
-            "--end" if command == "pause" => { ends = true }
-            "--json" if command == "check" || command == "apps" => { is_json = true }
-            "--all" if command == "check" => { is_all = true }
-            _ if arg.starts_with("-") => { return misused("\"$command\" has no option $arg.") }
-            _ => { names.push(arg.clone()) }
+            "--force" => { is_forced = true }
+            "--end" => { ends = true }
+            "--json" => { is_json = true }
+            _ => { is_all = true }
         }
     }
-    let most: u64 = match command {
-        "check" | "words" | "values" | "reload" | "restart" | "apps" | "status" | "reopen" | "quit" | "stop" => 1
-        "explain" | "pause" | "resume" => 2
-        "help" | "-h" | "--help" | "version" | "--version" => 0
-        _ => { return misused("There is no command \"$command\".") }
+    if (command == "pause" || command == "resume") && names.is_empty() {
+        return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080")
     }
-    if names.len() > most { return misused("\"$command\" has no use for \"${names[most]}\".") }
+    if command == "explain" && names.is_empty() { return misused("Which address? For example: bloodgate explain https://example.org/") }
+    if file is .Some(path) { names.push(path.clone()) }
+    if names.len() > most { return misused("\"bloodgate $command\" has no use for \"${names[most]}\".") }
     let name: Option<str> = if names.is_empty() { .None } else { .Some(names[0].clone()) }
     match command {
         "check" => {
@@ -117,7 +241,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
             if code == 0 { Answered { out: text } } else { Answered { code, err: text } }
         }
         "explain" => {
-            let .Some(url) = name else { return misused("\"explain\" needs an address, like https://example.org/shop/.") }
+            let url = names[0].clone()
             let path = whole(if names.len() > 1 { names[1].clone() } else { USUAL_PATH }, folder)
             let checked = config.check(path, options)
             if !checked.is_fine() { return Answered { code: 1, err: checked.report(path, false) } }
@@ -126,16 +250,20 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
             } }
             Answered { out: text }
         }
-        "version" | "--version" => Answered { out: "${options.product} $VERSION\n" }
+        "version" => Answered { out: "${options.product} $VERSION\n" }
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
         "reload" | "restart" | "status" | "reopen" | "quit" | "stop" => order(command, name, folder)
         "apps" => order(if is_json { "apps json" } else { "apps" }, name, folder)
         "pause" | "resume" => {
-            let .Some(address) = name else { return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080.") }
-            if ends && wait is .Some(.None) { return misused("Say how long to wait before the rest is ended. For example: bloodgate pause $address --wait 30s --end.") }
+            let address = names[0].clone()
+            if ends && wait is .Some(.None) { return misused("Say how long to wait before the rest is ended. For example: bloodgate pause $address --wait 30s --end") }
             manage_app(command, address, if names.len() > 1 { .Some(names[1].clone()) } else { .None }, folder, wait, is_forced, ends)
         }
-        _ => Answered { out: HELP }
+        _ => {
+            let .Some(word) = name else { return Answered { out: HELP } }
+            if command_of(word).is_none() { return unknown(word, "help ", "") }
+            Answered { out: help_for(word) }
+        }
     }
 }
