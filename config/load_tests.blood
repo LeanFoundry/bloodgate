@@ -524,6 +524,14 @@ test "a mistake in a group is told once" {
     assert said.contains("\"nobody\" has no port") && said.contains("\n1 mistake in 1 file.")
 }
 
+test "a pattern behind \"is\" is not taken for a text" {
+    let said = refusal("http://a.test {\n if {host} is not ~^a { respond 404 }\n files /a\n}")
+    assert said.contains("\"~^a\" is a pattern, and \"is\" compares whole texts") && said.contains(": {host} !~ ^a. ")
+    assert refusal("http://a.test {\n if {host} is ~ ^a { respond 404 }\n files /a\n}").contains(": {host} ~ ^a. ")
+    assert refusal("http://a.test {\n if {path} = ~*^/a { respond 404 }\n files /a\n}").contains(": {path} ~* ^/a. ")
+    assert refusal("http://a.test {\n if {path} is \"~^a\" { respond 404 }\n files /a\n}") == ""
+}
+
 test "no advice takes a protection away" {
     for line in ["signed {query.md5},{query.expires} fo \"{qeury.expires}{path} my-secret\" md5", "ask", "ask ftp://a/b", "login", "login a b c d", "signed x"] {
         let said = refusal("http://a.test {\n files /a\n $line\n}")

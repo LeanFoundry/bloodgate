@@ -644,6 +644,17 @@ priv fn Loader.plain_test(mut loader: Loader, line: Line, words: Vec<Word>, is_o
     }
     let test_: Test = .Holds(value.clone())
     if (sign == "is" || sign == "=") && !others.is_empty() {
+        // nginx has no such trap: "=" is always followed by a text there.
+        for n in 0..others.len() {
+            if is_of_nginx || others[n].quoted || !others[n].text.starts_with("~") { continue }
+            let has_star = others[n].text.starts_with("~*")
+            let own = others[n].text[if has_star { 2 } else { 1 }..others[n].text.len()].clone()
+            let pattern = if own.is_empty() { text_at(others, n + 1) } else { own }
+            let right = "${as_written([words[0].clone()], false)} ${if is_not { "!" } else { "" }}~${if has_star { "*" } else { "" }} $pattern"
+            let text = "\"${others[n].text}\" is a pattern, and \"$sign\" compares whole texts"
+            loader.wrong(others[n].at, text, .Do("A pattern has a sign of its own: $right. To compare with exactly this text, put it in quotes."))
+            return .None
+        }
         test_ = .Is(value, loader.texts(others))
     } else if (sign == "~" || sign == "~*") && !others.is_empty() {
         let advice = "Write several patterns as one, with | between them, and put quotes around a pattern with spaces."
