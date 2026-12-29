@@ -1,0 +1,139 @@
+/// What the PROXY protocol says, with the examples of jetgate.
+namespace bloodgate
+
+priv const FIRST_KIND: str = "PROXY TCP4 192.0.2.1 198.51.100.1 50000 443\r\n"
+
+priv fn shown(told: Announced) -> str {
+    match told {
+        .Part => "part"
+        .Wrong => "wrong"
+        .Said(used, .None) => "$used"
+        .Said(used, .Some(b)) => "$used ${b.from}:${b.from_port} ${b.to}:${b.to_port}"
+    }
+}
+
+/// The second version with these fields behind its addresses.
+priv fn second_kind(fields: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10, 0x21, 0x11, 0, 12, 192, 0, 2, 1, 198, 51, 100, 1, 0xc3, 0x50, 1, 0xbb])
+    out.push_bytes(fields)
+    out.set(14, ((out.len() - 16) >> 8).to_u8())
+    out.set(15, (out.len() - 16 & 255).to_u8())
+    out
+}
+
+test "the first version is read strictly" {
+    let line = std.bytes.of_str("${FIRST_KIND}GET / HTTP/1.1\r\n\r\n")
+    assert shown(read_announced(line)) == "45 192.0.2.1:50000 198.51.100.1:443"
+    for end in 0..FIRST_KIND.len() { assert shown(read_announced(line[0..end])) == "part" }
+    assert shown(read_announced(b"PROXY TCP6 2001:db8::1 2001:db8::2 1 2\r\n")) == "40 2001:db8::1:1 2001:db8::2:2"
+    assert shown(read_announced(b"PROXY UNKNOWN\r\n")) == "15"
+    assert shown(read_announced(b"PROXY UNKNOWN ffff:f...f:ffff ffff:f...f:ffff 65535 65535\r\nGET")) == "59"
+    for wrong in [
+        "PROXY TCP4 192.0.2.1 198.51.100.1 50000 443\n", "PROXY TCP4 192.0.2.1 198.51.100.1 50000\r\n", "PROXY TCP4 192.0.2.1 198.51.100.1 50000 443 1\r\n"
+        "PROXY TCP4 192.0.2.1  198.51.100.1 50000 443\r\n", "PROXY TCP4 2001:db8::1 2001:db8::2 50000 443\r\n", "PROXY TCP6 192.0.2.1 198.51.100.1 50000 443\r\n"
+        "PROXY TCP4 192.0.2.1 198.51.100.1 65536 443\r\n", "PROXY TCP4 192.0.2.1 198.51.100.1 +5 443\r\n", "PROXY UDP4 192.0.2.1 198.51.100.1 5 443\r\n"
+        "PROXYTCP4 192.0.2.1 198.51.100.1 5 443\r\n", "PROXY\r\n", "GET / HTTP/1.1\r\n", "\r\n\r\nGET"
+    ] { assert shown(read_announced(std.bytes.of_str(wrong))) == "wrong" }
+    assert shown(read_announced(std.bytes.of_str("PROXY TCP4 ${"1".repeat(200)}"))) == "wrong"
+}
+
+test "the second version may say more" {
+    let plain = second_kind(b"")
+    for fields in [[4u8, 0, 0], [4, 0, 1], [4, 0xff, 0xff]] {
+        let all = second_kind(fields)
+        assert shown(read_announced(all.view_of())) == (if fields[2] == 0 { "31 192.0.2.1:50000 198.51.100.1:443" } else { "wrong" })
+    }
+    for end in 0..28u64 { assert shown(read_announced(plain.view_of()[0..end])) == "part" }
+    // Changes one byte of it: only a question whether we are here, wrong versions, a local socket, addresses that do not fit, and lengths.
+    for case in [(12u64, 0x20u8, "28"), (12, 0x22, "wrong"), (12, 0x11, "wrong"), (13, 0x31, "28"), (13, 0, "28"), (15, 11, "wrong"), (13, 0x21, "wrong"), (14, 0x0f, "part"), (14, 0x11, "wrong")] {
+        let all = second_kind(b"")
+        all.set(case.0, case.1)
+        assert shown(read_announced(all.view_of())) == case.2
+    }
+}
+
+test "a checksum is compared" {
+    assert checksum([0u8; 32], 0, 0) == 0x8a91_36aa
+    assert checksum(b"123456789", 0, 0) == 0xe306_9283
+    let all = second_kind([4, 0, 1, 'x', 3, 0, 4, 0, 0, 0, 0, 5, 0, 1, 'y'])
+    let sum = checksum(all.view_of(), 0, 0)
+    for n in 0u64..4 { all.set(35 + n, (sum >> (24 - n * 8).to_u32() & 255).to_u8()) }
+    assert shown(read_announced(all.view_of())) == "43 192.0.2.1:50000 198.51.100.1:443"
+    // Only the byte that says that it is a checksum may change: nobody knows then that there is one.
+    for at in 16u64..43 {
+        if at == 32 { continue }
+        let was = all.view_of()[at]
+        all.set(at, was ^ 1)
+        assert shown(read_announced(all.view_of())) == "wrong"
+        all.set(at, was)
+    }
+}
+
+priv fn after_head(answer: str) -> str {
+    let at = answer.find("\r\n\r\n") ?? return "no head: $answer"
+    answer[at + 4..answer.len()].clone()
+}
+
+test "a server in front says who comes" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let root = std.sys.Fs.read_link("/proc/self/cwd")?
+        let place = "$root/local/server-test-told"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let says = "respond 200 \"{client} {client.port} {front.address} {front.port}\""
+        let text = "workers 1\nuser root\nsite.test {\n listen unix:$place/all proxy\n $says\n}\n"
+        text = "${text}http://few.test {\n listen unix:$place/few proxy\n trust 10.0.0.0/8 from proxy\n respond 200 \"{client} {front.client}\"\n}\n"
+        text = "${text}both.test {\n listen unix:$place/both proxy\n trust 192.0.2.1 from X-Forwarded-For\n respond 200 \"{client}\"\n}\n"
+        text = "${text}safe.test {\n listen unix:$place/safe tls proxy\n certificate $root/tls/tests/site.pem $root/tls/tests/site.key\n $says\n}\n"
+        std.sys.write_text("$place/a.conf", text)?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 {
+            let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str("$place/errors"), sys.TO_ADD)?, 2)?
+            let _ = sys.Linux.leave(keep("$place/a.conf").to_i32())
+        }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+
+        let page = "GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n"
+        let said = after_head(talk("$place/all", "$FIRST_KIND$page"))
+        expect(said == "192.0.2.1 50000 198.51.100.1 443", "the first version: $said")?
+        said = talk("$place/all", page)
+        expect(said == "", "nobody gets in without it: $said")?
+        let _ = talk("$place/all", page)
+        said = after_head(talk("$place/few", "${FIRST_KIND}GET / HTTP/1.1\r\nHost: few.test\r\nConnection: close\r\n\r\n"))
+        expect(!said.starts_with("192.0.2.1") && said.ends_with(" 192.0.2.1"), "one who is not trusted: $said")?
+        said = after_head(talk("$place/both", "${FIRST_KIND}GET / HTTP/1.1\r\nHost: both.test\r\nX-Forwarded-For: 6.6.6.6, 203.0.113.9\r\nConnection: close\r\n\r\n"))
+        expect(said == "203.0.113.9", "two servers in front: $said")?
+        said = talk("$place/safe", "${FIRST_KIND}GET /a HTTP/1.1\r\nHost: safe.test\r\nConnection: close\r\n\r\n")
+        expect(said.contains("location: https://safe.test/a\r\n") || said.contains("Location: https://safe.test/a\r\n"), "to the port of the server in front: $said")?
+
+        // It comes in pieces, and TLS follows it.
+        let socket = std.os.into_raw(std.sys.Unix.connect("$place/safe")?)
+        let first = std.bytes.of_str(FIRST_KIND)
+        for piece in [(0u64, 3u64), (3, 40), (40, FIRST_KIND.len())] {
+            let _ = sys.Linux.write(socket, first[piece.0..piece.1])?
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        }
+        let side = tls.Engine.side(0, tls.ANY, b"", b"", b"")
+        let line = tls.Engine.open(side, socket, b"safe.test", b"")
+        for _ in 0..2000 {
+            let wanted = tls.Engine.shake(line)
+            if wanted != tls.WANTS_READ && wanted != tls.WANTS_WRITE { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        let _ = tls.Engine.write(line, b"GET / HTTP/1.1\r\nHost: safe.test\r\nConnection: close\r\n\r\n", b"")
+        let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
+        let got = std.bytes.Bytes.new()
+        for _ in 0..5000 {
+            let n = tls.Engine.read(line, mut room)
+            if n > 0 { got.push_bytes(room.view_of()[0..n.to_u64()]) } else if n == tls.BLOCKED { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) } else { break }
+        }
+        let _ = tls.Engine.close(line)
+        let _ = sys.Linux.close(socket)
+        said = after_head(std.text.from_utf8_lossy(got.into_vec()))
+        expect(said == "192.0.2.1 50000 198.51.100.1 443", "before TLS: $said")?
+        let errors = told_with("$place/errors", "did not begin")
+        expect(errors.split("did not begin with the PROXY protocol").len() == 2 && errors.contains("unix:$place/all: "), "it is said once: $errors")?
+    }
+}

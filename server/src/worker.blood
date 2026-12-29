@@ -43,6 +43,8 @@ const REOPEN: u64 = 0x1_0000
 @derive(Copy, Eq)
 enum Phase {
     Free,
+    /// The server in front has not said yet who the visitor is.
+    Unnamed,
     /// A visitor with TLS and the server agree on their keys.
     Greeting,
     /// Waits for a request.
@@ -468,14 +470,14 @@ priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8]
     if refused > 0 {
         visit.take_nothing()
         if any is .Some(target) { visit.site = target.site }
-        visit.area = w.setup.config.sites[visit.site].area
+        visit.stay_at_home(w.setup)
         return .Refuse(refused)
     }
     let is_path = visit.take_head(bytes)
     let found = site_for(w.setup, listener, visit)
     if (if found.is_some() { found } else { any }) is .Some(target) { visit.site = target.site }
     if found.is_none() || !is_path {
-        visit.area = w.setup.config.sites[visit.site].area
+        visit.stay_at_home(w.setup)
         return .Refuse(if found.is_none() { 421 } else { 400 })
     }
     // The rules of TLS that held for one site do not have to be enough for another one.
@@ -750,6 +752,7 @@ fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scra
     }
     match w.clients[i].phase {
         .Free | .Waiting | .Tunnel => ()
+        .Unnamed => { w.introduce(i, mut s) }
         .Greeting => { w.greet(i, mut s) }
         .Carrying => { w.on_carrier(i, event, mut s) }
         // One whose next request is here already gets its turn after this round.
@@ -792,17 +795,27 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
             came.to_port = port
         }
         w.clients[i].fd = raw
-        w.clients[i].phase = if w.setup.config.listeners[listener].tls { .Greeting } else { .Idle }
         w.clients[i].came = came
         let any = w.setup.config.listeners[listener].hosts.any()
         if any is .Some(target) {
             let area = w.setup.config.sites[target.site].area
             w.clients[i].limits = limits_of(w.setup.settings_of(area).times)
         }
-        let limits = w.clients[i].limits
-        w.limit(i, if w.clients[i].phase == .Greeting { limits.head.to_u64() } else { limits.first() })
+        w.meet(i)
+        if w.setup.config.listeners[listener].proxy {
+            w.clients[i].phase = .Unnamed
+            let time = w.clients[i].limits.head.to_u64()
+            w.limit(i, time)
+        }
         if (try std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: i }, wants(R))) is .Err(_) { w.close(i) }
     }
+}
+
+/// From now on, whatever comes is from the visitor.
+fn Worker.meet(mut w: Worker, i: u64) {
+    w.clients[i].phase = if w.setup.config.listeners[w.clients[i].came.listener].tls { .Greeting } else { .Idle }
+    let limits = w.clients[i].limits
+    w.limit(i, if w.is_leaving { MOMENT } else if w.clients[i].phase == .Greeting { limits.head.to_u64() } else { limits.first() })
 }
 
 /// Whoever waits outside would wake this worker again and again, so it does not look there for a moment.
@@ -866,7 +879,7 @@ priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Pol
     }
     w.ears.clear()
     for i in 0..w.clients.len() {
-        if w.clients[i].phase == .Greeting { w.limit(i, MOMENT) }
+        if w.clients[i].phase == .Greeting || w.clients[i].phase == .Unnamed { w.limit(i, MOMENT) }
         if w.clients[i].phase == .Carrying { w.leave_carrier(i) }
         if w.clients[i].phase != .Idle { continue }
         if w.clients[i].came.requests > 0 && w.clients[i].rx.is_empty() { w.close(i) } else if w.clients[i].came.requests == 0 { w.limit(i, MOMENT) }

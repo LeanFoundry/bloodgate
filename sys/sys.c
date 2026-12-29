@@ -441,6 +441,12 @@ int32_t bloodgate_call(const uint8_t *name, uint64_t length, int32_t process, ui
 /* Waits for the next bytes. 0 at the end. */
 int64_t bloodgate_read(int32_t from, uint8_t *into, uint64_t room) { return read(from, into, room); }
 
+/* What waits at a socket, which stays there. -1: nothing yet, -2: it is gone. 0 at the end. */
+int64_t bloodgate_look(int32_t from, uint8_t *into, uint64_t room) {
+    ssize_t n = recv(from, into, room, MSG_PEEK | MSG_DONTWAIT);
+    return n >= 0 ? n : errno == EAGAIN || errno == EINTR ? -1 : -2;
+}
+
 /* From now on, the others go first. */
 int32_t bloodgate_yield(void) { return setpriority(PRIO_PROCESS, 0, 10); }
 

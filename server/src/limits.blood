@@ -36,7 +36,9 @@ fn Setup.count_by(mut setup: Setup, shared: std.crypto.SipKey) {
 
 /// Makes the places that all workers share. This counts for those that are started later.
 fn Setup.share_counters(setup: Setup) needs { sys.Linux } fails { std.os.Errno } {
-    if !setup.config.counters.is_empty() { let _ = sys.Linux.share(ROWS)? }
+    let is_told = false
+    for listener in setup.config.listeners { if listener.proxy { is_told = true } }
+    if is_told || !setup.config.counters.is_empty() { let _ = sys.Linux.share(ROWS)? }
 }
 
 /// Says what stands against a request before its body is here.

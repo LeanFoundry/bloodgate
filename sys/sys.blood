@@ -58,6 +58,8 @@ pub extern service Linux {
     fn caller(office: i32, seconds: u32) -> i32 fails { std.os.Errno } = "bloodgate_caller"
     fn call(name: [u8], process: i32, seconds: u32) -> i32 fails { std.os.Errno } = "bloodgate_call"
     fn read(from: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_read"
+    /// What waits at a socket, which stays there. -1 if there is nothing yet, -2 if it is gone, 0 at the end.
+    fn look(from: i32, mut into: [u8]) -> i64 = "bloodgate_look"
     fn yield() -> i32 fails { std.os.Errno } = "bloodgate_yield"
     fn share(rows: u64) -> i32 fails { std.os.Errno } = "bloodgate_share"
     fn count(key: u64, rate: u64, burst: u32, waiting: u32, now: u64) -> i64 = "bloodgate_count"

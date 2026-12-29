@@ -444,8 +444,9 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .Client => { push_ip(visit.client, mut out) }
         .ClientNetwork => { push_ip(network(visit.client), mut out) }
         .ClientPort => { out.push_u64(visit.client_port.to_u64()) }
-        .Peer | .FrontClient => { if plain == .Peer { push_ip(visit.came.from, mut out) } }
-        .FrontClientPort => ()
+        .Peer => { push_ip(visit.came.from, mut out) }
+        .FrontClient => { if visit.came.is_told { push_ip(visit.came.told, mut out) } }
+        .FrontClientPort => { if visit.came.is_told { out.push_u64(visit.came.told_port.to_u64()) } }
         .ForwardedFor => {
             let before = out.len()
             visit.push_headers(setup, "x-forwarded-for", mut out)

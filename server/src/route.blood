@@ -91,12 +91,20 @@ fn begin(setup: Setup, mut desk: Desk, mut visit: Visit, https: Option<u16>) -> 
     come_in(setup, mut desk, mut visit)
 }
 
+/// The request gets no block of its own, only what holds for the whole site.
+fn Visit.stay_at_home(mut visit: Visit, setup: Setup) {
+    visit.area = setup.config.sites[visit.site].area
+    believe(setup, mut visit)
+}
+
 /// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
 priv fn believe(setup: Setup, mut visit: Visit) {
-    visit.client = visit.came.from
-    visit.client_port = visit.came.from_port
     visit.believed = setup.config.areas[visit.area].settings
     let settings = setup.settings_of(visit.area)
+    // Whoever reaches a door for servers in front is believed, unless the configuration names those who are.
+    let is_told = visit.came.is_told && (settings.trust_front.is_empty() || is_trusted(settings.trust_front, visit.came.from))
+    visit.client = if is_told { visit.came.told } else { visit.came.from }
+    visit.client_port = if is_told { visit.came.told_port } else { visit.came.from_port }
     if settings.trust.is_empty() { return }
     let .Some(name) = settings.trust_header else { return }
     let client = visit.client
