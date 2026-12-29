@@ -99,7 +99,7 @@ bloodgate help pause                                   # explains one command
 
 - HTTP/3 and automatic certificates.
 - zstd for texts that are made smaller while they are sent. The server does not start with a line it cannot follow.
-- A Kubernetes ingress or gateway controller.
+- The Kubernetes Gateway API. An ingress controller is in [kubernetes](kubernetes/bloodgate.yaml), but not in a release yet.
 - A reload or restart cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
   request, which the old configuration answers. With HTTP/2 they end after their running requests.
 - Limits and logins are tested by the package tests, but nobody has audited the code.
