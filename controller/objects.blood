@@ -11,6 +11,10 @@ pub struct Labels {
 pub struct Notes {
     /// How a class was written before there was a field for it.
     @std.Json(rename: "kubernetes.io/ingress.class") pub class: Option<str> = .None
+    /// The Gateway that a service was made for, as `namespace/name`.
+    @std.Json(rename: "leanfoundry.github.io/gateway") pub gateway: Option<str> = .None
+    /// The labels and annotations that the Gateway wants on it.
+    @std.Json(rename: "leanfoundry.github.io/wanted") pub wanted: Option<str> = .None
 }
 
 @derive(std.Json, std.Eq, std.Default)
@@ -20,6 +24,8 @@ pub struct Meta {
     @std.Json(rename: "namespace") pub space: str = ""
     pub resource_version: str = ""
     pub creation_timestamp: Option<str> = .None
+    /// Which edition of the wishes this is.
+    pub generation: i64 = 0
     pub labels: Option<Labels> = .None
     pub annotations: Option<Notes> = .None
 }
@@ -92,12 +98,21 @@ pub struct Ingress {
 
 @derive(std.Json, std.Eq, std.Default)
 pub struct ServicePort {
-    pub name: str = ""
+    @std.Json(rename_all: "camelCase") pub name: str = ""
     pub port: u16 = 0
+    /// The port of the pods: a number, or a name between quotation marks.
+    @std.Json(raw) pub target_port: str = ""
+    pub app_protocol: Option<str> = .None
 }
 
 @derive(std.Json, std.Eq, std.Default)
-pub struct ServiceSpec { pub ports: Option<Vec<ServicePort>> = .None }
+pub struct ServiceSpec {
+    @std.Json(rename: "type") pub kind: str = ""
+    @std.Json(rename: "clusterIP") pub address: str = ""
+    @std.Json(rename: "externalTrafficPolicy") pub policy: str = ""
+    pub selector: Option<Map<str, str>> = .None
+    pub ports: Option<Vec<ServicePort>> = .None
+}
 
 @derive(std.Json, std.Eq, std.Default)
 pub struct Service {
@@ -152,6 +167,15 @@ pub struct Cluster {
     pub services: Map<str, Service> = Map.new()
     pub slices: Map<str, Slice> = Map.new()
     pub secrets: Map<str, Secret> = Map.new()
+    pub classes: Map<str, GatewayClass> = Map.new()
+    pub gateways: Map<str, Gateway> = Map.new()
+    pub http_routes: Map<str, HttpRoute> = Map.new()
+    pub grants: Map<str, Grant> = Map.new()
+    pub namespaces: Map<str, Namespace> = Map.new()
+    /// Whether the cluster knows the Gateway API at all.
+    pub has_gateways: bool = false
+    /// What the API server refuses to write, and why.
+    pub unwritten: Map<str, str> = Map.new()
     /// Why the certificate in a Secret cannot be used.
     pub refused: Map<str, str> = Map.new()
 }

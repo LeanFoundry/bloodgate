@@ -1,0 +1,553 @@
+/// The rules are those of the specification of the Gateway API v1.7, and of its core conformance tests.
+namespace controller
+
+/// Says what it is about if something is not so.
+priv fn hopes(is_so: bool, what: str) -> str { if is_so { "" } else { "not as expected: $what" } }
+
+const HOME: Options = Options { service: "gate/way", folder: "/f" }
+
+/// Adds an object as the API server tells it.
+priv fn put(mut cluster: Cluster, kind: Kind, object: str) {
+    let change = cluster.change(kind, "{\"type\":\"ADDED\",\"object\":$object}") ?? Change {}
+    assert hopes(change.key != "", object) == ""
+}
+
+priv fn meta(key: str) -> str {
+    let parts = key.split("/")
+    "\"metadata\":{\"namespace\":\"${parts[0]}\",\"name\":\"${parts[1]}\",\"generation\":3,\"resourceVersion\":\"7\"}"
+}
+
+/// A cluster with our class, the namespaces "infra" and "web" (which is labelled), and in "infra" the services v1, v2 and v3 with a pod each.
+priv fn cluster() -> Cluster {
+    let all = Cluster { has_gateways: true }
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"bloodgate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\"}}")
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"other\"},\"spec\":{\"controllerName\":\"example.com/other\"}}")
+    put(mut all, .Namespaces, "{\"metadata\":{\"name\":\"infra\"}}")
+    put(mut all, .Namespaces, "{\"metadata\":{\"name\":\"web\",\"labels\":{\"team\":\"web\",\"tier\":\"1\"}}}")
+    put(mut all, .Services, "{${meta("gate/way")},\"spec\":{\"type\":\"LoadBalancer\",\"selector\":{\"app\":\"gate\"},\"externalTrafficPolicy\":\"Local\"}}")
+    for one in [("infra/v1", "10.0.0.1"), ("infra/v2", "10.0.0.2"), ("infra/v3", "10.0.0.3"), ("web/w1", "10.0.1.1")] { provides(mut all, one.0, [one.1.clone()]) }
+    all
+}
+
+priv fn provides(mut all: Cluster, key: str, pods: [str]) {
+    let (space, name) = (key.split("/")[0].clone(), key.split("/")[1].clone())
+    put(mut all, .Services, "{${meta(key)},\"spec\":{\"ports\":[{\"port\":8080,\"targetPort\":3000}]}}")
+    let ends: Vec<str> = []
+    for pod in pods { ends.push("{\"addresses\":[\"$pod\"],\"conditions\":{\"ready\":true}}") }
+    put(mut all, .Slices, "{\"metadata\":{\"namespace\":\"$space\",\"name\":\"$name-x\",\"labels\":{\"kubernetes.io/service-name\":\"$name\"}},\"addressType\":\"IPv4\",\"endpoints\":[${std.text.join(ends, ",")}],\"ports\":[{\"port\":3000}]}")
+}
+
+/// Adds a Gateway together with its service, whose ports the server knows from 10000 on.
+priv fn gate(mut all: Cluster, key: str, listeners: str) {
+    put(mut all, .Gateways, "{${meta(key)},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[$listeners]}}")
+    opens(mut all, key)
+}
+
+/// Does what the API server would do with the services that are asked for, and gives them an address.
+priv fn opens(mut all: Cluster, key: str) {
+    for write in doors(all, HOME, routes(all, HOME).judged) {
+        if write.method != "POST" || !write.what.ends_with(" $key") { continue }
+        put(mut all, .Services, "${write.body[0..write.body.len() - 1]},\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"192.0.2.1\"}]}}}")
+    }
+}
+
+const HTTP: str = "{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\"}"
+const OPEN: str = "{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"namespaces\":{\"from\":\"All\"}}}"
+
+priv fn route(mut all: Cluster, key: str, spec: str) { put(mut all, .HttpRoutes, "{${meta(key)},\"spec\":{\"parentRefs\":[{\"name\":\"g\",\"namespace\":\"infra\"}],$spec}}") }
+
+priv fn to(name: str) -> str { "\"backendRefs\":[{\"name\":\"$name\",\"port\":8080}]" }
+
+/// One condition of a route towards its first parent, like "Accepted=True Accepted".
+priv fn word(all: Cluster, key: str, kind: str) -> str {
+    for one in routes(all, HOME).judged.routes {
+        if one.key == key && !one.parents.is_empty() { for said in one.parents[0].1 { if said.kind == kind { return "${said.is_so} ${said.reason}" } } }
+    }
+    "nothing"
+}
+
+/// One condition of a listener of the Gateway infra/g.
+priv fn listener_word(all: Cluster, name: str, kind: str) -> str {
+    for one in routes(all, HOME).judged.gateways { if one.key == "infra/g" {
+        for each in one.listeners { if each.name == name { for said in each.said { if said.kind == kind { return "${said.is_so} ${said.reason}" } } } }
+    } }
+    "nothing"
+}
+
+priv fn attached(all: Cluster, name: str) -> u64 {
+    for one in routes(all, HOME).judged.gateways { if one.key == "infra/g" { for each in one.listeners { if each.name == name { return each.routes } } } }
+    99
+}
+
+priv fn text(all: Cluster) -> str { routes(all, HOME).text }
+
+test "a route is served behind the port of its Gateway, and an exact path and a prefix are what the specification says" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{\"matches\":[{\"path\":{\"type\":\"Exact\",\"value\":\"/one\"}},{\"path\":{\"type\":\"PathPrefix\",\"value\":\"/two/\"}}],${to("v1")}}]")
+    let wanted = "* {
+    listen 10000
+    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }
+    = \"/one\" {
+        separate
+        app infra.v1.8080
+    }
+    = \"/two\" {
+        separate
+        app infra.v1.8080
+    }
+    \"/two/*\" {
+        separate
+        app infra.v1.8080
+    }
+    /* respond 404
+}
+"
+    assert hopes(text(all).ends_with(wanted), text(all)) == ""
+    assert word(all, "infra/r", "Accepted") == "true Accepted" && word(all, "infra/r", "ResolvedRefs") == "true ResolvedRefs"
+}
+
+test "among all rules for a path the better one is asked first: method, then headers, then query" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{${to("v1")}},{\"matches\":[{\"headers\":[{\"name\":\"Version\",\"value\":\"a\\\"{b\"}]}],${to("v2")}},{\"matches\":[{\"method\":\"POST\"},{\"queryParams\":[{\"name\":\"q\",\"value\":\"x\"}]}],${to("v3")}}]")
+    let wanted = "    /* {
+        separate
+        if {method} is POST {
+            app infra.v3.8080
+        } else if {header.version} is \"a\\\"\\{b\" {
+            app infra.v2.8080
+        } else if {query.q} is \"x\" {
+            app infra.v3.8080
+        } else {
+            app infra.v1.8080
+        }
+    }
+"
+    assert hopes(text(all).contains(wanted), text(all)) == ""
+}
+
+test "a longer path is asked before a header, and what stands under it still counts" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{\"matches\":[{\"headers\":[{\"name\":\"v\",\"value\":\"2\"}]}],${to("v2")}},{\"matches\":[{\"path\":{\"value\":\"/a\"},\"headers\":[{\"name\":\"v\",\"value\":\"1\"}]}],${to("v1")}}]")
+    let wanted = "    \"/a/*\" {
+        separate
+        if {header.v} is \"1\" {
+            app infra.v1.8080
+        } else if {header.v} is \"2\" {
+            app infra.v2.8080
+        } else {
+            respond 404
+        }
+    }
+"
+    assert hopes(text(all).contains(wanted), text(all)) == ""
+}
+
+test "between equal matches the older route wins, then the name, then the order of the rules" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/b", "\"rules\":[{${to("v2")}}]")
+    route(mut all, "infra/c", "\"rules\":[{${to("v3")}}]")
+    assert text(all).contains("/* {\n        separate\n        app infra.v2.8080\n    }")
+    put(mut all, .HttpRoutes, "{\"metadata\":{\"namespace\":\"infra\",\"name\":\"z\",\"creationTimestamp\":\"2020-01-01T00:00:00Z\"},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{${to("v1")}},{${to("v3")}}]}}")
+    for key in ["infra/b", "infra/c"] { all.http_routes.insert(key.clone(), HttpRoute { metadata: Meta { creation_timestamp: .Some("2021-01-01T00:00:00Z"), ..(all.http_routes.lookup(key) ?? HttpRoute {}).metadata }, ..all.http_routes.lookup(key) ?? HttpRoute {} }) }
+    assert text(all).contains("/* {\n        separate\n        app infra.v1.8080\n    }")
+}
+
+test "a route comes in only where the listener lets it, and is told why it does not" {
+    let all = cluster()
+    gate(mut all, "infra/g", "${HTTP},{\"name\":\"team\",\"port\":81,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"namespaces\":{\"from\":\"Selector\",\"selector\":{\"matchLabels\":{\"team\":\"web\"},\"matchExpressions\":[{\"key\":\"tier\",\"operator\":\"In\",\"values\":[\"1\",\"2\"]},{\"key\":\"old\",\"operator\":\"DoesNotExist\"}]}}}}")
+    route(mut all, "web/r", "\"rules\":[{${to("w1")}}]")
+    assert word(all, "web/r", "Accepted") == "true Accepted"
+    assert attached(all, "http") == 0 && attached(all, "team") == 1
+    put(mut all, .Namespaces, "{\"metadata\":{\"name\":\"web\",\"labels\":{\"team\":\"web\",\"tier\":\"3\"}}}")
+    assert word(all, "web/r", "Accepted") == "false NotAllowedByListeners"
+    assert !text(all).contains("app web.w1")
+    for one in [("\"sectionName\":\"nope\"", "false NoMatchingParent"), ("\"port\":8080", "false NoMatchingParent"), ("\"sectionName\":\"http\",\"port\":81", "false NoMatchingParent"), ("\"sectionName\":\"http\",\"port\":80", "true Accepted")] {
+        put(mut all, .HttpRoutes, "{${meta("infra/p")},\"spec\":{\"parentRefs\":[{\"name\":\"g\",${one.0}}],\"rules\":[{${to("v1")}}]}}")
+        assert hopes(word(all, "infra/p", "Accepted") == one.1, one.0) == ""
+    }
+}
+
+test "hosts of a listener and a route meet, and the listener that names a host best has it alone" {
+    let all = cluster()
+    let open = "\"port\":80,\"protocol\":\"HTTP\""
+    gate(mut all, "infra/g", "{\"name\":\"all\",$open},{\"name\":\"star\",\"hostname\":\"*.a.test\",$open},{\"name\":\"one\",\"hostname\":\"very.A.test\",$open}")
+    let at: fn(str, str) -> str = { section, rest => "{${meta("infra/$section")},\"spec\":{\"parentRefs\":[{\"name\":\"g\",\"sectionName\":\"$section\"}],$rest}}" }
+    put(mut all, .HttpRoutes, at("all", "\"rules\":[{${to("v1")}}]"))
+    put(mut all, .HttpRoutes, at("star", "\"hostnames\":[\"x.a.test\",\"*.b.a.test\",\"very.a.test\",\"b.test\"],\"rules\":[{${to("v2")}}]"))
+    put(mut all, .HttpRoutes, at("one", "\"hostnames\":[\"*.test\"],\"rules\":[{${to("v3")}}]"))
+    let made = text(all)
+    for one in [("* {", "v1"), ("\"x.a.test\" {", "v2"), ("\"*.b.a.test\" {", "v2"), ("\"very.a.test\" {", "v3")] {
+        let parts = made.split("\n${one.0}\n    listen 10000\n")
+        assert hopes(parts.len() == 2, "${one.0} once in $made") == ""
+        assert hopes(parts[1].split("\n}\n")[0].contains("app infra.${one.1}.8080"), "${one.1} at ${one.0}") == ""
+    }
+    // A host that only the listener names has nothing to say, but it is not for the others either.
+    assert hopes(made.contains("\"*.a.test\" {\n    listen 10000\n    /* respond 404\n}\n"), made) == "" && !made.contains("\"b.test\"")
+    put(mut all, .HttpRoutes, at("one", "\"hostnames\":[\"c.test\"],\"rules\":[{${to("v3")}}]"))
+    assert word(all, "infra/one", "Accepted") == "false NoMatchingListenerHostname" && attached(all, "one") == 0
+}
+
+test "a host with a star comes after one without, whatever their paths" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/a", "\"hostnames\":[\"*.a.test\"],\"rules\":[{\"matches\":[{\"path\":{\"value\":\"/long\"}}],${to("v1")}}]")
+    route(mut all, "infra/b", "\"hostnames\":[\"x.a.test\"],\"rules\":[{${to("v2")}}]")
+    let block = text(all).split("\"x.a.test\" {")[1].split("\n}\n")[0].clone()
+    assert hopes(block.contains("\"/long/*\" {\n        separate\n        app infra.v2.8080\n    }"), block) == ""
+}
+
+test "what cannot be served as it is written is not served at all" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    for one in ["\"matches\":[{\"path\":{\"type\":\"RegularExpression\",\"value\":\"/a.*\"}}]", "\"matches\":[{\"headers\":[{\"type\":\"RegularExpression\",\"name\":\"a\",\"value\":\"b\"}]}]", "\"matches\":[{\"queryParams\":[{\"name\":\"a\",\"value\":\"b c\"}]}]", "\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"-X\",\"value\":\"b\"}]}}]", "\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"none\",\"value\":\"b\"}]}}]", "\"timeouts\":{\"request\":\"1s\"}", "\"filters\":[{\"type\":\"RequestMirror\"}]", "\"filters\":[{\"type\":\"RequestRedirect\",\"requestRedirect\":{\"path\":{\"type\":\"ReplaceFullPath\"}}}]", "\"matches\":[{\"headers\":[{\"name\":\"a\",\"value\":\"b\\nc\"}]}]", "\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"a\",\"value\":\"b\\r\\nc\"}]}}]"] {
+        route(mut all, "infra/r", "\"rules\":[{${to("v1")}},{$one,${to("v1")}}]")
+        assert hopes(word(all, "infra/r", "Accepted") == "false UnsupportedValue" && !text(all).contains("app infra") && attached(all, "http") == 0, one) == ""
+    }
+}
+
+test "filters change headers and redirect" {
+    let all = cluster()
+    gate(mut all, "infra/g", "${HTTP},{\"name\":\"more\",\"port\":8080,\"protocol\":\"HTTP\"}")
+    route(mut all, "infra/r", "\"rules\":[{\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"X-Set\",\"value\":\"a {b}\"}],\"add\":[{\"name\":\"X-Add\",\"value\":\"c\"}],\"remove\":[\"X-Gone\"]}}],${to("v1")}}]")
+    assert hopes(text(all).contains("        app-header X-Set \"a \\{b}\"\n        app-header +X-Add \"c\"\n        app-header -X-Gone\n        app infra.v1.8080\n"), text(all)) == ""
+    for one in [
+        ("\"hostname\":\"b.test\"", "redirect 302 \"http://b.test{uri}\"", "redirect 302 \"http://b.test:8080{uri}\"")
+        ("\"scheme\":\"https\",\"statusCode\":301", "redirect 301 \"https://{host}{uri}\"", "")
+        ("\"scheme\":\"https\",\"port\":443", "redirect 302 \"https://{host}{uri}\"", "")
+        ("\"scheme\":\"https\",\"port\":8443,\"statusCode\":308", "redirect 308 \"https://{host}:8443{uri}\"", "")
+        ("\"scheme\":\"http\",\"port\":80", "redirect 302 \"http://{host}{uri}\"", "")
+        ("\"port\":8083", "redirect 302 \"http://{host}:8083{uri}\"", "")
+    ] {
+        route(mut all, "infra/r", "\"rules\":[{\"filters\":[{\"type\":\"RequestRedirect\",\"requestRedirect\":{${one.0}}}]}]")
+        assert hopes(text(all).contains("        ${one.1}\n") && text(all).contains(one.2), "${one.0}: ${text(all)}") == ""
+    }
+}
+
+test "a backend that cannot be used is said, and its visitors get an error" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    for one in [
+        ("\"name\":\"nope\",\"port\":8080", "false BackendNotFound", "respond 500")
+        ("\"name\":\"v1\",\"port\":81", "false BackendNotFound", "respond 500")
+        ("\"kind\":\"Bucket\",\"name\":\"v1\",\"port\":8080", "false InvalidKind", "respond 500")
+        ("\"name\":\"w1\",\"namespace\":\"web\",\"port\":8080", "false RefNotPermitted", "respond 500")
+        ("\"name\":\"v1\",\"port\":8080,\"weight\":0", "true ResolvedRefs", "respond 500")
+        ("\"name\":\"v1\",\"port\":8080", "true ResolvedRefs", "app infra.v1.8080")
+    ] {
+        route(mut all, "infra/r", "\"rules\":[{\"backendRefs\":[{${one.0}}]}]")
+        assert hopes(word(all, "infra/r", "ResolvedRefs") == one.1 && word(all, "infra/r", "Accepted") == "true Accepted" && text(all).contains(one.2), "${one.0}: ${text(all)}") == ""
+    }
+    route(mut all, "infra/r", "\"rules\":[{}]")
+    assert text(all).contains("respond 500") && word(all, "infra/r", "ResolvedRefs") == "true ResolvedRefs"
+    provides(mut all, "infra/v1", [])
+    route(mut all, "infra/r", "\"rules\":[{${to("v1")}}]")
+    assert text(all).contains("respond 503")
+}
+
+test "a ReferenceGrant opens exactly what it names" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{\"backendRefs\":[{\"name\":\"w1\",\"namespace\":\"web\",\"port\":8080}]}]")
+    let from: fn(str, str, str) -> str = { kind, space, to => "{${meta("web/g")},\"spec\":{\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"$kind\",\"namespace\":\"$space\"}],\"to\":[$to]}}" }
+    for one in [
+        (from("HTTPRoute", "infra", "{\"group\":\"\",\"kind\":\"Service\"}"), "true ResolvedRefs")
+        (from("HTTPRoute", "infra", "{\"group\":\"\",\"kind\":\"Service\",\"name\":\"w1\"}"), "true ResolvedRefs")
+        (from("HTTPRoute", "infra", "{\"group\":\"\",\"kind\":\"Service\",\"name\":\"w2\"}"), "false RefNotPermitted")
+        (from("HTTPRoute", "infra", "{\"group\":\"\",\"kind\":\"Secret\"}"), "false RefNotPermitted")
+        (from("HTTPRoute", "web", "{\"group\":\"\",\"kind\":\"Service\"}"), "false RefNotPermitted")
+        (from("Gateway", "infra", "{\"group\":\"\",\"kind\":\"Service\"}"), "false RefNotPermitted")
+    ] {
+        put(mut all, .Grants, one.0)
+        assert hopes(word(all, "infra/r", "ResolvedRefs") == one.1, one.0) == ""
+    }
+    // In the wrong namespace it means nothing.
+    all.grants = Map.new()
+    put(mut all, .Grants, from("HTTPRoute", "infra", "{\"group\":\"\",\"kind\":\"Service\"}").replace("\"namespace\":\"web\",\"name\":\"g\"", "\"namespace\":\"infra\",\"name\":\"g\""))
+    assert word(all, "infra/r", "ResolvedRefs") == "false RefNotPermitted"
+}
+
+priv fn shares(all: [(u64, str)]) -> str {
+    let split: Vec<(u64, Vec<str>)> = []
+    for one in all { split.push((one.0, one.1.split(" "))) }
+    std.text.join(weighed(split), ", ")
+}
+
+test "weights hold however many pods a service has, also for a part that is not there" {
+    assert shares([(9, "a:1 a:2 a:3"), (1, "b:1")]) == "a:1 weight 3, a:2 weight 3, a:3 weight 3, b:1"
+    assert shares([(1, "a:1"), (1, "a:1 b:1")]) == "a:1 weight 3, b:1"
+    assert shares([(1_000_000, "a:1"), (1, "b:1")]) == "a:1 weight 1000000, b:1"
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{\"backendRefs\":[{\"name\":\"v1\",\"port\":8080,\"weight\":3},{\"name\":\"nope\",\"port\":8080},{\"name\":\"v2\",\"port\":8080,\"weight\":0}]}]")
+    let made = text(all)
+    assert hopes(made.contains("group infra.r.rule-0 {\n    10.0.0.1:3000 weight 3\n    127.0.0.1:9500\n}\n") && made.contains("app infra.r.rule-0") && made.contains("listen 127.0.0.1:9500\n    /* respond 500"), made) == ""
+    assert word(all, "infra/r", "ResolvedRefs") == "false BackendNotFound"
+}
+
+/// A certificate that nobody looks at here.
+priv fn secret(mut all: Cluster, key: str) { put(mut all, .Secrets, "{${meta(key)},\"data\":{\"tls.crt\":\"eA==\",\"tls.key\":\"eA==\"}}") }
+
+test "listeners with trouble say which, and the others go on" {
+    let all = cluster()
+    secret(mut all, "infra/c")
+    secret(mut all, "web/c")
+    let tls: fn(str) -> str = { refs => "{\"name\":\"t\",\"port\":443,\"protocol\":\"HTTPS\",\"tls\":{\"certificateRefs\":[$refs]}}" }
+    for one in [
+        ("{\"name\":\"t\",\"port\":90,\"protocol\":\"TCP\"}", "Accepted", "false UnsupportedProtocol")
+        ("{\"name\":\"t\",\"port\":80,\"protocol\":\"HTTP\"}", "Conflicted", "true HostnameConflict")
+        ("{\"name\":\"t\",\"port\":80,\"protocol\":\"HTTPS\",\"hostname\":\"b.test\"}", "Conflicted", "true ProtocolConflict")
+        ("{\"name\":\"t\",\"port\":81,\"protocol\":\"HTTP\"}", "Conflicted", "false NoConflicts")
+        ("{\"name\":\"t\",\"port\":81,\"protocol\":\"HTTP\",\"allowedRoutes\":{\"kinds\":[{\"kind\":\"TLSRoute\"},{\"kind\":\"HTTPRoute\"}]}}", "ResolvedRefs", "false InvalidRouteKinds")
+        ("{\"name\":\"t\",\"port\":443,\"protocol\":\"HTTPS\",\"tls\":{\"mode\":\"Passthrough\"}}", "Accepted", "false UnsupportedValue")
+        (tls("{\"name\":\"c\"}"), "ResolvedRefs", "true ResolvedRefs")
+        (tls("{\"name\":\"c\"},{\"name\":\"d\"}"), "Accepted", "false UnsupportedValue")
+        (tls("{\"name\":\"c\"}").replace("\"tls\":{", "\"tls\":{\"options\":{\"a.test/min\":\"1.3\"},"), "Accepted", "false UnsupportedValue")
+        (tls("{\"name\":\"nope\"}"), "ResolvedRefs", "false InvalidCertificateRef")
+        (tls("{\"name\":\"c\",\"kind\":\"ConfigMap\"}"), "ResolvedRefs", "false InvalidCertificateRef")
+        (tls("{\"name\":\"c\",\"group\":\"x\"}"), "ResolvedRefs", "false InvalidCertificateRef")
+        (tls("{\"name\":\"c\",\"namespace\":\"web\"}"), "ResolvedRefs", "false RefNotPermitted")
+    ] {
+        gate(mut all, "infra/g", "${HTTP},${one.0}")
+        assert hopes(listener_word(all, "t", one.1) == one.2, "${one.0}: ${listener_word(all, "t", one.1)}") == ""
+    }
+    put(mut all, .Grants, "{${meta("web/g")},\"spec\":{\"from\":[{\"group\":\"gateway.networking.k8s.io\",\"kind\":\"Gateway\",\"namespace\":\"infra\"}],\"to\":[{\"group\":\"\",\"kind\":\"Secret\",\"name\":\"c\"}]}}")
+    assert listener_word(all, "t", "ResolvedRefs") == "true ResolvedRefs"
+}
+
+test "an encrypted listener serves its hosts with its certificate, and routes count even without one" {
+    let all = cluster()
+    let listener = "{\"name\":\"t\",\"port\":443,\"protocol\":\"HTTPS\",\"hostname\":\"s.test\",\"tls\":{\"certificateRefs\":[{\"name\":\"c\"}]}}"
+    gate(mut all, "infra/g", listener)
+    route(mut all, "infra/r", "\"rules\":[{${to("v1")}}]")
+    assert attached(all, "t") == 1 && listener_word(all, "t", "Accepted") == "true Accepted" && !text(all).contains("s.test")
+    secret(mut all, "infra/c")
+    assert hopes(text(all).contains("\"s.test\" {\n    listen 10000 tls\n    certificate /f/infra.c."), text(all)) == ""
+    assert !text(all).contains("* {\n    listen 10000")
+}
+
+test "each Gateway has a service of its own, and ports that no other has" {
+    let all = cluster()
+    let two = "${HTTP},{\"name\":\"more\",\"port\":8080,\"protocol\":\"HTTP\"}"
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]}}")
+    let asked = doors(all, HOME, routes(all, HOME).judged)
+    assert asked.len() == 1 && asked[0].method == "POST" && asked[0].path == "/api/v1/namespaces/gate/services"
+    assert hopes(asked[0].body.ends_with(",\"labels\":{},\"annotations\":{\"leanfoundry.github.io/gateway\":\"infra/g\",\"leanfoundry.github.io/wanted\":\"{\\\"labels\\\":[],\\\"annotations\\\":[]}\"}},\"spec\":{\"type\":\"LoadBalancer\",\"selector\":{\"app\":\"gate\"},\"externalTrafficPolicy\":\"Local\",\"ports\":[{\"name\":\"port-80\",\"port\":80,\"targetPort\":10000,\"protocol\":\"TCP\"}]}}"), asked[0].body) == ""
+    // Before there is a service, the server does not listen.
+    assert !text(all).contains("listen 10000")
+    opens(mut all, "infra/g")
+    assert text(all).contains("listen 10000") && doors(all, HOME, routes(all, HOME).judged).is_empty()
+    gate(mut all, "web/g", HTTP)
+    assert text(all).contains("listen 10001") && doors(all, HOME, routes(all, HOME).judged).is_empty()
+    // A new port gets a new place, and the old one keeps its own.
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[$two]}}")
+    let more = doors(all, HOME, routes(all, HOME).judged)
+    assert more.len() == 1 && more[0].method == "PATCH" && more[0].body.contains("\"port\":80,\"targetPort\":10000") && more[0].body.contains("\"port\":8080,\"targetPort\":10002")
+    // A Gateway that is gone takes its service with it, and nobody else's.
+    let _ = all.gateways.remove("infra/g")
+    let gone = doors(all, HOME, routes(all, HOME).judged)
+    assert gone.len() == 1 && gone[0].method == "DELETE" && gone[0].path == "/api/v1/namespaces/gate/services/${door_name("infra/g")}"
+}
+
+test "the name of a service is short and tells long names of Gateways apart" {
+    let long = "a.".repeat(100)
+    assert door_name("n/${long}a").len() <= 63 && door_name("n/${long}a") != door_name("n/${long}b") && door_name("a/g") != door_name("b/g")
+    assert door_name("n/a.b").starts_with("gw-a-b-")
+}
+
+priv fn written(all: Cluster, trouble: str, part: str) -> str {
+    for one in statuses(all, HOME, routes(all, HOME).judged, trouble, "2026-01-02T00:00:00Z") { if one.path.contains(part) { return one.body.clone() } }
+    ""
+}
+
+test "a class says that it is accepted and what it can do" {
+    let all = cluster()
+    let body = written(all, "", "/gatewayclasses/bloodgate/status")
+    assert hopes(body.contains("\"supportedFeatures\":[{\"name\":\"Gateway\"},") && body.contains("{\"type\":\"Accepted\",\"status\":\"True\",\"observedGeneration\":0,\"lastTransitionTime\":\"2026-01-02T00:00:00Z\",\"reason\":\"Accepted\""), body) == ""
+    assert written(all, "", "/gatewayclasses/other") == ""
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"bloodgate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\",\"parametersRef\":{\"name\":\"x\"}}}")
+    assert written(all, "", "/gatewayclasses/").contains("\"reason\":\"InvalidParameters\"")
+}
+
+test "a Gateway is ready when the server has its configuration, and what is right already is not written again" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    let ready = "{\"type\":\"Programmed\",\"status\":\"True\",\"observedGeneration\":3"
+    let body = written(all, "", "/namespaces/infra/gateways/g/status")
+    assert hopes(body.starts_with("{\"metadata\":{\"resourceVersion\":\"7\"},\"status\":{\"addresses\":[{\"type\":\"IPAddress\",\"value\":\"192.0.2.1\"}]") && body.contains(ready), body) == ""
+    assert !written(all, "not yet", "/gateways/").contains(ready)
+    // The API server keeps it, and somebody else says something too.
+    let kept = body.replace("{\"metadata\":{\"resourceVersion\":\"7\"},", "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]},")
+    kept = kept.replace("\"conditions\":[{\"type\":\"Accepted\"", "\"conditions\":[{\"type\":\"Foreign\",\"status\":\"True\",\"lastTransitionTime\":\"2020-01-01T00:00:00Z\",\"reason\":\"x\",\"message\":\"y\"},{\"type\":\"Accepted\"").replace("2026-01-02", "2026-01-01")
+    put(mut all, .Gateways, kept)
+    assert hopes(written(all, "", "/gateways/") == "", written(all, "", "/gateways/")) == ""
+    // For the same wishes, it stays ready while the server takes over something else.
+    assert written(all, "not yet", "/gateways/") == ""
+    // Only what is different gets a new time.
+    put(mut all, .Gateways, kept.replace("\"generation\":3", "\"generation\":4"))
+    let later = written(all, "not yet", "/gateways/").replace("\"observedGeneration\":4", "\"observedGeneration\":3")
+    assert later.contains("\"type\":\"Foreign\"") && later.contains("{\"type\":\"Accepted\",\"status\":\"True\",\"observedGeneration\":3,\"lastTransitionTime\":\"2026-01-01T") && later.contains("{\"type\":\"Programmed\",\"status\":\"False\",\"observedGeneration\":3,\"lastTransitionTime\":\"2026-01-02T")
+}
+
+test "what others say about a route stays, and what was said about a parent that is gone goes" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    let foreign = "{\"parentRef\":{\"name\":\"else\"},\"controllerName\":\"example.com/other\",\"conditions\":[]}"
+    let spec = "\"rules\":[{${to("v1")}}]"
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"g\"},{\"name\":\"else\"}],$spec},\"status\":{\"parents\":[$foreign]}}")
+    let body = written(all, "", "/httproutes/r/status")
+    assert hopes(body.contains("\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\""), body) == ""
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"else\"}],$spec},\"status\":{\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\"}]}}")
+    assert written(all, "", "/httproutes/").ends_with("\"status\":{\"parents\":[$foreign]}}")
+}
+
+test "the entry for a route keeps its place among those of others" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    let foreign: fn(str) -> str = { name => "{\"parentRef\":{\"group\":\"\",\"kind\":\"Service\",\"name\":\"$name\"},\"controllerName\":\"example.com/other\",\"conditions\":[]}" }
+    let ours = "{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\",\"conditions\":[]}"
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{${to("v1")}}]},\"status\":{\"parents\":[${foreign("a")},$ours,${foreign("b")}]}}")
+    let body = written(all, "", "/httproutes/")
+    assert hopes(body.contains("\"parents\":[${foreign("a")},{\"parentRef\":{\"name\":\"g\"}") && body.ends_with(",${foreign("b")}]}}"), body) == ""
+}
+
+test "an application that does not speak HTTP/1.1 is not asked with it" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    route(mut all, "infra/r", "\"rules\":[{${to("v1")}}]")
+    for one in [("kubernetes.io/h2c", "false UnsupportedProtocol"), ("https", "false UnsupportedProtocol"), ("kubernetes.io/wss", "false UnsupportedProtocol"), ("kubernetes.io/ws", "true ResolvedRefs"), ("HTTP", "true ResolvedRefs")] {
+        put(mut all, .Services, "{${meta("infra/v1")},\"spec\":{\"ports\":[{\"port\":8080,\"appProtocol\":\"${one.0}\"}]}}")
+        assert hopes(word(all, "infra/r", "ResolvedRefs") == one.1, one.0) == ""
+    }
+}
+
+/// Rules with so many ways to match, each with a header of its own, at one path or at paths below each other.
+priv fn rules(many: u64, step: str) -> str {
+    let (path, matches): (str, Vec<str>) = ("", [])
+    for n in 0..many {
+        path.push(step)
+        matches.push("{\"path\":{\"value\":\"${if path == "" { "/" } else { path.clone() }}\"},\"headers\":[{\"name\":\"h$n\",\"value\":\"x\"}]}")
+    }
+    "\"rules\":[{\"matches\":[${std.text.join(matches, ",")}],${to("v1")}}]"
+}
+
+test "an ordinary large route is served, and its size is not taken for less than it is" {
+    let all = cluster()
+    gate(mut all, "infra/g", "${HTTP},{\"name\":\"one\",\"hostname\":\"*.a.test\",\"port\":80,\"protocol\":\"HTTP\"}")
+    opens(mut all, "infra/g")
+    let hosts: Vec<str> = []
+    for n in 0..2 { hosts.push("\"h$n.${if n % 2 == 0 { "a" } else { "b" }}.test\"") }
+    route(mut all, "infra/a", rules(64, ""))
+    route(mut all, "infra/b", "\"hostnames\":[${std.text.join(hosts, ",")}],${rules(64, "").replace("\"name\":\"h", "\"name\":\"b")}")
+    route(mut all, "infra/c", rules(2, "/p"))
+    route(mut all, "infra/d", "\"hostnames\":[\"*.a.test\",\"h1.b.test\"],\"rules\":[{\"matches\":[{\"path\":{\"type\":\"Exact\",\"value\":\"/p/p\"}}],${to("v2")}}]")
+    for key in ["infra/a", "infra/b", "infra/c", "infra/d"] { assert hopes(word(all, key, "Accepted") == "true Accepted", key) == "" }
+    let m = Maker { options: HOME.clone() }
+    let judged = m.judge(all)
+    let length = m.gateways_text(all, judged).len()
+    // Hosts that belong to another listener count too, although they are not written.
+    assert hopes(m.size >= length && m.size < 3 * length, "${m.size} for $length") == ""
+}
+
+test "one namespace cannot fill the configuration, neither with one route nor with many, and who came before stays" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP.replace("}", ",\"allowedRoutes\":{\"namespaces\":{\"from\":\"All\"}}}"))
+    // One route whose paths lie below each other.
+    route(mut all, "infra/z", rules(128, "/p"))
+    assert word(all, "infra/z", "Accepted") == "false UnsupportedValue"
+    // Many routes that count at the paths of each other.
+    all.http_routes = Map.new()
+    let taken: u64 = 0
+    for n in 10..22 { route(mut all, "infra/r$n", rules(40, "/p").replace("\"name\":\"h", "\"name\":\"r$n-")) }
+    route(mut all, "web/own", "\"hostnames\":[\"own.test\"],\"rules\":[{${to("w1")}}]")
+    for n in 10..22 { if word(all, "infra/r$n", "Accepted") == "true Accepted" { taken += 1 } }
+    assert hopes(taken > 0 && taken < 12 && word(all, "infra/r10", "Accepted") == "true Accepted", "$taken") == ""
+    assert word(all, "web/own", "Accepted") == "true Accepted"
+    // One route on many listeners.
+    all.http_routes = Map.new()
+    let listeners: Vec<str> = []
+    for n in 0..64 { listeners.push("{\"name\":\"l$n\",\"hostname\":\"l$n.test\",\"port\":80,\"protocol\":\"HTTP\"}") }
+    gate(mut all, "infra/g", std.text.join(listeners, ","))
+    route(mut all, "infra/z", rules(40, "/p"))
+    assert word(all, "infra/z", "Accepted") == "false UnsupportedValue" && attached(all, "l0") == 0
+}
+
+test "what would protect a listener and is not known here is refused, and an empty wish is none" {
+    let all = cluster()
+    for one in [("\"filters\":[{\"type\":\"ExternalAuth\"}]", "false"), ("\"filters\":[],\"tls\":{\"options\":{}}", "true")] {
+        gate(mut all, "infra/g", HTTP.replace("}", ",${one.0}}"))
+        let judged = routes(all, HOME).judged
+        assert hopes(judged.gateways[0].listeners[0].said[0].is_so == (one.1 == "true"), one.0) == ""
+    }
+    for one in [("\"addresses\":[{\"type\":\"IPAddress\",\"routability\":\"Cluster\"}]", "UnsupportedAddress", "address"), ("\"tls\":{}", "Accepted", ""), ("\"allowedListeners\":{\"namespaces\":{\"from\":\"Same\"}}", "Accepted", "ListenerSets"), ("\"allowedListeners\":{\"namespaces\":{\"from\":\"None\"}}", "Accepted", ""), ("\"defaultScope\":\"All\"", "Accepted", "defaultScope")] {
+        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],${one.0}}}")
+        let said = routes(all, HOME).judged.gateways[0].said[0].clone()
+        assert hopes(said.reason == one.1 && said.message.contains(one.2) && (one.2 != "" || said.message == ""), "${one.0} ${said.reason} ${said.message}") == ""
+    }
+}
+
+test "a Gateway keeps its service while something is wrong with it or its class, and nobody else gets its port" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    opens(mut all, "infra/g")
+    let class = all.classes.lookup("/bloodgate") ?? GatewayClass {}
+    let _ = all.classes.remove("/bloodgate")
+    assert doors(all, HOME, routes(all, HOME).judged).is_empty()
+    all.classes.insert("/bloodgate", class)
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],\"addresses\":[{\"value\":\"1.2.3.4\"}]}}")
+    put(mut all, .Gateways, "{${meta("infra/other")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]}}")
+    let asked = doors(all, HOME, routes(all, HOME).judged)
+    assert hopes(asked.len() == 1 && asked[0].method == "POST" && asked[0].body.contains("\"targetPort\":10001"), "${asked.len()}") == ""
+    let _ = all.gateways.remove("infra/other")
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"other\",\"listeners\":[${HTTP}]}}")
+    assert doors(all, HOME, routes(all, HOME).judged)[0].method == "DELETE"
+}
+
+test "a service follows the selector of the usual one, without what is gone from it" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    opens(mut all, "infra/g")
+    put(mut all, .Services, "{${meta("gate/way")},\"spec\":{\"type\":\"ClusterIP\",\"selector\":{\"name\":\"gate\"}}}")
+    let asked = doors(all, HOME, routes(all, HOME).judged)
+    assert hopes(asked.len() == 1 && asked[0].body.contains("\"selector\":{\"app\":null,\"name\":\"gate\"},\"externalTrafficPolicy\":null"), asked[0].body) == ""
+    // The port that is meant for Ingresses belongs to no Gateway.
+    let moved = Options { http_port: 10000, ..HOME }
+    assert doors(all, moved, routes(all, moved).judged)[0].body.contains("\"targetPort\":10001")
+}
+
+test "a Gateway says that its service is refused" {
+    let all = cluster()
+    gate(mut all, "infra/g", HTTP)
+    opens(mut all, "infra/g")
+    all.unwritten.insert(HOME.door_what("infra/g"), "it answers with 422")
+    let body = written(all, "", "/gateways/")
+    assert hopes(body.contains("its service cannot be written: it answers with 422") && !body.contains("\"type\":\"Programmed\",\"status\":\"True\""), body) == ""
+}
+
+test "what a Gateway wants on its service is there, and goes when it is no longer wanted" {
+    let all = cluster()
+    let wants: fn(str) -> str = { marks => "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],\"infrastructure\":{$marks}}}" }
+    put(mut all, .Gateways, wants("\"labels\":{\"b\":\"2\",\"a\":\"1\"},\"annotations\":{\"lb.test/internal\":\"true\",\"leanfoundry.github.io/gateway\":\"x/y\"}"))
+    let asked = doors(all, HOME, routes(all, HOME).judged)
+    assert hopes(asked[0].body.contains("\"labels\":{\"a\":\"1\",\"b\":\"2\"},\"annotations\":{\"lb.test/internal\":\"true\",\"leanfoundry.github.io/gateway\":\"infra/g\","), asked[0].body) == ""
+    opens(mut all, "infra/g")
+    assert doors(all, HOME, routes(all, HOME).judged).is_empty()
+    put(mut all, .Gateways, wants("\"labels\":{\"b\":\"3\"}"))
+    let more = doors(all, HOME, routes(all, HOME).judged)
+    assert hopes(more.len() == 1 && more[0].body.contains("\"labels\":{\"b\":\"3\",\"a\":null},\"annotations\":{\"lb.test/internal\":null,"), "taken away") == ""
+}
+
+test "Gateways of other classes, and those with wishes that nobody fulfils, get nothing" {
+    let all = cluster()
+    put(mut all, .Gateways, "{${meta("infra/o")},\"spec\":{\"gatewayClassName\":\"other\",\"listeners\":[${HTTP}]}}")
+    assert routes(all, HOME).judged.gateways.is_empty() && doors(all, HOME, routes(all, HOME).judged).is_empty()
+    for one in [("\"tls\":{\"frontend\":{}}", "Invalid"), ("\"addresses\":[{\"value\":\"1.2.3.4\"}]", "UnsupportedAddress"), ("\"addresses\":[{\"type\":\"Hostname\"}]", "UnsupportedAddress"), ("\"infrastructure\":{\"parametersRef\":{\"name\":\"x\"}}", "InvalidParameters"), ("\"listeners\":[]", "ListenersNotValid")] {
+        let listeners = if one.0.contains("listeners") { "" } else { "\"listeners\":[${HTTP}]," }
+        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",$listeners${one.0}}}")
+        let judged = routes(all, HOME).judged
+        assert hopes(!judged.gateways[0].said[0].is_so && judged.gateways[0].said[0].reason == one.1 && doors(all, HOME, judged).is_empty(), one.0) == ""
+    }
+}

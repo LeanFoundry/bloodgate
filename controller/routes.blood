@@ -1,4 +1,4 @@
-/// The configuration that follows from the Ingresses of a cluster.
+/// The configuration that follows from the Ingresses and the Gateways of a cluster.
 namespace controller
 
 pub struct Options {
@@ -10,6 +10,8 @@ pub struct Options {
     pub folder: str = ""
     /// The Secret with the certificate for hosts that have none of their own, as `namespace/name`. Without it they have no https.
     pub certificate: str = ""
+    /// The service that visitors of Ingresses come through, as `namespace/name`. Each Gateway gets one like it.
+    pub service: str = ""
 }
 
 /// A certificate and its key, for the files `name.pem` and `name.key`.
@@ -24,6 +26,8 @@ pub struct Routes {
     pub files: Vec<Files> = []
     /// What is wrong with the Ingresses. Everything else is served.
     pub said: Vec<str> = []
+    /// What is to be said about each Gateway and its routes.
+    pub judged: Judged = Judged {}
 }
 
 /// What answers: the lines that a block holds.
@@ -40,7 +44,7 @@ priv struct Host {
     files: str = ""
 }
 
-priv struct Maker {
+struct Maker {
     options: Options
     hosts: Vec<Host> = []
     /// Where a host stands in the list.
@@ -52,11 +56,17 @@ priv struct Maker {
     pairs: Map<str, str> = Map.new()
     /// What answers when nothing else does.
     rest: str = ""
+    /// Whether a share of the visitors gets an error, because its application is not there, or has no pod.
+    has_wrong: bool = false
+    has_empty: bool = false
+    /// How much configuration the routes of Gateways make, for each namespace and for all.
+    sizes: Map<str, u64> = Map.new()
+    size: u64 = 0
     made: Routes = Routes {}
 }
 
 /// Behind another proxy, visitors may have come with https. Only addresses that "trust" names can say so: for others, {client} is {peer}.
-priv const SAYS_HTTPS: str = "    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }\n"
+const SAYS_HTTPS: str = "    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }\n"
 
 /// Whether an Ingress says that this class is meant.
 pub fn Ingress.is_of(one: Ingress, class: str) -> bool {
@@ -80,7 +90,10 @@ pub fn routes(cluster: Cluster, options: Options) -> Routes {
     for one in order {
         if cluster.ingresses.get_view(one.1) is .Some(found) { m.add(cluster, found, one.1) }
     }
+    let judged = m.judge(cluster)
     m.write(cluster)
+    m.made.text.push(m.gateways_text(cluster, judged))
+    m.made.judged = judged
     m.made
 }
 
@@ -145,10 +158,16 @@ priv fn Maker.does(mut m: Maker, cluster: Cluster, one: Ingress, backend: Backen
         m.say(key, "there is no service \"${service.name}\" with the port $named, so $shown answers 503")
         return "respond 503"
     }
-    let group = "${one.metadata.space}.${service.name}.${port.port}"
-    if !m.groups.contains(group) { m.groups.insert(group.clone(), m.pods(cluster, whole, port.name)) }
+    let group = m.group(cluster, one.metadata.space, service.name, port)
     if m.groups.get_view(group) is .Some(pods) && pods.is_empty() { return "respond 503" }
     "app $group"
+}
+
+/// The name of the group with the pods that answer at a port of a service.
+fn Maker.group(mut m: Maker, cluster: Cluster, space: str, service: str, port: ServicePort) -> str {
+    let group = "$space.$service.${port.port}"
+    if !m.groups.contains(group) { m.groups.insert(group.clone(), m.pods(cluster, "$space/$service", port.name)) }
+    group
 }
 
 /// The addresses of the pods that answer at a port: those that are ready, or if none is, those that still work while they end.
@@ -199,10 +218,10 @@ priv fn Maker.files_for(mut m: Maker, cluster: Cluster, one: Ingress, spec: Ingr
     ""
 }
 
-priv struct NoPair { why: str }
+struct NoPair { why: str }
 
 /// Has the files of a Secret written, and gives their name. What they hold is part of it, so a new certificate has new files.
-priv fn Maker.pair(mut m: Maker, cluster: Cluster, key: str) -> str fails { NoPair } {
+fn Maker.pair(mut m: Maker, cluster: Cluster, key: str) -> str fails { NoPair } {
     if m.pairs.lookup(key) is .Some(known) { return known }
     if cluster.refused.lookup(key) is .Some(why) { fail NoPair { why: " that can be used ($why)" } }
     let missing = " in a Secret of the type kubernetes.io/tls"
@@ -298,7 +317,7 @@ priv fn covers(name: str, host: str) -> bool {
 }
 
 /// Letters, digits and hyphens between dots, and perhaps a star as the first name. Nothing of it means anything else in a configuration.
-priv fn is_host(name: str) -> bool {
+fn is_host(name: str) -> bool {
     let bare = if name.starts_with("*.") { name[2..name.len()].clone() } else { name.clone() }
     if bare.len() > 253 { return false }
     for part in bare.split(".") {
@@ -309,7 +328,7 @@ priv fn is_host(name: str) -> bool {
 }
 
 /// Whether a path can stand between quotation marks and means only itself there.
-priv fn is_path(path: str) -> bool {
+fn is_path(path: str) -> bool {
     if !path.starts_with("/") || path.contains("//") { return false }
     let others: view str = "/-._~!$&'()+,;=:@"
     for c in std.bytes.of_str(path) {

@@ -1,4 +1,4 @@
-/// Follows a Kubernetes cluster, writes the configuration that its Ingresses ask for, and has the server take it over.
+/// Follows a Kubernetes cluster, writes the configuration that its Ingresses and Gateways ask for, and has the server take it over.
 namespace bloodgate
 
 /// Where Kubernetes puts what a pod may know about its cluster.
@@ -11,8 +11,14 @@ priv const FOR_AN_ANSWER: u64 = 30_000
 /// A watch that says nothing for so long is begun again. The API server sends a word about once a minute.
 priv const NO_WORD: u64 = 150_000
 /// The place of the caller that writes, after those that follow.
-priv const WRITER: u64 = 4
-priv const SIGNALS: u64 = 5
+priv const WRITER: u64 = 9
+priv const SIGNALS: u64 = 10
+/// Where the kinds of the Gateway API begin. The first of them tells whether the others are there.
+priv const CLASSES: u64 = 4
+/// How long to wait before a cluster without the Gateway API is asked for it again.
+priv const FOR_GATEWAYS: u64 = 60_000
+/// How long Ingresses wait at the start for what the Gateway API has.
+priv const FOR_ITS_LISTS: u64 = 10_000
 priv const NAME: str = "routes.conf"
 
 struct Followed {
@@ -23,9 +29,8 @@ struct Followed {
     server: str = ""
     /// Where the API server is, if it is not the one of this pod.
     api: str = ""
-    /// Where visitors reach the server: addresses, or a service that has them.
+    /// Where visitors reach the server, if no service says it.
     points: Vec<controller.Point> = []
-    service: str = ""
     is_once: bool = false
     is_json: bool = false
 }
@@ -48,6 +53,8 @@ priv struct Caller {
     /// The last version that is known. None before there is a list.
     version: Option<str> = .None
     is_watching: bool = false
+    /// Whether there has been a whole list. What it said stays in use while a new one is on its way.
+    is_known: bool = false
     failures: u64 = 0
 }
 
@@ -59,10 +66,15 @@ priv struct Follower {
     is_secure: bool
     cluster: controller.Cluster = controller.Cluster {}
     callers: Vec<Caller> = []
-    /// The Ingress whose status is being written, those that follow, and the versions that have been written to.
-    writing: str = ""
-    to_write: Vec<str> = []
+    /// What is being written to the cluster, what follows, and the versions for which something has been written.
+    writing: Option<controller.Write> = .None
+    to_write: Vec<controller.Write> = []
     written: Map<str, str> = Map.new()
+    /// What could not be written: how often, and when it may be tried again. Everything else goes on meanwhile.
+    refusals: Map<str, (u64, u64)> = Map.new()
+    /// Whether it is known that there is no Gateway API to follow, and what has been said about it.
+    is_without: bool = false
+    without: str = ""
     /// When to make the configuration, and when the first change came that is not in it.
     due: Option<u64> = .None
     since: u64 = 0
@@ -111,7 +123,7 @@ fn followed_by(args: [str]) -> Followed fails { Unfit } {
             _ => {
                 let parts = value.split("/")
                 if parts.len() != 2 || parts[0] == "" || parts[1] == "" { fail Unfit { why: "$option needs a namespace and a name: $option web/$value" } }
-                if option == "--certificate" { to.options.certificate = value } else { to.service = value }
+                if option == "--certificate" { to.options.certificate = value } else { to.options.service = value }
             }
         }
     }
@@ -155,7 +167,9 @@ priv fn begin_following(wanted: Followed) -> Follower needs { std.sys.Net, std.s
     let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { fail Unfit { why: kind.message() } } }
     let f = Follower { wanted: wanted.clone(), poll: move poll, address, host: place, is_secure }
     f.text = std.sys.Fs.read_text("$folder/$NAME") ?? ""
-    for kind in [controller.Kind.Ingresses, .Services, .Slices, .Secrets, .Ingresses] { f.callers.push(Caller { kind }) }
+    // Gateways and their classes belong to the whole cluster, so one who follows a single namespace leaves them alone.
+    f.is_without = wanted.space != ""
+    for kind in [controller.Kind.Ingresses, .Services, .Slices, .Secrets, .Classes, .Gateways, .HttpRoutes, .Grants, .Namespaces, .Ingresses] { f.callers.push(Caller { kind }) }
     f
 }
 
@@ -166,12 +180,14 @@ priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, st
     let signals = sys.Linux.signals() catch { std.os.Errno { code } => { fail std.sys.io_of(code, "") } }
     std.sys.Poll.register(mut f.poll, signals, std.sys.Token { raw: SIGNALS }, wants(R))?
     let events: Vec<std.sys.PollEvent> = []
+    let patience = steady() + FOR_ITS_LISTS
     while true {
         let now = steady()
+        // Once is enough: from then on, Gateways are served as soon as everything about them is known.
+        if now >= patience && !f.is_without && !f.cluster.has_gateways { f.goes_without("the API server has not told everything about them in time") }
         for n in 0..f.callers.len() {
-            let is_wanted = n != WRITER || f.writing != ""
             if f.callers[n].stage == .Resting {
-                if is_wanted && now >= f.callers[n].next { f.begin(n) }
+                if f.is_needed(n) && now >= f.callers[n].next { f.begin(n) }
             } else if now >= f.callers[n].until {
                 if f.callers[n].is_watching { f.rest(n, 0) } else { f.fails(n, "there is no answer") }
             }
@@ -183,9 +199,10 @@ priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, st
         }
         let until = now + 60_000
         for n in 0..f.callers.len() {
-            if n == WRITER && f.writing == "" { continue }
+            if f.callers[n].stage == .Resting && !f.is_needed(n) { continue }
             until = std.num.min(until, if f.callers[n].stage == .Resting { f.callers[n].next } else { f.callers[n].until })
         }
+        if now < patience { until = std.num.min(until, patience) }
         if f.is_synced() && f.due is .Some(due) { until = std.num.min(until, due) }
         let later = steady()
         let _ = std.sys.Poll.wait(mut f.poll, mut events, .Some((if until > later { until - later } else { 0 }) * 1_000_000 + 500_000))?
@@ -202,14 +219,51 @@ priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, st
 
 /// Whether everything has been listed once. Before that, a configuration would leave out what is there.
 priv fn Follower.is_synced(f: Follower) -> bool {
-    for n in 0..WRITER { if f.callers[n].version.is_none() { return false } }
+    for n in 0..WRITER {
+        if n >= CLASSES {
+            if f.is_needed(n) && !f.is_without && !f.callers[n].is_known { return false }
+        } else if f.callers[n].version.is_none() { return false }
+    }
     true
+}
+
+/// Whether a caller has something to do.
+priv fn Follower.is_needed(f: Follower, n: u64) -> bool {
+    if n == WRITER { f.writing.is_some() } else if n == CLASSES { f.wanted.space == "" } else { n < CLASSES || f.callers[CLASSES].is_known }
+}
+
+/// Goes on without the Gateway API, and asks for it again later. Ingresses do not depend on it.
+priv fn Follower.goes_without(mut f: Follower, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    if why != "" && why != f.without { f.say(.Info, "Gateways are not followed: $why") }
+    f.without = why.clone()
+    if f.cluster.has_gateways { f.changed() }
+    f.is_without = true
+    f.cluster.has_gateways = false
+    f.cluster.classes = Map.new()
+    f.cluster.gateways = Map.new()
+    f.cluster.http_routes = Map.new()
+    f.cluster.grants = Map.new()
+    f.cluster.namespaces = Map.new()
+    for n in CLASSES..WRITER {
+        f.callers[n].version = .None
+        f.callers[n].list = controller.List.new()
+        f.callers[n].failures = 0
+        f.callers[n].is_known = false
+        f.rest(n, if n == CLASSES { FOR_GATEWAYS } else { 0 })
+    }
 }
 
 priv fn Follower.changed(mut f: Follower) needs { std.sys.Clock } {
     let now = steady()
-    if f.due.is_none() { f.since = now }
+    if f.due.is_none() || f.since > now { f.since = now }
     f.due = .Some(std.num.min(now + SETTLED, f.since + AT_MOST))
+}
+
+/// Has the configuration looked at again at this time, if nothing comes before.
+priv fn Follower.waits_until(mut f: Follower, time: u64) {
+    if f.due is .Some(due) && due <= time { return }
+    f.since = time
+    f.due = .Some(time)
 }
 
 /// Ends a connection. The next one begins after so many thousandths of a second.
@@ -228,26 +282,39 @@ priv fn Follower.rest(mut f: Follower, n: u64, pause: u64) needs { std.sys.Net, 
 
 priv fn Follower.fails(mut f: Follower, n: u64, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
     let failures = f.callers[n].failures + 1
+    if n == WRITER && f.writing is .Some(write) { failures = (f.refusals.lookup(write.what) ?? (0, 0)).0 + 1 }
     f.callers[n].failures = failures
-    let what = if n == WRITER { "the status of the Ingress ${f.writing} cannot be written" } else { "the API server at ${f.host} does not tell the ${called(f.callers[n].kind)}" }
+    let pause = std.num.min(500 << std.num.min(failures, 6), 30_000)
+    let what = if f.writing is .Some(write) && n == WRITER { "${write.what} cannot be written" } else { "the API server at ${f.host} does not tell the ${called(f.callers[n].kind)}" }
     // Once at first, and then ever less often.
     if failures & (failures - 1) == 0 { f.say(.Error, "$what: $why${if failures > 1 { " ($failures times now)" } else { "" }}") }
     // A list that is broken off begins again.
     f.callers[n].list = controller.List.new()
-    if n == WRITER { f.writes_next() }
-    f.rest(n, std.num.min(500 << std.num.min(failures, 6), 30_000))
+    if n == WRITER {
+        // It is tried again with what is right by then, and the others do not wait for it.
+        if f.writing is .Some(write) {
+            let _ = f.written.remove(write.what)
+            f.refusals.insert(write.what.clone(), (failures, steady() + pause))
+            f.waits_until(steady() + pause)
+            // What is wrong with it stays wrong. A conflict or too many requests pass.
+            if why.starts_with("it answers with 4") && !why.contains("409") && !why.contains("429") { f.cluster.unwritten.insert(write.what.clone(), why.clone()) }
+        }
+        f.writes_next()
+        f.rest(n, 500)
+        return
+    }
+    f.rest(n, pause)
 }
 
-priv fn called(kind: controller.Kind) -> str { match kind { .Ingresses => "Ingresses", .Services => "Services", .Slices => "EndpointSlices", .Secrets => "Secrets" } }
+priv fn called(kind: controller.Kind) -> str { match kind { .Ingresses => "Ingresses", .Services => "Services", .Slices => "EndpointSlices", .Secrets => "Secrets", .Classes => "GatewayClasses", .Gateways => "Gateways", .HttpRoutes => "HTTPRoutes", .Grants => "ReferenceGrants", .Namespaces => "Namespaces" } }
 
 priv fn Follower.begin(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
     let (kind, now) = (f.callers[n].kind, steady())
     let request = "GET ${kind.path(f.wanted.space, f.callers[n].list.more, f.callers[n].version)} HTTP/1.1\r\n"
     let body = ""
-    if n == WRITER {
-        let parts = f.writing.split("/")
-        body = controller.patch(f.points())
-        request = "PATCH /apis/networking.k8s.io/v1/namespaces/${parts[0]}/ingresses/${parts[1]}/status HTTP/1.1\r\ncontent-type: application/merge-patch+json\r\ncontent-length: ${body.len()}\r\n"
+    if n == WRITER && f.writing is .Some(write) {
+        body = write.body.clone()
+        request = "${write.method} ${write.path} HTTP/1.1\r\ncontent-type: application/${if write.method == "PATCH" { "merge-patch+json" } else { "json" }}\r\ncontent-length: ${body.len()}\r\n"
     }
     f.callers[n].is_watching = n != WRITER && f.callers[n].version.is_some()
     f.callers[n].until = now + FOR_AN_ANSWER
@@ -395,7 +462,12 @@ priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Pol
         f.rest(n, 1000)
         return
     }
-    if n == WRITER && (status == 404 || status == 409) { status = 200 }
+    // Somebody else was faster. What they did will be told, and then it is looked at again.
+    if n == WRITER && (status == 404 || status == 409 || status / 100 == 2) { status = 200 }
+    if n >= CLASSES && n < WRITER && (status == 404 || status == 403 && !f.callers[n].is_known) {
+        f.goes_without(if status == 403 { "the role of the service account does not allow to read ${called(kind)}" } else if n == CLASSES { "" } else { "the cluster has no ${called(kind)}" })
+        return
+    }
     if status != 200 {
         let more = if status == 403 { ". The role of the service account does not allow it" } else if status == 401 { ". It does not accept the token" } else { "" }
         f.fails(n, "it answers with $status$more")
@@ -403,6 +475,10 @@ priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Pol
     }
     f.callers[n].failures = 0
     if n == WRITER {
+        if f.writing is .Some(write) {
+            let _ = f.refusals.remove(write.what)
+            let _ = f.cluster.unwritten.remove(write.what)
+        }
         f.writes_next()
         f.rest(n, 0)
         return
@@ -419,6 +495,14 @@ priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Pol
         return
     }
     f.callers[n].version = .Some(list.version.clone())
+    f.callers[n].is_known = true
+    // Half of what there is would make wrong routes and wrong words about them.
+    let is_all = true
+    for each in CLASSES..WRITER { if !f.callers[each].is_known { is_all = false } }
+    if is_all {
+        f.is_without = false
+        f.cluster.has_gateways = true
+    }
     if kind == .Secrets {
         f.cluster.refused = Map.new()
         for key in f.cluster.secrets.keys() { f.look_at(key) }
@@ -437,12 +521,12 @@ priv fn Follower.look_at(mut f: Follower, key: str) needs { tls.Engine } {
 
 /// Where the server is reached, for the status of an Ingress.
 priv fn Follower.points(f: Follower) -> Vec<controller.Point> {
-    if f.wanted.service == "" { return f.wanted.points.clone() }
-    if f.cluster.services.get_view(f.wanted.service) is .Some(service) && service.status is .Some(status) && status.load_balancer is .Some(all) { return all.ingress.clone() ?? [] }
+    if f.wanted.options.service == "" { return f.wanted.points.clone() }
+    if f.cluster.services.get_view(f.wanted.options.service) is .Some(service) && service.status is .Some(status) && status.load_balancer is .Some(all) { return all.ingress.clone() ?? [] }
     []
 }
 
-/// Makes the configuration, and has it taken over if it is another one.
+/// Makes the configuration, has it taken over if it is another one, and says in the cluster what has come of it.
 priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
     let made = controller.routes(f.cluster, f.wanted.options)
     for line in made.said { if !f.said.contains(line) { f.say(.Warning, line) } }
@@ -450,18 +534,42 @@ priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, sys.Li
     if made.text != f.refused {
         f.take_over(made)
     }
-    let points = f.points()
-    if points.is_empty() || f.wanted.is_once { return }
-    for key in controller.outdated(f.cluster, f.wanted.options.class, points) {
-        let version = (f.cluster.ingresses.lookup(key) ?? controller.Ingress {}).metadata.resource_version.clone()
-        if f.written.lookup(key) is .Some(known) && known == version { continue }
-        f.written.insert(key.clone(), version)
-        f.to_write.push(key.clone())
+    if f.wanted.is_once { return }
+    let trouble = if made.text == f.refused { "the server does not take over the new configuration" } else if f.is_told && f.text == made.text { "" } else { "the server does not have the new configuration yet" }
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    let before = std.mem.replace(mut f.written, Map.new())
+    let refusals = std.mem.replace(mut f.refusals, Map.new())
+    let time = steady()
+    f.to_write = []
+    let again: Vec<controller.Write> = []
+    let writes = controller.writes(f.cluster, f.wanted.options, made.judged, f.points(), trouble, now)
+    // Nobody wants any more what was refused, so nobody has to hear of it.
+    for what in f.cluster.unwritten.keys() { if !writes.any({ write => write.what == what }) {
+        let _ = f.cluster.unwritten.remove(what)
+        f.changed()
+    } }
+    for write in writes {
+        if refusals.lookup(write.what) is .Some(refusal) {
+            f.refusals.insert(write.what.clone(), refusal)
+            if refusal.1 > time {
+                f.waits_until(refusal.1)
+                continue
+            }
+        }
+        // What has been written for this version will be told soon.
+        if before.lookup(write.what) == .Some(write.version.clone()) { f.written.insert(write.what.clone(), write.version.clone()) } else if f.refusals.contains(write.what) { again.push(write.clone()) } else { f.to_write.push(write.clone()) }
     }
-    if f.writing == "" { f.writes_next() }
+    // What has failed before comes last, so that it holds up nobody.
+    f.to_write.append_move(move again)
+    if f.writing is .Some(write) { f.written.insert(write.what.clone(), write.version.clone()) } else { f.writes_next() }
 }
 
-priv fn Follower.writes_next(mut f: Follower) { f.writing = f.to_write.remove(0) ?? "" }
+priv fn Follower.writes_next(mut f: Follower) {
+    f.writing = .None
+    let write = f.to_write.remove(0) catch { std.NotFound { .. } => { return } }
+    f.written.insert(write.what.clone(), write.version.clone())
+    f.writing = .Some(write)
+}
 
 priv fn Follower.take_over(mut f: Follower, made: controller.Routes) needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
     let folder = f.wanted.options.folder.clone()

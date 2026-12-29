@@ -2,7 +2,7 @@
 namespace controller
 
 @derive(Copy, Eq)
-pub enum Kind { Ingresses, Services, Slices, Secrets }
+pub enum Kind { Ingresses, Services, Slices, Secrets, Classes, Gateways, HttpRoutes, Grants, Namespaces }
 
 /// A list that is on its way.
 pub struct List {
@@ -51,6 +51,12 @@ pub fn Kind.path(kind: Kind, space: str, more: str, version: Option<str>) -> str
         .Services => ("/api/v1", "services")
         .Slices => ("/apis/discovery.k8s.io/v1", "endpointslices")
         .Secrets => ("/api/v1", "secrets")
+        .Classes => ("/apis/$GROUP/v1", "gatewayclasses")
+        .Gateways => ("/apis/$GROUP/v1", "gateways")
+        .HttpRoutes => ("/apis/$GROUP/v1", "httproutes")
+        // Older clusters have only this version, and newer ones still have it.
+        .Grants => ("/apis/$GROUP/v1beta1", "referencegrants")
+        .Namespaces => ("/api/v1", "namespaces")
     }
     let path = "$group${if space == "" { "" } else { "/namespaces/$space" }}/$name?"
     // All other Secrets stay where they are.
@@ -95,6 +101,31 @@ pub fn Cluster.add_page(mut cluster: Cluster, kind: Kind, text: str, mut list: L
             read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
             if list.more == "" { cluster.secrets = all } else { list.so_far.secrets = all }
         }
+        .Classes => {
+            let all = std.mem.take(mut list.so_far.classes)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.classes = all } else { list.so_far.classes = all }
+        }
+        .Gateways => {
+            let all = std.mem.take(mut list.so_far.gateways)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.gateways = all } else { list.so_far.gateways = all }
+        }
+        .HttpRoutes => {
+            let all = std.mem.take(mut list.so_far.http_routes)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.http_routes = all } else { list.so_far.http_routes = all }
+        }
+        .Grants => {
+            let all = std.mem.take(mut list.so_far.grants)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.grants = all } else { list.so_far.grants = all }
+        }
+        .Namespaces => {
+            let all = std.mem.take(mut list.so_far.namespaces)
+            read_page(text, mut all, { one => one.metadata.meta() }, mut list)?
+            if list.more == "" { cluster.namespaces = all } else { list.so_far.namespaces = all }
+        }
     }
     list.more == ""
 }
@@ -116,12 +147,18 @@ pub fn Cluster.change(mut cluster: Cluster, kind: Kind, text: str) -> Change fai
         .Services => take(text, mut cluster.services, { one => one.metadata.clone() })?
         .Slices => take(text, mut cluster.slices, { one => one.metadata.clone() })?
         .Secrets => take(text, mut cluster.secrets, { one => one.metadata.clone() })?
+        .Classes => take(text, mut cluster.classes, { one => one.metadata.clone() })?
+        .Gateways => take(text, mut cluster.gateways, { one => one.metadata.clone() })?
+        .HttpRoutes => take(text, mut cluster.http_routes, { one => one.metadata.clone() })?
+        .Grants => take(text, mut cluster.grants, { one => one.metadata.clone() })?
+        .Namespaces => take(text, mut cluster.namespaces, { one => one.metadata.meta() })?
     }
 }
 
-/// The Ingresses of a class whose status does not say where they are reached.
-pub fn outdated(cluster: Cluster, class: str, points: Vec<Point>) -> Vec<str> {
+/// Every status that does not say where an Ingress of a class is reached.
+priv fn outdated(cluster: Cluster, class: str, points: Vec<Point>) -> Vec<Write> {
     let found: Vec<str> = []
+    if points.is_empty() { return [] }
     for one in cluster.ingresses.values_view() {
         if !one.is_of(class) { continue }
         let known: Vec<Point> = []
@@ -129,13 +166,25 @@ pub fn outdated(cluster: Cluster, class: str, points: Vec<Point>) -> Vec<str> {
         if known != points { found.push(one.metadata.key()) }
     }
     found.sort()
-    found
+    let all: Vec<Write> = []
+    for key in found {
+        let meta = (cluster.ingresses.lookup(key) ?? Ingress {}).metadata
+        all.push(Write { what: "the status of the Ingress $key", method: "PATCH", path: "/apis/networking.k8s.io/v1/namespaces/${meta.space}/ingresses/${meta.name}/status", body: patch(points), version: meta.resource_version.clone() })
+    }
+    all
+}
+
+/// Everything that has to be written to the cluster. `points` say where Ingresses are reached.
+pub fn writes(cluster: Cluster, options: Options, judged: Judged, points: Vec<Point>, trouble: str, now: str) -> Vec<Write> {
+    let all = outdated(cluster, options.class, points)
+    for one in doors(cluster, options, judged) { all.push(one.clone()) }
+    for one in statuses(cluster, options, judged, trouble, now) { all.push(one.clone()) }
+    all
 }
 
 @derive(std.Json)
 priv struct Patch { status: Status }
 
-/// What is sent to write a status.
-pub fn patch(points: Vec<Point>) -> str {
+fn patch(points: Vec<Point>) -> str {
     std.json.encode(Patch { status: Status { load_balancer: .Some(Points { ingress: .Some(points.clone()) }) } })
 }

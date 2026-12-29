@@ -87,8 +87,9 @@ test "the status of an Ingress is only written if it is another one" {
     other.spec = .Some(IngressSpec { ingress_class_name: .Some("traefik") })
     cluster.ingresses.insert("n/b", other)
     let points: Vec<Point> = [Point { ip: "10.0.0.9" }]
-    assert outdated(cluster, "bloodgate", points) == ["n/a"]
-    assert patch(points) == "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"10.0.0.9\"}]}}}"
+    let writes = outdated(cluster, "bloodgate", points)
+    assert writes.len() == 1 && writes[0].path == "/apis/networking.k8s.io/v1/namespaces/n/ingresses/a/status"
+    assert writes[0].body == "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"10.0.0.9\"}]}}}"
     one.status = .Some(Status { load_balancer: .Some(Points { ingress: .Some(points.clone()) }) })
     cluster.ingresses.insert("n/a", one)
     assert outdated(cluster, "bloodgate", points).is_empty()

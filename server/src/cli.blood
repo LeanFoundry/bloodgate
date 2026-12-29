@@ -33,11 +33,12 @@ bloodgate COMMAND
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--address ADDRESS]
           [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--once] [--json]
-                                  Follows the Ingresses of a Kubernetes cluster. It writes routes.conf and the certificates into a folder,
+                                  Follows the Ingresses of a Kubernetes cluster, and its Gateways and HTTPRoutes if it has the Gateway API. It writes routes.conf and the certificates into a folder,
                                   /run/bloodgate, for a configuration that includes that file, and has the server beside it take over
                                   every change. --class says whose Ingresses count, usually bloodgate. --certificate names a Secret for
                                   hosts without a certificate of their own. --address or --publish-service say what the status of the
-                                  Ingresses shows. It listens on 8000 and 8443 without other numbers. --server is the configuration of the server if there are several. --once ends after
+                                  Ingresses shows. Each Gateway gets a service like that of --publish-service, beside it, and a port from
+                                  10000 on for each of its own. With --namespace, Gateways are not followed. It listens on 8000 and 8443 without other numbers. --server is the configuration of the server if there are several. --once ends after
                                   the first time, before a server starts. --api is where kubectl proxy listens, for a
                                   start outside of a cluster.
   version                         Shows the version of this program.

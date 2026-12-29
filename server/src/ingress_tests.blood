@@ -15,24 +15,45 @@ test "what follows the Ingresses says what it does not understand" {
 priv fn first_of(path: str) -> (str, str) {
     if path.contains("/ingresses") { return ("ingresses", "{\"metadata\":{\"name\":\"i\",\"namespace\":\"n\",\"resourceVersion\":\"4\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"rules\":[{\"host\":\"a.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}},{\"host\":\"*.w.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}}]}}") }
     if path.contains("/services") { return ("services", "{\"metadata\":{\"name\":\"s\",\"namespace\":\"n\"},\"spec\":{\"ports\":[{\"port\":80}]}}") }
-    if path.contains("/endpointslices") { return ("endpointslices", "") }
+    for name in ["endpointslices", "gatewayclasses", "gateways", "httproutes", "referencegrants", "namespaces?"] { if path.contains("/$name") { return (name.replace("?", ""), "") } }
     ("secrets", "")
 }
 
-priv fn answers(place: str, raw: i32) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+/// Without `has_gateways`, it is a cluster that has never heard of the Gateway API.
+priv fn answers(place: str, raw: i32, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let connection: std.os.Fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move connection) }
     let all = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(all.view_of().to_vec()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(connection, mut all, 65536)? == 0 { return } }
     let request = std.text.from_utf8_lossy(all.into_vec())
     let path = request.split(" ")[1].clone()
-    if request.starts_with("PATCH ") {
+    if !has_gateways && path.contains("/gateway.networking.k8s.io/") {
+        std.sys.Net.send(connection, b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}")?
+        return
+    }
+    // The parts of paths that get no answer that helps.
+    for part in (std.sys.Fs.read_text("$place/broken") ?? "").split(" ") {
+        if part.starts_with("-") && path.contains(part[1..part.len()]) {
+            let owner = sys.Linux.parent()
+            while sys.Linux.parent() == owner { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+            return
+        }
+        if part != "" && path.contains(part) {
+            std.sys.Net.send(connection, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}")?
+            return
+        }
+    }
+    if !request.starts_with("GET ") {
         while !request.ends_with("}") {
             let more = std.bytes.Bytes.new()
             if std.sys.Net.recv_upto(connection, mut more, 65536)? == 0 { break }
             request = "$request${std.text.from_utf8_lossy(more.into_vec())}"
         }
-        std.sys.write_text("$place/patched", request) ?? ()
+        // One file for each kind of object, with what was sent last.
+        let parts = path.split("/")
+        let name = if path.ends_with("/status") { parts[parts.len() - 3].clone() } else { "made" }
+        std.sys.write_text("$place/half-$name", request) ?? ()
+        std.sys.Fs.rename("$place/half-$name", "$place/patched-$name") ?? ()
         std.sys.Net.send(connection, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?
         return
     }
@@ -56,15 +77,15 @@ priv fn answers(place: str, raw: i32) needs { sys.Linux, std.sys.Fs, std.sys.Net
     }
 }
 
-priv fn play_cluster(place: str) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let door = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:38986")?, std.sys.ListenOptions {})?
+priv fn play_cluster(place: str, port: u16, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:$port")?, std.sys.ListenOptions {})?
     defer { std.sys.Net.close_quiet(move door) }
     while true {
         let connection = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => { break } }
         let raw = std.os.into_raw(move connection)
         let child = sys.Linux.fork() ?? -1
         if child == 0 {
-            answers(place, raw) ?? ()
+            answers(place, raw, has_gateways) ?? ()
             let _ = sys.Linux.leave(0)
         }
         hang_up(raw)
@@ -89,7 +110,7 @@ test "what changes in a cluster arrives at the server beside it" {
         defer { std.sys.Fs.remove_tree(place) ?? () }
         let cluster = sys.Linux.fork()?
         if cluster == 0 {
-            play_cluster(place) ?? ()
+            play_cluster(place, 38986, false) ?? ()
             let _ = sys.Linux.leave(0)
         }
         defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
@@ -112,8 +133,8 @@ test "what changes in a cluster arrives at the server beside it" {
         if follower == 0 { let _ = sys.Linux.leave(follow(args).to_i32()) }
         defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
         expect(asks_ingress("a.test", " 503 "), "503 at first")?
-        expect(is_written("$place/patched", "\"ip\":\"10.9.9.9\""), "the status")?
-        expect((std.sys.Fs.read_text("$place/patched")?).starts_with("PATCH /apis/networking.k8s.io/v1/namespaces/n/ingresses/i/status "), "where the status goes")?
+        expect(is_written("$place/patched-ingresses", "\"ip\":\"10.9.9.9\""), "the status")?
+        expect((std.sys.Fs.read_text("$place/patched-ingresses")?).starts_with("PATCH /apis/networking.k8s.io/v1/namespaces/n/ingresses/i/status "), "where the status goes")?
         tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\""))
         expect(asks_ingress("a.test", "from the pod"), "a pod is there")?
         expect(asks_ingress("one.w.test", "from the pod"), "a star stands for one name")?
@@ -127,19 +148,120 @@ test "what changes in a cluster arrives at the server beside it" {
     }
 }
 
-priv fn asks_ingress(host: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } {
-    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 38988)
-    for _ in 0..300 {
-        if (try std.sys.Net.connect(address, .None)) is .Ok(connection) {
-            std.sys.Net.send(connection, std.bytes.of_str("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n")) ?? ()
-            let all = std.bytes.Bytes.new()
-            while (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {}
-            std.sys.Net.close_quiet(move connection)
-            if std.text.from_utf8_lossy(all.into_vec()).contains(part) { return true }
+test "a Gateway gets a service, its routes are served, and it is told so" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-gateway"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/run")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let cluster = sys.Linux.fork()?
+        if cluster == 0 {
+            play_cluster(place, 38976, true) ?? ()
+            let _ = sys.Linux.leave(0)
         }
+        defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
+        std.sys.write_text("$place/run/routes.conf", "")?
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 b\n}\nhttp://*:38977 {\n respond 200 \"v={header.x-v}\"\n}\ninclude run/routes.conf\n")?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let _ = talk("$place/door", "GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
+        let follower = sys.Linux.fork()?
+        if follower == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:38976", "--publish-service", "gate/way", "--server", "$place/a.conf", "--http-port", "38978"]).to_i32()) }
+        defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
+        tell_change(place, "services", "ADDED", "{\"metadata\":{\"name\":\"way\",\"namespace\":\"gate\"},\"spec\":{\"type\":\"ClusterIP\",\"selector\":{\"app\":\"g\"}}}")
+        tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\"").replace("38987", "38977"))
+        // Two that can never be written do not keep the others waiting.
+        std.sys.write_text("$place/broken", "/gatewayclasses/a /gatewayclasses/b")?
+        for name in ["a", "b"] {
+            tell_change(place, "gatewayclasses", "ADDED", "{\"metadata\":{\"name\":\"$name\",\"resourceVersion\":\"1\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\"}}")
+            expect(is_taken("$place/gatewayclasses"), "a class is told")?
+        }
+        tell_change(place, "gatewayclasses", "ADDED", "{\"metadata\":{\"name\":\"c\",\"resourceVersion\":\"1\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\"}}")
+        expect(is_written("$place/patched-gatewayclasses", "\"type\":\"Accepted\",\"status\":\"True\""), "the class is accepted")?
+        let gateway: fn(str) -> str = { version => "{\"metadata\":{\"name\":\"g\",\"namespace\":\"n\",\"resourceVersion\":\"$version\"},\"spec\":{\"gatewayClassName\":\"c\",\"listeners\":[{\"name\":\"http\",\"port\":80,\"protocol\":\"HTTP\"}]}}" }
+        tell_change(place, "gateways", "ADDED", gateway("2"))
+        expect(is_written("$place/patched-made", "\"targetPort\":10000"), "a service is asked for")?
+        let asked = std.sys.Fs.read_text("$place/patched-made")?
+        expect(asked.starts_with("POST /api/v1/namespaces/gate/services HTTP/1.1\r\n"), "where it is asked for")?
+        let service = asked.split("\r\n\r\n")[1].replace("\"spec\":{", "\"spec\":{\"clusterIP\":\"10.8.0.1\",")
+        tell_change(place, "services", "ADDED", service)
+        tell_change(place, "httproutes", "ADDED", "{\"metadata\":{\"name\":\"r\",\"namespace\":\"n\",\"resourceVersion\":\"3\"},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{\"matches\":[{\"path\":{\"value\":\"/a\"}}],\"backendRefs\":[{\"name\":\"s\",\"port\":80,\"weight\":9},{\"name\":\"nope\",\"port\":80}],\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"X-V\",\"value\":\"a{b}\\\"c\"}]}}]},{\"matches\":[{\"path\":{\"value\":\"/a\"},\"method\":\"POST\"}],\"filters\":[{\"type\":\"RequestRedirect\",\"requestRedirect\":{\"scheme\":\"https\"}}]}]}}")
+        expect(asks_at(10000, "GET /a/b HTTP/1.1\r\nHost: x.test", "v=a{b}\"c"), "an application with a changed header")?
+        expect(asks_at(10000, "GET /a HTTP/1.1\r\nHost: x.test", " 500 "), "the share of a service that is not there")?
+        expect(asks_at(10000, "GET /ab HTTP/1.1\r\nHost: x.test", " 404 "), "a prefix ends at a slash")?
+        expect(asks_at(10000, "POST /a?q=1 HTTP/1.1\r\nContent-Length: 0\r\nHost: x.test:80", "ocation: https://x.test/a?q=1"), "a redirect")?
+        expect(is_written("$place/patched-httproutes", "\"reason\":\"BackendNotFound\"") && (std.sys.Fs.read_text("$place/patched-httproutes")?).starts_with("PATCH /apis/gateway.networking.k8s.io/v1/namespaces/n/httproutes/r/status "), "the route is told")?
+        // What stands under a longer path takes nothing from the shorter one, and a route with a trick costs only itself.
+        expect(is_taken("$place/httproutes"), "the first route is told")?
+        tell_change(place, "httproutes", "ADDED", "{\"metadata\":{\"name\":\"bad\",\"namespace\":\"n\",\"resourceVersion\":\"3\"},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"-X\",\"value\":\"b\"}]}}],\"backendRefs\":[{\"name\":\"s\",\"port\":80}]}]}}")
+        expect(is_taken("$place/httproutes"), "the second route is told")?
+        tell_change(place, "httproutes", "ADDED", "{\"metadata\":{\"name\":\"deep\",\"namespace\":\"n\",\"resourceVersion\":\"3\"},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{\"matches\":[{\"path\":{\"value\":\"/m\"},\"headers\":[{\"name\":\"k\",\"value\":\"1\"}]}],\"filters\":[{\"type\":\"RequestHeaderModifier\",\"requestHeaderModifier\":{\"set\":[{\"name\":\"X-V\",\"value\":\"short\"}]}}],\"backendRefs\":[{\"name\":\"s\",\"port\":80}]},{\"matches\":[{\"path\":{\"value\":\"/m/n\"}}],\"backendRefs\":[{\"name\":\"s\",\"port\":80}]}]}}")
+        expect(asks_at(10000, "GET /m/n/o HTTP/1.1\r\nHost: x.test", "v="), "the longer path without the header")?
+        expect(!asks_once(10000, "GET /m/n/o HTTP/1.1\r\nk: 1\r\nHost: x.test", "short"), "the longer path with the header")?
+        expect(asks_at(10000, "GET /m/o HTTP/1.1\r\nk: 1\r\nHost: x.test", "v=short"), "the shorter path with the header")?
+        expect(asks_at(10000, "GET /m/o HTTP/1.1\r\nHost: x.test", " 404 "), "the shorter path without the header")?
+        // A status that is written makes another version, which is told too.
+        tell_change(place, "gateways", "MODIFIED", gateway("4"))
+        expect(is_written("$place/patched-gateways", "\"value\":\"10.8.0.1\"") && is_written("$place/patched-gateways", "\"type\":\"Programmed\",\"status\":\"True\""), "the Gateway is ready")?
+        // Ingresses go on beside it.
+        expect(asks_at(38978, "GET / HTTP/1.1\r\nHost: a.test", "v="), "an Ingress")?
+        let _ = sys.Linux.kill(follower, sys.TERM)?
+        expect(ends_well(follower), "it ends when it is asked to")?
+    }
+}
+
+test "Ingresses do not wait for ever for a part of the Gateway API that does not answer" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-broken"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/run")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/broken", "-/httproutes")?
+        let cluster = sys.Linux.fork()?
+        if cluster == 0 {
+            play_cluster(place, 38966, true) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
+        let first = sys.Linux.fork()?
+        if first == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:38966", "--http-port", "38968", "--once"]).to_i32()) }
+        for _ in 0..15 {
+            if is_written("$place/run/routes.conf", "a.test") { break }
+        }
+        expect(ends_well(first), "it ends by itself")?
+        expect((std.sys.Fs.read_text("$place/run/routes.conf")?).contains("a.test"), "the Ingress is there")?
+    }
+}
+
+/// Waits until the one who plays the cluster has told a change.
+priv fn is_taken(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..300 {
+        if (std.sys.Fs.read_text(path) ?? "") == "" { return true }
         std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
     }
     false
+}
+
+priv fn asks_ingress(host: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } { asks_at(38988, "GET / HTTP/1.1\r\nHost: $host", part) }
+
+/// Asks until an answer has this in it.
+priv fn asks_at(port: u16, request: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..300 {
+        if asks_once(port, request, part) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+priv fn asks_once(port: u16, request: str, part: str) -> bool needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+    let .Ok(connection) = (try std.sys.Net.connect(address, .None)) else { return false }
+    std.sys.Net.send(connection, std.bytes.of_str("$request\r\nConnection: close\r\n\r\n")) ?? ()
+    let all = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move connection)
+    std.text.from_utf8_lossy(all.into_vec()).contains(part)
 }
 
 priv fn is_written(path: str, part: str) -> bool needs { std.sys.Fs, std.sys.Clock } {

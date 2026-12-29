@@ -1,0 +1,714 @@
+/// What the Gateways of a cluster and their HTTPRoutes ask for: the part of the configuration, and what is said about each of them.
+/// The rules are those of the Gateway API v1.7: https://gateway-api.sigs.k8s.io/reference/spec/
+namespace controller
+
+/// The name that a GatewayClass calls this program by.
+pub const CONTROLLER: str = "leanfoundry.github.io/bloodgate"
+const GROUP: str = "gateway.networking.k8s.io"
+/// The ports on which the server listens for Gateways. Each port of a Gateway has one of its own, because two Gateways may both want port 80.
+const FIRST_PORT: u16 = 10000
+const LAST_PORT: u16 = 29999
+/// Where the server itself answers for the share of visitors whose application is not there, or has no pod.
+priv const WRONG: str = "127.0.0.1:9500"
+priv const EMPTY: str = "127.0.0.1:9503"
+
+/// A condition that holds or not, and why.
+@derive(std.Eq, std.Default)
+pub struct Said {
+    pub kind: str = ""
+    pub is_so: bool = false
+    pub reason: str = ""
+    pub message: str = ""
+}
+
+pub struct JudgedListener {
+    pub name: str
+    pub has_http: bool
+    pub routes: u64 = 0
+    pub said: Vec<Said> = []
+    port: u16
+    host: str
+    is_secure: bool
+    /// Whether routes that are attached get visitors.
+    is_served: bool
+    /// Whether it stands in nobody's way, so its hosts are its own.
+    is_accepted: bool
+    allowed: From
+    /// The name of the files with its certificate.
+    file: str = ""
+    offers: Vec<Offer> = []
+    sites: Vec<Site> = []
+}
+
+/// What is written for one host of a listener: a block for each path, and the offers that count there. Only for measuring.
+priv struct Site {
+    host: str
+    blocks: Vec<(str, bool)> = []
+    offers: Vec<u64> = []
+}
+
+pub struct JudgedGateway {
+    pub key: str
+    pub said: Vec<Said> = []
+    pub listeners: Vec<JudgedListener> = []
+    is_accepted: bool = true
+}
+
+/// What is said about a route, for each parent of it that is ours.
+pub struct JudgedRoute {
+    pub key: str
+    pub parents: Vec<(ParentRef, Vec<Said>)> = []
+}
+
+pub struct Judged {
+    pub gateways: Vec<JudgedGateway> = []
+    pub routes: Vec<JudgedRoute> = []
+}
+
+/// One way to match a rule, on a host.
+priv struct Offer {
+    host: str
+    path: str
+    is_exact: bool
+    has_method: bool
+    headers: u64
+    queries: u64
+    /// The conditions besides host and path.
+    when: str
+    does: Vec<str>
+}
+
+/// How well an offer fits, as one number: first the host counts, then an exact path, a longer path, a method, the headers and the queries.
+priv fn Offer.worth(one: Offer) -> u64 {
+    let (exact, method): (u64, u64) = (if one.is_exact { 1 } else { 0 }, if one.has_method { 1 } else { 0 })
+    let parts: [(u64, u64); 6] = [(rank(one.host), 2048), (exact, 2), (one.path.len(), 65536), (method, 2), (one.headers, 256), (one.queries, 256)]
+    let sum: u64 = 0
+    for part in parts { sum = sum * part.1 + std.num.min(part.0, part.1 - 1) }
+    sum
+}
+
+fn says(kind: str, is_so: bool, reason: str, message: str) -> Said { Said { kind: kind.clone(), is_so, reason: reason.clone(), message: message.clone() } }
+
+pub fn GatewayClass.is_ours(one: GatewayClass) -> bool { one.spec.controller == CONTROLLER }
+
+/// Whether a wish that is kept as its text says anything.
+fn is_there(raw: str) -> bool { raw != "" && raw != "null" && raw != "{}" && raw != "[]" && raw != "\"\"" }
+
+/// Whether a Gateway is one of ours. A class with parameters is not accepted, since there are none that would mean anything.
+pub fn Cluster.has_ours(cluster: Cluster, one: Gateway) -> bool {
+    cluster.classes.get_view("/${one.spec.class}") is .Some(class) && class.is_ours() && !is_there(class.spec.parameters)
+}
+
+/// The Gateways that are ours, the oldest first.
+fn Cluster.our_gateways(cluster: Cluster) -> Vec<str> {
+    let order: Vec<(str, str)> = []
+    for one in cluster.gateways.values_view() { if cluster.has_ours(one) { order.push((one.metadata.creation_timestamp.clone() ?? "", one.metadata.key())) } }
+    order.sort()
+    order.map({ one => one.1.clone() })
+}
+
+/// Whether a pattern covers a host. Other than in an Ingress, a star stands for one name or more.
+fn is_covered(pattern: str, host: str) -> bool {
+    pattern == "" || pattern == host || pattern.starts_with("*.") && host.ends_with(pattern[1..pattern.len()])
+}
+
+/// The hosts that two patterns have in common. None if there are none.
+fn common(one: str, other: str) -> Option<str> {
+    if is_covered(one, other) { .Some(other.clone()) } else if is_covered(other, one) { .Some(one.clone()) } else { .None }
+}
+
+/// A host without a star comes before one with a star, and then the longer one.
+priv fn rank(host: str) -> u64 { if host == "" { 0 } else if host.starts_with("*") { host.len() } else { 1000 + host.len() } }
+
+/// Whether objects of a kind in one namespace may name an object in another one.
+priv fn Cluster.lets(cluster: Cluster, kind: str, from: str, to_kind: str, to: str, name: str) -> bool {
+    if from == to { return true }
+    for grant in cluster.grants.values_view() {
+        if grant.metadata.space != to { continue }
+        let is_from = false
+        for one in grant.spec.from { if one.group == GROUP && one.kind == kind && one.space == from { is_from = true } }
+        if !is_from { continue }
+        for one in grant.spec.to { if one.group == "" && one.kind == to_kind && ((one.name ?? "") == "" || one.name == .Some(name.clone())) { return true } }
+    }
+    false
+}
+
+priv fn Selector.fits(wanted: Selector, labels: Map<str, str>) -> bool {
+    if wanted.labels is .Some(all) { for key in all.keys() { if labels.lookup(key) != all.lookup(key) { return false } } }
+    for one in wanted.demands ?? [] {
+        let known = labels.lookup(one.key)
+        let is_among = known is .Some(value) && (one.values ?? []).contains(value)
+        let is_so = match one.operator {
+            "In" => is_among
+            "NotIn" => !is_among
+            "Exists" => known.is_some()
+            "DoesNotExist" => known.is_none()
+            _ => false
+        }
+        if !is_so { return false }
+    }
+    true
+}
+
+/// Whether routes of a namespace may use a listener of a Gateway.
+priv fn Cluster.lets_in(cluster: Cluster, gateway: str, allowed: From, space: str) -> bool {
+    match allowed.from ?? "Same" {
+        "All" => true
+        "Same" => gateway == space
+        "Selector" => {
+            let .Some(selector) = allowed.selector else { return false }
+            let .Some(found) = cluster.namespaces.get_view("/$space") else { return false }
+            selector.fits(found.metadata.labels.clone() ?? Map.new())
+        }
+        _ => false
+    }
+}
+
+/// Judges every Gateway and every route, and adds the groups and files that they need.
+fn Maker.judge(mut m: Maker, cluster: Cluster) -> Judged {
+    let all = Judged {}
+    if !cluster.has_gateways { return all }
+    for key in cluster.our_gateways() {
+        if cluster.gateways.get_view(key) is .Some(gateway) { all.gateways.push(m.judge_gateway(cluster, gateway, key)) }
+    }
+    let order: Vec<(str, str)> = []
+    for one in cluster.http_routes.values_view() { order.push((one.metadata.creation_timestamp.clone() ?? "", one.metadata.key())) }
+    order.sort()
+    for one in order {
+        let .Some(route) = cluster.http_routes.get_view(one.1) else { continue }
+        let judged = m.judge_route(cluster, route, one.1, mut all.gateways)
+        // Of a route that has left us, what we said has to go.
+        if !judged.parents.is_empty() || route.has_word_of_ours() { all.routes.push(judged) }
+    }
+    all
+}
+
+pub fn HttpRoute.has_word_of_ours(route: HttpRoute) -> bool {
+    if route.status is .Some(status) { for one in status.parents ?? [] { if one.controller == CONTROLLER { return true } } }
+    false
+}
+
+priv fn Maker.judge_gateway(mut m: Maker, cluster: Cluster, gateway: Gateway, key: str) -> JudgedGateway {
+    let judged = JudgedGateway { key: key.clone() }
+    let listeners = gateway.spec.listeners.clone() ?? []
+    for one in listeners {
+        let host = (one.hostname ?? "").ascii_lower_str()
+        // Not understood, not served: nobody shall believe in a protection that is not there.
+        let trouble: (str, str) = ("", "")
+        let clash: (str, str) = ("", "")
+        let is_secure = one.protocol == "HTTPS"
+        if one.protocol != "HTTP" && !is_secure {
+            trouble = ("UnsupportedProtocol", "only HTTP and HTTPS are served")
+        } else if host != "" && !is_host(host) {
+            trouble = ("UnsupportedValue", "this is no host")
+        } else if is_secure && ((one.tls.clone() ?? ListenerTls {}).mode ?? "Terminate") != "Terminate" {
+            trouble = ("UnsupportedValue", "encrypted connections always end here")
+        } else if is_secure && ((one.tls.clone() ?? ListenerTls {}).certificates ?? []).len() > 1 {
+            trouble = ("UnsupportedValue", "a listener has only one certificate. Another host needs a listener of its own")
+        } else if is_there((one.tls.clone() ?? ListenerTls {}).options) {
+            trouble = ("UnsupportedValue", "options of \"tls\" are not supported")
+        } else if is_there(one.filters) {
+            trouble = ("UnsupportedValue", "filters of a listener are not supported")
+        }
+        for other in listeners {
+            if other.name == one.name || other.port != one.port { continue }
+            if other.protocol != one.protocol {
+                if other.protocol == "HTTP" || other.protocol == "HTTPS" { clash = ("ProtocolConflict", "the listener \"${other.name}\" has this port with another protocol") }
+            } else if (other.hostname ?? "").ascii_lower_str() == host { clash = ("HostnameConflict", "the listener \"${other.name}\" has the same port and host") }
+        }
+        if trouble.0 == "" { trouble = clash.clone() }
+        let has_http = trouble.0 != "UnsupportedProtocol"
+        let refs: (str, str) = ("", "")
+        let allowed = one.allowed.clone() ?? Allowed {}
+        if has_http && allowed.kinds is .Some(kinds) && !kinds.is_empty() {
+            has_http = false
+            for kind in kinds {
+                if kind.kind == "HTTPRoute" && (kind.group ?? GROUP) == GROUP { has_http = true } else { refs = ("InvalidRouteKinds", "only routes of the kind HTTPRoute are served, and not ${kind.kind}") }
+            }
+        }
+        let file = ""
+        if is_secure {
+            for certificate in (one.tls.clone() ?? ListenerTls {}).certificates ?? [] {
+                match (try m.certificate_of(cluster, gateway.metadata.space, certificate)) {
+                    .Ok(name) => { file = name }
+                    .Err(e) => { refs = (e.reason, e.why) }
+                }
+            }
+            if file == "" && refs.0 == "" { refs = ("InvalidCertificateRef", "it names no certificate") }
+        }
+        let is_accepted = trouble.0 == ""
+        let is_served = is_accepted && (!is_secure || file != "")
+        let said = [
+            if is_accepted { says("Accepted", true, "Accepted", "") } else { says("Accepted", false, trouble.0, trouble.1) }
+            if clash.0 == "" { says("Conflicted", false, "NoConflicts", "") } else { says("Conflicted", true, clash.0, clash.1) }
+            if refs.0 == "" { says("ResolvedRefs", true, "ResolvedRefs", "") } else { says("ResolvedRefs", false, refs.0, refs.1) }
+        ]
+        judged.listeners.push(JudgedListener { name: one.name.clone(), has_http, said: said.to_vec(), port: one.port, host, is_secure, is_served, is_accepted, allowed: allowed.namespaces.clone() ?? From {}, file })
+    }
+    let trouble: (str, str) = ("", "")
+    if is_there((gateway.spec.infrastructure.clone() ?? Infrastructure {}).parameters) {
+        trouble = ("InvalidParameters", "there are no parameters")
+    } else if is_there(gateway.spec.tls) {
+        trouble = ("Invalid", "\"tls\" of a whole Gateway is not supported")
+    } else if (gateway.spec.addresses ?? []).any({ one => one.value != "" || (one.kind ?? "IPAddress") != "IPAddress" || is_there(one.routability) }) {
+        trouble = ("UnsupportedAddress", "an address cannot be chosen")
+    } else if !judged.listeners.any({ one => one.is_accepted }) {
+        trouble = ("ListenersNotValid", "no listener can be served")
+    }
+    judged.is_accepted = trouble.0 == ""
+    // These would only add something, so the rest can be served without them.
+    let ignored = if is_there(gateway.spec.sets) && !gateway.spec.sets.contains("\"None\"") { "\"allowedListeners\" has no effect: ListenerSets are not supported" } else if (gateway.spec.scope ?? "None") != "None" { "\"defaultScope\" has no effect: a route has to name its Gateway" } else { "" }
+    let is_whole = !judged.listeners.any({ one => !one.is_accepted })
+    judged.said.push(if !judged.is_accepted { says("Accepted", false, trouble.0, trouble.1) } else if is_whole { says("Accepted", true, "Accepted", ignored) } else { says("Accepted", true, "ListenersNotValid", "some listeners cannot be served") })
+    judged
+}
+
+priv struct NoRef {
+    reason: str
+    why: str
+}
+
+priv fn Maker.certificate_of(mut m: Maker, cluster: Cluster, space: str, wanted: Ref) -> str fails { NoRef } {
+    if (wanted.group ?? "") != "" || (wanted.kind ?? "Secret") != "Secret" { fail NoRef { reason: "InvalidCertificateRef", why: "a certificate lies in a Secret" } }
+    let from = wanted.space ?? space
+    if !cluster.lets("Gateway", space, "Secret", from, wanted.name) { fail NoRef { reason: "RefNotPermitted", why: "no ReferenceGrant in the namespace \"$from\" allows it to use the Secret \"${wanted.name}\"" } }
+    m.pair(cluster, "$from/${wanted.name}") catch { NoPair { why } => { fail NoRef { reason: "InvalidCertificateRef", why: "there is no certificate \"$from/${wanted.name}\"$why" } } }
+}
+
+priv fn Maker.judge_route(mut m: Maker, cluster: Cluster, route: HttpRoute, key: str, mut gateways: Vec<JudgedGateway>) -> JudgedRoute {
+    let judged = JudgedRoute { key: key.clone() }
+    let is_made = false
+    let trouble = ""
+    let refs: (str, str) = ("", "")
+    let offers: Vec<Offer> = []
+    // The listeners that it comes to, with the hosts there.
+    let places: Vec<(u64, u64, Vec<str>)> = []
+    let answers: Vec<(ParentRef, (str, str))> = []
+    for parent in route.spec.parents ?? [] {
+        if (parent.group ?? GROUP) != GROUP || (parent.kind ?? "Gateway") != "Gateway" { continue }
+        let wanted = "${parent.space ?? route.metadata.space}/${parent.name}"
+        let at: Option<u64> = .None
+        for n in 0..gateways.len() { if gateways[n].key == wanted { at = .Some(n) } }
+        let .Some(at) = at else { continue }
+        if !is_made {
+            // The same for every parent, so it is made once, and only for routes of ours.
+            is_made = true
+            trouble = unsupported(route)
+            if trouble == "" { offers = m.offers(cluster, route, key, mut refs) }
+        }
+        let missing = ("NoMatchingParent", "the Gateway has no such listener")
+        for n in 0..gateways[at].listeners.len() {
+            let one = gateways[at].listeners[n].clone()
+            if parent.section is .Some(name) && name != one.name || parent.port is .Some(port) && port != one.port { continue }
+            if missing.0 == "NoMatchingParent" { missing = ("NotAllowedByListeners", "the listener does not let in routes of this kind from the namespace \"${route.metadata.space}\"") }
+            if !one.has_http || !cluster.lets_in(wanted.split("/")[0], one.allowed, route.metadata.space) { continue }
+            let hosts: Vec<str> = []
+            for name in route.spec.hostnames ?? [] {
+                let small = name.ascii_lower_str()
+                if is_host(small) && common(one.host, small) is .Some(host) && !hosts.contains(host) { hosts.push(host) }
+            }
+            if (route.spec.hostnames ?? []).is_empty() { hosts.push(one.host.clone()) }
+            if hosts.is_empty() {
+                if missing.0 != "" { missing = ("NoMatchingListenerHostname", "the listener and the route have no host in common") }
+                continue
+            }
+            missing = ("", "")
+            if !places.any({ each => each.0 == at && each.1 == n }) { places.push((at, n, hosts)) }
+        }
+        answers.push((parent.clone(), missing))
+    }
+    if trouble == "" && !places.is_empty() {
+        let space = route.metadata.space.clone()
+        let size: u64 = 0
+        let sites: Vec<Vec<Site>> = []
+        for place in places {
+            let with_it = gateways[place.0].listeners[place.1].sites.clone()
+            if size <= MOST_OF_ONE { size += gateways[place.0].listeners[place.1].grows(mut with_it, place.2, offers) }
+            sites.push(with_it)
+        }
+        let before = m.sizes.lookup(space) ?? 0
+        if before + size > MOST_OF_ONE {
+            trouble = "the routes of the namespace \"$space\" would make too much configuration with it"
+        } else if m.size + size > MOST_OF_ALL {
+            trouble = "all routes together would make too much configuration with it"
+        } else {
+            m.size += size
+            m.sizes.insert(space, before + size)
+            for n in 0..places.len() { gateways[places[n].0].listeners[places[n].1].attach(places[n].2, offers, sites[n]) }
+        }
+    }
+    for (parent, missing) in answers {
+        let accepted = if missing.0 != "" { says("Accepted", false, missing.0, missing.1) } else if trouble != "" { says("Accepted", false, "UnsupportedValue", trouble) } else { says("Accepted", true, "Accepted", "") }
+        judged.parents.push((parent.clone(), [accepted, if refs.0 == "" { says("ResolvedRefs", true, "ResolvedRefs", "") } else { says("ResolvedRefs", false, refs.0, refs.1) }].to_vec()))
+    }
+    judged
+}
+
+/// How much configuration the routes of one namespace may make, and all of them, in bytes. Without a limit, one could take the memory of all others.
+/// Who comes last is refused, so what is served stays. A server that starts with 4 MB of conditions needs 256 MB of memory for a moment, which is
+/// all that kubernetes/bloodgate.yaml gives it. An ordinary route makes less than 1 KB.
+priv const MOST_OF_ONE: u64 = 500_000
+priv const MOST_OF_ALL: u64 = 2_000_000
+
+priv fn Offer.size(one: Offer) -> u64 {
+    let size = one.when.len() + 40
+    for line in one.does { size += line.len() + 13 }
+    size
+}
+
+/// Whether an offer stands in the block of a path.
+priv fn Offer.is_in(one: Offer, block: (str, bool)) -> bool { if one.is_exact { block.1 && one.path == block.0 } else { covers_path(one.path, block.0) } }
+
+/// How much longer the text of a listener gets with these offers on these hosts. `sites` is what it has, and then what it will have.
+/// New offers have the numbers that `attach` gives them.
+priv fn JudgedListener.grows(one: JudgedListener, mut sites: Vec<Site>, hosts: [str], offers: [Offer]) -> u64 {
+    let size: u64 = 0
+    for host in hosts { if !sites.any({ site => site.host == host }) {
+        // What stands for more hosts counts here too.
+        let site = Site { host: host.clone() }
+        for n in 0..one.offers.len() { if is_covered(one.offers[n].host, host) { size += site.adds(one.offers[n], n, one.offers, []) } }
+        sites.push(site)
+        size += 300
+    } }
+    for site in mut sites { for h in 0..hosts.len() { if is_covered(hosts[h], site.host) {
+        for n in 0..offers.len() {
+            size += site.adds(offers[n], one.offers.len() + h * offers.len() + n, one.offers, offers)
+            if size > MOST_OF_ONE { return size }
+        }
+    } } }
+    size
+}
+
+/// Adds one offer to a site, and says how many bytes that makes. An offer with a number behind the old ones is one of the new ones, for some host.
+priv fn Site.adds(mut site: Site, offer: Offer, number: u64, old: [Offer], new: [Offer]) -> u64 {
+    let size: u64 = 0
+    let block = (offer.path.clone(), offer.is_exact)
+    // A prefix also has a block for its path alone.
+    let blocks: Vec<(str, bool)> = if offer.is_exact || offer.path == "" { [block].to_vec() } else { [block, (offer.path.clone(), true)].to_vec() }
+    for block in blocks {
+        if site.blocks.contains(block) { continue }
+        size += block.0.len() + 80
+        for each in site.offers {
+            let other = if each < old.len() { old[each].clone() } else { new[(each - old.len()) % new.len()].clone() }
+            if other.is_in(block) { size += other.size() }
+        }
+        site.blocks.push(block.clone())
+    }
+    let own = offer.size()
+    for block in site.blocks { if offer.is_in(block) { size += own } }
+    site.offers.push(number)
+    size
+}
+
+priv fn JudgedListener.attach(mut one: JudgedListener, hosts: [str], offers: [Offer], sites: Vec<Site>) {
+    one.routes += 1
+    one.sites = sites.clone()
+    let scheme = if one.is_secure { "https" } else { "http" }
+    for host in hosts { for offer in offers {
+        let mine = offer.clone()
+        mine.host = host.clone()
+        for line in mut mine.does { line = line.replace(OWN_SCHEME, scheme).replace(OWN_PORT, port_after(scheme, one.port)) }
+        one.offers.push(mine)
+    } }
+}
+
+/// Whether what stands under a prefix has this path too.
+priv fn covers_path(prefix: str, path: str) -> bool { prefix == path || path.starts_with(prefix) && path.byte(prefix.len()) == '/' }
+
+/// Stand for what only the listener knows. No text of a route can hold them, because "\0" is refused.
+priv const OWN_SCHEME: str = "\0scheme"
+priv const OWN_PORT: str = "\0port"
+
+priv fn port_after(scheme: str, port: u16) -> str { if scheme == "http" && port == 80 || scheme == "https" && port == 443 { "" } else { ":$port" } }
+
+/// What a route asks for and nobody here does. Leaving it out silently could open what is meant to be closed.
+priv fn unsupported(route: HttpRoute) -> str {
+    for rule in route.spec.rules ?? [] {
+        if is_there(rule.timeouts) { return "\"timeouts\" is not supported" }
+        if is_there(rule.retry) { return "\"retry\" is not supported" }
+        if is_there(rule.session) { return "\"sessionPersistence\" is not supported" }
+        for one in rule.backends ?? [] { if is_there(one.filters) { return "filters of a single backend are not supported" } }
+        for one in rule.matches ?? [] {
+            if one.path is .Some(path) {
+                let kind = path.kind ?? "PathPrefix"
+                if kind != "PathPrefix" && kind != "Exact" { return "a path of the type $kind is not supported" }
+                if !is_path(path.value ?? "/") { return "the path ${std.json.encode(path.value ?? "/")} cannot be served" }
+            }
+            for header in one.headers ?? [] {
+                if (header.kind ?? "Exact") != "Exact" { return "a header of the type ${header.kind ?? ""} is not supported" }
+                if !is_word(header.name) || !is_plain(header.value ?? "") { return "the header ${std.json.encode(header.name)} cannot be compared" }
+            }
+            for query in one.queries ?? [] {
+                if (query.kind ?? "Exact") != "Exact" { return "a query parameter of the type ${query.kind ?? ""} is not supported" }
+                // They are compared as they come, so nothing may be in them that comes in two ways.
+                if !is_word(query.name) || !is_word(query.value ?? "") { return "the query parameter ${std.json.encode(query.name)} cannot be compared" }
+            }
+            if one.method is .Some(method) && !is_word(method) { return "there is no such method" }
+        }
+        for filter in rule.filters ?? [] {
+            if filter.kind == "RequestHeaderModifier" && filter.headers is .Some(change) {
+                for one in change.set ?? [] { if !is_header(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be set" } }
+                for one in change.add ?? [] { if !is_header(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be added" } }
+                for one in change.remove ?? [] { if !is_header(one) { return "the header ${std.json.encode(one)} cannot be removed" } }
+            } else if filter.kind == "RequestRedirect" && filter.redirect is .Some(redirect) {
+                if is_there(redirect.path) { return "a redirect to another path is not supported" }
+                let scheme = redirect.scheme ?? "http"
+                if scheme != "http" && scheme != "https" { return "a redirect to the scheme ${std.json.encode(scheme)} is not supported" }
+                if redirect.hostname is .Some(host) && (!is_host(host.ascii_lower_str()) || host.starts_with("*")) { return "a redirect to the host ${std.json.encode(host)} is not supported" }
+                let status = redirect.status ?? 302
+                if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 { return "a redirect with the status $status is not supported" }
+            } else { return "a filter of the type ${filter.kind} is not supported" }
+        }
+    }
+    ""
+}
+
+/// Letters, digits, hyphens, underscores and dots.
+priv fn is_word(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' { return false } }
+    text != ""
+}
+
+/// A header that is changed. In the configuration, a sign before the name and two words mean something else.
+priv fn is_header(text: str) -> bool { is_word(text) && !text.starts_with("-") && text != "none" && text != "default" }
+
+priv fn is_plain(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if c < ' ' || c == 127 { return false } }
+    true
+}
+
+/// A text between quotation marks that means only itself.
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{")}\"" }
+
+/// Every way to match a rule of a route, with what is done then.
+priv fn Maker.offers(mut m: Maker, cluster: Cluster, route: HttpRoute, key: str, mut refs: (str, str)) -> Vec<Offer> {
+    let all: Vec<Offer> = []
+    let number: u64 = 0
+    for rule in route.spec.rules ?? [HttpRule {}] {
+        let does = m.lines_of(cluster, route, rule, "${key.replace("/", ".")}.rule-$number", mut refs)
+        number += 1
+        let matches = rule.matches.clone() ?? []
+        if matches.is_empty() { matches.push(HttpMatch {}) }
+        for one in matches {
+            let path = one.path.clone() ?? Match {}
+            let is_exact = path.kind == .Some("Exact")
+            let written = path.value ?? "/"
+            // "/foo" and "/foo/" are the same prefix.
+            if !is_exact && written.ends_with("/") { written = written[0..written.len() - 1].clone() }
+            let when: Vec<str> = []
+            if one.method is .Some(method) { when.push("{method} is $method") }
+            let seen: Vec<str> = []
+            for header in one.headers ?? [] {
+                let name = header.name.ascii_lower_str()
+                // Of two with the same name, only the first counts.
+                if seen.contains(name) { continue }
+                when.push("{header.$name} is ${quoted(header.value ?? "")}")
+                seen.push(name)
+            }
+            let names: Vec<str> = []
+            for query in one.queries ?? [] {
+                if names.contains(query.name) { continue }
+                when.push("{query.${query.name}} is ${quoted(query.value ?? "")}")
+                names.push(query.name.clone())
+            }
+            all.push(Offer { host: "", path: written, is_exact, has_method: one.method.is_some(), headers: seen.len(), queries: names.len(), when: std.text.join(when, " and "), does: does.clone() })
+        }
+    }
+    all
+}
+
+/// The lines that a rule does: changes of headers, and who answers.
+priv fn Maker.lines_of(mut m: Maker, cluster: Cluster, route: HttpRoute, rule: HttpRule, name: str, mut refs: (str, str)) -> Vec<str> {
+    let lines: Vec<str> = []
+    for filter in rule.filters ?? [] {
+        if filter.headers is .Some(change) {
+            for one in change.set ?? [] { lines.push("app-header ${one.name} ${quoted(one.value)}") }
+            for one in change.add ?? [] { lines.push("app-header +${one.name} ${quoted(one.value)}") }
+            for one in change.remove ?? [] { lines.push("app-header -$one") }
+        }
+        if filter.redirect is .Some(redirect) {
+            let scheme = redirect.scheme ?? OWN_SCHEME
+            let port = if redirect.port is .Some(port) { if redirect.scheme.is_some() { port_after(scheme, port) } else { ":$port" } } else if redirect.scheme.is_some() { "" } else { OWN_PORT }
+            return ["redirect ${redirect.status ?? 302} \"$scheme://${redirect.hostname ?? "{host}"}$port{uri}\""].to_vec()
+        }
+    }
+    // Each backend with its share, and the pods that have it.
+    let shares: Vec<(u64, Vec<str>)> = []
+    let only = ""
+    for one in rule.backends ?? [] {
+        let weight = one.weight ?? 1
+        let pods: Vec<str> = [WRONG].to_vec()
+        match (try m.backend(cluster, route.metadata.space, one)) {
+            .Ok(group) => {
+                pods = m.groups.lookup(group) ?? []
+                only = group
+                if pods.is_empty() { pods.push(EMPTY.clone()) }
+            }
+            .Err(e) => { if refs.0 == "" { refs = (e.reason, e.why) } }
+        }
+        if weight > 0 { shares.push((weight, pods)) }
+    }
+    if shares.is_empty() || shares.all({ one => one.1[0] == WRONG }) {
+        lines.push("respond 500")
+    } else if shares.all({ one => one.1[0] == WRONG || one.1[0] == EMPTY }) && shares.len() == 1 {
+        lines.push("respond 503")
+    } else if shares.len() == 1 && rule.backends is .Some(all) && all.len() == 1 {
+        lines.push("app $only")
+    } else {
+        for one in shares {
+            if one.1[0] == WRONG { m.has_wrong = true }
+            if one.1[0] == EMPTY { m.has_empty = true }
+        }
+        m.groups.insert(name.clone(), weighed(shares))
+        lines.push("app $name")
+    }
+    lines
+}
+
+/// The group with the pods of a service, or why there is none.
+priv fn Maker.backend(mut m: Maker, cluster: Cluster, space: str, wanted: Ref) -> str fails { NoRef } {
+    if (wanted.group ?? "") != "" || (wanted.kind ?? "Service") != "Service" { fail NoRef { reason: "InvalidKind", why: "only services can answer, and not ${wanted.kind ?? ""}" } }
+    let to = wanted.space ?? space
+    if !cluster.lets("HTTPRoute", space, "Service", to, wanted.name) { fail NoRef { reason: "RefNotPermitted", why: "no ReferenceGrant in the namespace \"$to\" allows it to use the service \"${wanted.name}\"" } }
+    let number = wanted.port ?? 0
+    if cluster.services.get_view("$to/${wanted.name}") is .Some(found) && found.spec is .Some(spec) {
+        for port in spec.ports ?? [] {
+            if port.port != number { continue }
+            let protocol = (port.app_protocol.clone() ?? "").ascii_lower_str().clone()
+            if protocol != "" && protocol != "http" && protocol != "tcp" && protocol != "ws" && protocol != "kubernetes.io/ws" { fail NoRef { reason: "UnsupportedProtocol", why: "applications are asked with HTTP/1.1, and not with $protocol" } }
+            return m.group(cluster, to, wanted.name, port)
+        }
+    }
+    fail NoRef { reason: "BackendNotFound", why: "there is no service \"$to/${wanted.name}\" with the port $number" }
+}
+
+/// Gives each pod so much that the shares of the services come out right, however many pods each has.
+fn weighed(shares: Vec<(u64, Vec<str>)>) -> Vec<str> {
+    let most: u64 = 1
+    let all: u64 = 1
+    for one in shares {
+        most = std.num.max(most, one.0)
+        // Past this, a share may be off by less than one in a thousand.
+        if all < 1_000_000 { all = all / divisor(all, one.1.len()) * one.1.len() }
+    }
+    all = std.num.min(all, std.num.max(4_000_000_000 / most, 1))
+    let names: Vec<str> = []
+    let sums: Vec<u64> = []
+    for one in shares { for pod in one.1 {
+        let part = std.num.max(one.0 * all / one.1.len(), 1)
+        let at = names.len()
+        for n in 0..names.len() { if names[n] == pod { at = n } }
+        if at == names.len() {
+            names.push(pod.clone())
+            sums.push(0)
+        }
+        sums[at] += part
+    } }
+    let shared: u64 = 0
+    for sum in sums { shared = divisor(sum, shared) }
+    let lines: Vec<str> = []
+    for n in 0..names.len() { lines.push(if sums[n] == shared { names[n].clone() } else { "${names[n]} weight ${std.num.min(sums[n] / shared, 4_000_000_000)}" }) }
+    lines
+}
+
+priv fn divisor(one: u64, other: u64) -> u64 {
+    let a = one
+    let b = other
+    while b != 0 {
+        let rest = a % b
+        a = b
+        b = rest
+    }
+    a
+}
+
+/// Writes the blocks of all Gateways whose ports the server knows.
+fn Maker.gateways_text(m: Maker, cluster: Cluster, judged: Judged) -> str {
+    let text = ""
+    if m.has_wrong { text.push("* {\n    listen $WRONG\n    /* respond 500\n}\n") }
+    if m.has_empty { text.push("* {\n    listen $EMPTY\n    /* respond 503\n}\n") }
+    for gateway in judged.gateways {
+        if !gateway.is_accepted { continue }
+        let doors = cluster.doors_of(m.options, gateway.key)
+        let ports: Vec<u16> = []
+        for one in gateway.listeners { if one.is_served && !ports.contains(one.port) { ports.push(one.port) } }
+        ports.sort()
+        for port in ports {
+            // Until there is a service, nobody can come.
+            let .Some(inner) = doors.lookup(port) else { continue }
+            let has_all = false
+            for one in gateway.listeners { if one.port == port && one.is_served {
+                if one.host == "" { has_all = true }
+                let hosts = [one.host.clone()].to_vec()
+                for offer in one.offers { if !hosts.contains(offer.host) { hosts.push(offer.host.clone()) } }
+                hosts.sort()
+                for host in hosts {
+                    // Each host belongs to the listener that names it best, whatever the others would have for it.
+                    let is_best = true
+                    for other in gateway.listeners { if other.port == port && other.is_accepted && is_covered(other.host, host) && rank(other.host) > rank(one.host) { is_best = false } }
+                    if is_best { m.write_site(one, host, inner, mut text) }
+                }
+            } }
+            if !has_all && gateway.listeners.any({ one => one.port == port && !one.is_secure }) { text.push("* {\n    listen $inner\n    /* respond 404\n}\n") }
+        }
+    }
+    text
+}
+
+priv fn Maker.write_site(m: Maker, listener: JudgedListener, host: str, inner: u16, mut text: str) {
+    text.push("${if host == "" { "*" } else { "\"$host\"" }} {\n    listen $inner${if listener.is_secure { " tls" } else { "" }}\n")
+    if listener.is_secure { text.push("    certificate ${m.options.folder}/${listener.file}.pem ${m.options.folder}/${listener.file}.key\n") }
+    let order: Vec<(u64, u64)> = []
+    for n in 0..listener.offers.len() {
+        let one = listener.offers[n].clone()
+        if !is_covered(one.host, host) { continue }
+        order.push((one.worth(), n))
+    }
+    // Between equals, the offers already have the right order.
+    order.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    if !order.is_empty() { text.push(SAYS_HTTPS) }
+    let done: Vec<str> = []
+    let has_rest = false
+    for one in order {
+        let path = listener.offers[one.1].path.clone()
+        let is_exact = listener.offers[one.1].is_exact
+        if !done.contains("=$path") && (is_exact || path != "") {
+            done.push("=$path")
+            text.push("    = \"$path\" {\n        separate\n")
+            listener.write_choices(order, path, true, mut text)
+            text.push("    }\n")
+        }
+        if !is_exact && !done.contains("$path*") {
+            done.push("$path*")
+            if path == "" { has_rest = true }
+            text.push(if path == "" { "    /* {\n        separate\n" } else { "    \"$path/*\" {\n        separate\n" })
+            listener.write_choices(order, path, false, mut text)
+            text.push("    }\n")
+        }
+    }
+    if !has_rest { text.push("    /* respond 404\n") }
+    text.push("}\n")
+}
+
+/// Everything that can answer for a path, the best first.
+priv fn JudgedListener.write_choices(one: JudgedListener, order: Vec<(u64, u64)>, path: str, is_exact: bool, mut text: str) {
+    let seen: Vec<str> = []
+    for each in order {
+        let offer = one.offers[each.1].clone()
+                if !offer.is_in((path.clone(), is_exact)) || seen.contains(offer.when) { continue }
+        let word = if seen.is_empty() { "        " } else { " else " }
+        if offer.when == "" && seen.is_empty() {
+            for line in offer.does { text.push("        $line\n") }
+            return
+        }
+        text.push(if offer.when == "" { "$word{\n" } else { "${word}if ${offer.when} {\n" })
+        for line in offer.does { text.push("            $line\n") }
+        text.push("        }")
+        if offer.when == "" {
+            text.push("\n")
+            return
+        }
+        seen.push(offer.when.clone())
+    }
+    text.push(" else {\n            respond 404\n        }\n")
+}

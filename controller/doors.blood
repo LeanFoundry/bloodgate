@@ -1,0 +1,181 @@
+/// The services of Gateways: each Gateway has one, so each has an address of its own.
+namespace controller
+
+/// Something to change in the cluster.
+@derive(std.Eq)
+pub struct Write {
+    /// What it is about, for a message if it does not work.
+    pub what: str
+    pub method: str
+    pub path: str
+    pub body: str
+    /// The version that was looked at. While it stays, there is no use in writing again.
+    pub version: str
+}
+
+/// The name of the service of a Gateway. Names of services are shorter than those of Gateways, so the end tells two apart.
+fn door_name(key: str) -> str {
+    let name = ""
+    for c in std.bytes.of_str(key.split("/")[1]) { if name.len() < 40 { name.push(std.text.from_scalar(if std.text.is_ascii_alnum(c) { c.to_u32() } else { 45 })) } }
+    let end = ""
+    for byte in std.crypto.sha256(std.bytes.of_str(key))[0..4] { end.push(std.text.fmt_hex_u64(byte.to_u64(), 2)) }
+    "gw-$name-$end"
+}
+
+/// The service of a Gateway, if we have made it.
+fn Cluster.door(cluster: Cluster, options: Options, key: str) -> Option<Service> {
+    let space = options.service.split("/")[0].clone()
+    let one = cluster.services.lookup("$space/${door_name(key)}")?
+    if one.metadata.annotations is .Some(notes) && notes.gateway == .Some(key.clone()) { .Some(one) } else { .None }
+}
+
+/// How the service of a Gateway is called in messages and among what is to be written.
+fn Options.door_what(options: Options, key: str) -> str { "the service ${options.service.split("/")[0]}/${door_name(key)} of the Gateway $key" }
+
+/// Whether a Gateway is gone or belongs to another controller. A mistake in it or in its class is no reason to give its address away.
+priv fn Cluster.has_left(cluster: Cluster, key: str) -> bool {
+    let .Some(gateway) = cluster.gateways.get_view(key) else { return true }
+    cluster.classes.get_view("/${gateway.spec.class}") is .Some(class) && !class.is_ours()
+}
+
+/// The ports on which the server listens, by the port of a service.
+fn Service.inner_ports(one: Service) -> Map<u16, u16> {
+    let ports: Map<u16, u16> = Map.new()
+    for port in (one.spec.clone() ?? ServiceSpec {}).ports ?? [] {
+        let read: Option<u64> = try std.num.parse_u64(port.target_port)
+        let inner = read ?? 0
+        if inner >= FIRST_PORT.to_u64() && inner <= LAST_PORT.to_u64() { ports.insert(port.port, inner.to_u16()) }
+    }
+    ports
+}
+
+/// The ports of a Gateway on which the server has to listen. A port that an older Gateway has too is left out until it is another one.
+fn Cluster.doors_of(cluster: Cluster, options: Options, key: str) -> Map<u16, u16> {
+    if options.service == "" { return Map.new() }
+    let taken: Vec<u16> = [options.http_port, options.https_port].to_vec()
+    for each in cluster.our_gateways() {
+        let ports = match cluster.door(options, each) { .Some(one) => one.inner_ports(), .None => Map.new() }
+        let mine: Map<u16, u16> = Map.new()
+        for port in ports.keys() { if ports.lookup(port) is .Some(inner) && !taken.contains(inner) { mine.insert(port, inner) } }
+        if each == key { return mine }
+        for port in mine.keys() { if mine.lookup(port) is .Some(inner) { taken.push(inner) } }
+    }
+    Map.new()
+}
+
+/// Where a Gateway is reached.
+fn Cluster.addresses(cluster: Cluster, options: Options, key: str) -> Vec<Address> {
+    if options.service == "" { return [] }
+    let all: Vec<Address> = []
+    let .Some(one) = cluster.door(options, key) else { return all }
+    let spec = one.spec.clone() ?? ServiceSpec {}
+    if spec.kind == "LoadBalancer" {
+        if one.status is .Some(status) && status.load_balancer is .Some(points) {
+            for point in points.ingress ?? [] { all.push(if point.ip != "" { Address { kind: .Some("IPAddress"), value: point.ip.clone() } } else { Address { kind: .Some("Hostname"), value: point.hostname.clone() } }) }
+        }
+    } else if spec.address != "" && spec.address != "None" { all.push(Address { kind: .Some("IPAddress"), value: spec.address.clone() }) }
+    all
+}
+
+@derive(std.Json, std.Default)
+priv struct Marks {
+    labels: Vec<HeaderOf> = []
+    annotations: Vec<HeaderOf> = []
+}
+
+/// What a Gateway wants to have on its service, in a fixed order, without what is ours to say.
+priv fn own_marks(wanted: Option<Map<str, str>>) -> Vec<HeaderOf> {
+    let all: Vec<HeaderOf> = []
+    let from = wanted.clone() ?? Map.new()
+    let names = from.keys()
+    names.sort()
+    for name in names { if !name.starts_with("leanfoundry.github.io/") { all.push(HeaderOf { name: name.clone(), value: from.lookup(name) ?? "" }) } }
+    all
+}
+
+/// The labels and annotations of a service. What the Gateway no longer wants is taken away.
+priv fn marks_text(wishes: Infrastructure, former: Marks, key: str, noted: str) -> str {
+    let (labels, notes): (Vec<str>, Vec<str>) = ([], [])
+    let wanted = Marks { labels: own_marks(wishes.labels), annotations: own_marks(wishes.annotations) }
+    for one in wanted.labels { labels.push("${std.json.encode(one.name)}:${std.json.encode(one.value)}") }
+    for one in wanted.annotations { notes.push("${std.json.encode(one.name)}:${std.json.encode(one.value)}") }
+    for one in former.labels { if !wanted.labels.any({ each => each.name == one.name }) { labels.push("${std.json.encode(one.name)}:null") } }
+    for one in former.annotations { if !wanted.annotations.any({ each => each.name == one.name }) { notes.push("${std.json.encode(one.name)}:null") } }
+    notes.push("\"leanfoundry.github.io/gateway\":${std.json.encode(key)}")
+    notes.push("\"leanfoundry.github.io/wanted\":${std.json.encode(noted)}")
+    "\"labels\":{${std.text.join(labels, ",")}},\"annotations\":{${std.text.join(notes, ",")}}"
+}
+
+/// The services that have to be made, changed or removed.
+fn doors(cluster: Cluster, options: Options, judged: Judged) -> Vec<Write> {
+    let all: Vec<Write> = []
+    if options.service == "" || !cluster.has_gateways { return all }
+    let .Some(like) = cluster.services.get_view(options.service) else { return all }
+    let pattern = like.spec.clone() ?? ServiceSpec {}
+    let space = options.service.split("/")[0].clone()
+    let home = "/api/v1/namespaces/$space/services"
+    let taken: Vec<u16> = [options.http_port, options.https_port].to_vec()
+    // Also those of a Gateway that is not served at the moment. Its visitors must not get what belongs to another one.
+    for one in cluster.services.values_view() { if one.metadata.space == space && one.metadata.annotations is .Some(notes) && notes.gateway.is_some() {
+        let ports = one.inner_ports()
+        for port in ports.keys() { taken.push(ports.lookup(port) ?? 0) }
+    } }
+    let known: Map<str, Map<u16, u16>> = Map.new()
+    for one in judged.gateways {
+        known.insert(one.key.clone(), cluster.doors_of(options, one.key))
+    }
+    let policy = if pattern.policy == "" { "" } else { ",\"externalTrafficPolicy\":${std.json.encode(pattern.policy)}" }
+    let kind = "\"type\":${std.json.encode(if pattern.kind == "" { "ClusterIP" } else { pattern.kind.clone() })}"
+    for one in judged.gateways {
+        let wanted: Vec<u16> = []
+        if one.is_accepted { for listener in one.listeners { if listener.is_accepted && !wanted.contains(listener.port) { wanted.push(listener.port) } } }
+        if wanted.is_empty() { continue }
+        wanted.sort()
+        let name = door_name(one.key)
+        let has = known.lookup(one.key) ?? Map.new()
+        let ports: Vec<str> = []
+        let next = FIRST_PORT
+        for port in wanted {
+            let inner = has.lookup(port) ?? 0
+            if inner == 0 {
+                while next <= LAST_PORT && taken.contains(next) { next += 1 }
+                if next > LAST_PORT { continue }
+                inner = next
+                taken.push(inner)
+            }
+            ports.push("{\"name\":\"port-$port\",\"port\":$port,\"targetPort\":$inner,\"protocol\":\"TCP\"}")
+        }
+        let old = cluster.door(options, one.key)
+        let what = options.door_what(one.key)
+        // In a change, what is not named stays, so what is gone has to be named.
+        let selector: Vec<str> = []
+        let (is_from, was_from) = (pattern.selector.clone() ?? Map.new(), ((old.clone() ?? Service {}).spec ?? ServiceSpec {}).selector ?? Map.new())
+        for label in is_from.keys() { selector.push("${std.json.encode(label)}:${std.json.encode(is_from.lookup(label) ?? "")}") }
+        for label in was_from.keys() { if !is_from.contains(label) { selector.push("${std.json.encode(label)}:null") } }
+        selector.sort()
+        let gone = if policy == "" && ((old.clone() ?? Service {}).spec ?? ServiceSpec {}).policy != "" { ",\"externalTrafficPolicy\":null" } else { "" }
+        let spec = "{$kind,\"selector\":{${std.text.join(selector, ",")}}$policy$gone,\"ports\":[${std.text.join(ports, ",")}]}"
+        let wishes = (cluster.gateways.lookup(one.key) ?? Gateway {}).spec.infrastructure ?? Infrastructure {}
+        let noted = std.json.encode(Marks { labels: own_marks(wishes.labels), annotations: own_marks(wishes.annotations) })
+        if old is .Some(old) {
+            let before_noted = (old.metadata.annotations.clone() ?? Notes {}).wanted ?? ""
+            let former: Marks = std.json.decode<Marks>(before_noted) ?? Marks {}
+            let is_same = has.len() == wanted.len() && ((old.spec.clone() ?? ServiceSpec {}).ports ?? []).len() == wanted.len()
+            for port in wanted { if !has.contains(port) { is_same = false } }
+            let before = old.spec.clone() ?? ServiceSpec {}
+            if before.kind != pattern.kind || before.selector != pattern.selector || before.policy != pattern.policy { is_same = false }
+            if before_noted != noted { is_same = false }
+            if !is_same { all.push(Write { what, method: "PATCH", path: "$home/$name", body: "{\"metadata\":{\"resourceVersion\":${std.json.encode(old.metadata.resource_version)},${marks_text(wishes, former, one.key, noted)}},\"spec\":$spec}", version: old.metadata.resource_version.clone() }) }
+        } else if !cluster.services.contains("$space/$name") {
+            all.push(Write { what, method: "POST", path: "$home", body: "{\"apiVersion\":\"v1\",\"kind\":\"Service\",\"metadata\":{\"name\":\"$name\",\"namespace\":\"$space\",${marks_text(wishes, Marks {}, one.key, noted)}},\"spec\":$spec}", version: one.key.clone() })
+        }
+    }
+    // What was made for a Gateway goes with it.
+    for one in cluster.services.values_view() {
+        if one.metadata.space != space { continue }
+        if one.metadata.annotations is .Some(notes) && notes.gateway is .Some(key) && door_name(key) == one.metadata.name && cluster.has_left(key) {
+            all.push(Write { what: options.door_what(key), method: "DELETE", path: "$home/${one.metadata.name}", body: "", version: one.metadata.resource_version.clone() })
+        }
+    }
+    all
+}

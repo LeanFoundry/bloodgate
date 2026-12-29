@@ -1,0 +1,270 @@
+/// The objects of the Gateway API, with the fields that matter here.
+/// A field that only has to be noticed is kept as its text, which is empty if it is not there.
+namespace controller
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Condition {
+    @std.Json(rename: "type") pub kind: str = ""
+    pub status: str = ""
+    @std.Json(rename: "observedGeneration") pub generation: i64 = 0
+    @std.Json(rename: "lastTransitionTime") pub since: str = ""
+    pub reason: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Name { pub name: str = "" }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ClassSpec {
+    @std.Json(rename: "controllerName") pub controller: str = ""
+    @std.Json(rename: "parametersRef", raw) pub parameters: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ClassStatus {
+    @std.Json(rename: "supportedFeatures") pub features: Option<Vec<Name>> = .None
+    pub conditions: Option<Vec<Condition>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct GatewayClass {
+    pub metadata: Meta = Meta {}
+    pub spec: ClassSpec = ClassSpec {}
+    pub status: Option<ClassStatus> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct KindOf {
+    pub group: Option<str> = .None
+    pub kind: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Demand {
+    pub key: str = ""
+    pub operator: str = ""
+    pub values: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Selector {
+    @std.Json(rename: "matchLabels") pub labels: Option<Map<str, str>> = .None
+    @std.Json(rename: "matchExpressions") pub demands: Option<Vec<Demand>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct From {
+    pub from: Option<str> = .None
+    pub selector: Option<Selector> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Allowed {
+    pub namespaces: Option<From> = .None
+    pub kinds: Option<Vec<KindOf>> = .None
+}
+
+/// A certificate, or a service that answers.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Ref {
+    pub group: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub name: str = ""
+    @std.Json(rename: "namespace") pub space: Option<str> = .None
+    pub port: Option<u16> = .None
+    pub weight: Option<u64> = .None
+    @std.Json(raw) pub filters: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ListenerTls {
+    pub mode: Option<str> = .None
+    @std.Json(rename: "certificateRefs") pub certificates: Option<Vec<Ref>> = .None
+    @std.Json(raw) pub options: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Listener {
+    pub name: str = ""
+    pub hostname: Option<str> = .None
+    pub port: u16 = 0
+    pub protocol: str = ""
+    pub tls: Option<ListenerTls> = .None
+    @std.Json(rename: "allowedRoutes") pub allowed: Option<Allowed> = .None
+    @std.Json(raw) pub filters: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Address {
+    @std.Json(rename: "type") pub kind: Option<str> = .None
+    pub value: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct AddressWish {
+    @std.Json(rename: "type") pub kind: Option<str> = .None
+    pub value: str = ""
+    @std.Json(raw) pub routability: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Infrastructure {
+    pub labels: Option<Map<str, str>> = .None
+    pub annotations: Option<Map<str, str>> = .None
+    @std.Json(rename: "parametersRef", raw) pub parameters: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct GatewaySpec {
+    @std.Json(rename: "gatewayClassName") pub class: str = ""
+    pub listeners: Option<Vec<Listener>> = .None
+    pub addresses: Option<Vec<AddressWish>> = .None
+    pub infrastructure: Option<Infrastructure> = .None
+    @std.Json(rename: "allowedListeners", raw) pub sets: str = ""
+    @std.Json(rename: "defaultScope") pub scope: Option<str> = .None
+    @std.Json(raw) pub tls: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ListenerStatus {
+    pub name: str = ""
+    @std.Json(rename: "supportedKinds") pub kinds: Vec<KindOf> = []
+    @std.Json(rename: "attachedRoutes") pub routes: u64 = 0
+    pub conditions: Vec<Condition> = []
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct GatewayStatus {
+    pub addresses: Option<Vec<Address>> = .None
+    pub conditions: Option<Vec<Condition>> = .None
+    pub listeners: Option<Vec<ListenerStatus>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Gateway {
+    pub metadata: Meta = Meta {}
+    pub spec: GatewaySpec = GatewaySpec {}
+    pub status: Option<GatewayStatus> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ParentRef {
+    @std.Json(omit_empty) pub group: Option<str> = .None
+    @std.Json(omit_empty) pub kind: Option<str> = .None
+    @std.Json(rename: "namespace", omit_empty) pub space: Option<str> = .None
+    pub name: str = ""
+    @std.Json(rename: "sectionName", omit_empty) pub section: Option<str> = .None
+    @std.Json(omit_empty) pub port: Option<u16> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Match {
+    @std.Json(rename: "type") pub kind: Option<str> = .None
+    pub name: str = ""
+    pub value: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct HttpMatch {
+    pub path: Option<Match> = .None
+    pub headers: Option<Vec<Match>> = .None
+    @std.Json(rename: "queryParams") pub queries: Option<Vec<Match>> = .None
+    pub method: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct HeaderOf {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct HeaderChange {
+    pub set: Option<Vec<HeaderOf>> = .None
+    pub add: Option<Vec<HeaderOf>> = .None
+    pub remove: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Redirect {
+    pub scheme: Option<str> = .None
+    pub hostname: Option<str> = .None
+    pub port: Option<u16> = .None
+    @std.Json(rename: "statusCode") pub status: Option<u16> = .None
+    @std.Json(raw) pub path: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Filter {
+    @std.Json(rename: "type") pub kind: str = ""
+    @std.Json(rename: "requestHeaderModifier") pub headers: Option<HeaderChange> = .None
+    @std.Json(rename: "requestRedirect") pub redirect: Option<Redirect> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct HttpRule {
+    pub matches: Option<Vec<HttpMatch>> = .None
+    pub filters: Option<Vec<Filter>> = .None
+    @std.Json(rename: "backendRefs") pub backends: Option<Vec<Ref>> = .None
+    @std.Json(raw) pub timeouts: str = ""
+    @std.Json(raw) pub retry: str = ""
+    @std.Json(rename: "sessionPersistence", raw) pub session: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct RouteSpec {
+    @std.Json(rename: "parentRefs") pub parents: Option<Vec<ParentRef>> = .None
+    pub hostnames: Option<Vec<str>> = .None
+    pub rules: Option<Vec<HttpRule>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct RouteParent {
+    @std.Json(rename: "parentRef") pub parent: ParentRef = ParentRef {}
+    @std.Json(rename: "controllerName") pub controller: str = ""
+    @std.Json(omit_empty) pub conditions: Option<Vec<Condition>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct RouteStatus { pub parents: Option<Vec<RouteParent>> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct HttpRoute {
+    pub metadata: Meta = Meta {}
+    pub spec: RouteSpec = RouteSpec {}
+    pub status: Option<RouteStatus> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct GrantRef {
+    pub group: str = ""
+    pub kind: str = ""
+    @std.Json(rename: "namespace") pub space: str = ""
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct GrantSpec {
+    pub from: Vec<GrantRef> = []
+    pub to: Vec<GrantRef> = []
+}
+
+/// Lets objects of other namespaces name some of this one.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Grant {
+    pub metadata: Meta = Meta {}
+    pub spec: GrantSpec = GrantSpec {}
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct NamespaceMeta {
+    pub name: str = ""
+    @std.Json(rename: "resourceVersion") pub resource_version: str = ""
+    pub labels: Option<Map<str, str>> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Namespace { pub metadata: NamespaceMeta = NamespaceMeta {} }
+
+fn NamespaceMeta.meta(one: NamespaceMeta) -> Meta { Meta { name: one.name.clone(), resource_version: one.resource_version.clone() } }

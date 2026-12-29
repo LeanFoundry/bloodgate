@@ -1,0 +1,5 @@
+# For Gateways with `gatewayClassName: bloodgate`. The cluster needs the Gateway API first: https://gateway-api.sigs.k8s.io/guides/
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: bloodgate}
+spec: {controllerName: leanfoundry.github.io/bloodgate}

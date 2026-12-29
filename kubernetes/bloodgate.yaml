@@ -1,10 +1,13 @@
-# bloodgate as the ingress controller of a whole cluster, for Ingresses with `ingressClassName: bloodgate`.
+# bloodgate as the ingress controller of a whole cluster, for Ingresses with `ingressClassName: bloodgate`,
+# and for the Gateways of the class in gateway-class.yaml, if the cluster has the Gateway API.
 # Two containers share a folder in memory: `ingress` follows the cluster and writes routes.conf, `server` answers visitors.
 # Only the first one has a token for the API server.
 # "image: bloodgate" stands for the image from kubernetes/Dockerfile, under the name it has in your registry.
 #
-# Not there yet: annotations, services of the type ExternalName, applications with HTTPS or gRPC, sending visitors from HTTP
-# to HTTPS, and the Gateway API. A path with the type Prefix ends at a slash: /pre is not for /prefix, unlike with Traefik.
+# Not there yet: annotations, services of the type ExternalName, applications with HTTPS or gRPC, and sending visitors from HTTP
+# to HTTPS with an Ingress. Of the Gateway API, HTTPRoutes are served without mirrors, rewrites, timeouts and other optional
+# parts: a route that asks for one is not accepted, and its status says why. A path with the type Prefix ends at a slash: /pre is not for /prefix, unlike with Traefik.
+# The HTTPRoutes of one namespace may make 500 KB of configuration, and all together 2 MB. A route beyond that is not accepted.
 # A worker from before a change stays until its last WebSocket has ended.
 apiVersion: v1
 kind: Namespace
@@ -29,11 +32,28 @@ rules:
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
   # Of the Secrets, it asks only for those of the type kubernetes.io/tls. A role cannot say that.
   - {apiGroups: [""], resources: [services, secrets], verbs: [list, watch]}
+  # For the Gateway API. Without these three, only Ingresses are served.
+  - {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses, gateways, httproutes, referencegrants], verbs: [list, watch]}
+  - {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses/status, gateways/status, httproutes/status], verbs: [patch]}
+  - {apiGroups: [""], resources: [namespaces], verbs: [list, watch]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata: {name: bloodgate}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: bloodgate}
+subjects: [{kind: ServiceAccount, name: bloodgate, namespace: bloodgate}]
+---
+# Each Gateway gets a service of its own in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: bloodgate, namespace: bloodgate}
+rules:
+  - {apiGroups: [""], resources: [services], verbs: [create, patch, delete]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: bloodgate, namespace: bloodgate}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: bloodgate}
 subjects: [{kind: ServiceAccount, name: bloodgate, namespace: bloodgate}]
 ---
 apiVersion: v1

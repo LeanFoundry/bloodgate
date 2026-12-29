@@ -1,0 +1,106 @@
+/// What is said about the objects of the Gateway API, in their status.
+namespace controller
+
+/// What this program does, as the conformance tests of the Gateway API call it. In the order of the alphabet, as it has to be.
+priv const FEATURES: [str; 15] = ["Gateway", "GatewayHTTPListenerIsolation", "GatewayPort8080", "HTTPRoute", "HTTPRoute303RedirectStatusCode", "HTTPRoute307RedirectStatusCode", "HTTPRoute308RedirectStatusCode", "HTTPRouteBackendProtocolWebSocket", "HTTPRouteMethodMatching", "HTTPRouteNamedRouteRule", "HTTPRouteParentRefPort", "HTTPRoutePortRedirect", "HTTPRouteQueryParamMatching", "HTTPRouteSchemeRedirect", "ReferenceGrant"]
+
+/// Takes over what is to be said. Conditions of others stay, and the time of one that says the same as before.
+priv fn merged(before: Option<Vec<Condition>>, said: Vec<Said>, generation: i64, now: str) -> Vec<Condition> {
+    let all = before.clone() ?? []
+    for one in said {
+        let status = if one.is_so { "True" } else { "False" }
+        let new = Condition { kind: one.kind.clone(), status, generation, since: now.clone(), reason: one.reason.clone(), message: one.message.clone() }
+        let is_known = false
+        for old in mut all {
+            if old.kind != one.kind { continue }
+            is_known = true
+            if old.status == new.status { new.since = old.since.clone() }
+            old = new.clone()
+        }
+        if !is_known { all.push(new) }
+    }
+    all
+}
+
+@derive(std.Json)
+priv struct Seen { @std.Json(rename: "resourceVersion") version: str }
+
+@derive(std.Json)
+priv struct StatusPatch<T> {
+    metadata: Seen
+    status: T
+}
+
+priv fn status_of<T: std.Json + Clone>(kind: str, plural: str, meta: Meta, status: T) -> Write {
+    let home = if meta.space == "" { "" } else { "namespaces/${meta.space}/" }
+    let name = if meta.space == "" { meta.name.clone() } else { meta.key() }
+    Write { what: "the status of the $kind $name", method: "PATCH", path: "/apis/$GROUP/v1/$home$plural/${meta.name}/status", body: std.json.encode(StatusPatch<T> { metadata: Seen { version: meta.resource_version.clone() }, status: status.clone() }), version: meta.resource_version.clone() }
+}
+
+/// Every status that does not say yet what it should. `trouble` is why the server does not work by this configuration, or empty if it does.
+fn statuses(cluster: Cluster, options: Options, judged: Judged, trouble: str, now: str) -> Vec<Write> {
+    let all: Vec<Write> = []
+    for class in cluster.classes.values_view() {
+        if !class.is_ours() { continue }
+        let said = if is_there(class.spec.parameters) { says("Accepted", false, "InvalidParameters", "there are no parameters") } else { says("Accepted", true, "Accepted", "") }
+        let old = class.status.clone() ?? ClassStatus {}
+        let features: Vec<Name> = []
+        for name in FEATURES { features.push(Name { name: name.clone() }) }
+        let new = ClassStatus { features: .Some(features), conditions: .Some(merged(old.conditions, [said].to_vec(), class.metadata.generation, now)) }
+        if new != old { all.push(status_of("GatewayClass", "gatewayclasses", class.metadata, new)) }
+    }
+    for one in judged.gateways {
+        let .Some(gateway) = cluster.gateways.get_view(one.key) else { continue }
+        let new = one.status(cluster, options, gateway, trouble, now)
+        if gateway.status != .Some(new.clone()) { all.push(status_of("Gateway", "gateways", gateway.metadata, new)) }
+    }
+    for one in judged.routes {
+        let .Some(route) = cluster.http_routes.get_view(one.key) else { continue }
+        let old = (route.status.clone() ?? RouteStatus {}).parents ?? []
+        // Each entry keeps its place. Otherwise two controllers could change the order back and forth for ever.
+        let new = old.filter({ each => each.controller != CONTROLLER || one.parents.any({ parent => parent.0 == each.parent }) })
+        for parent in one.parents {
+            let before: Option<Vec<Condition>> = .None
+            let at = new.len()
+            for n in 0..new.len() { if new[n].controller == CONTROLLER && new[n].parent == parent.0 { at = n } }
+            if at < new.len() { before = new[at].conditions.clone() } else { new.push(RouteParent {}) }
+            new[at] = RouteParent { parent: parent.0.clone(), controller: CONTROLLER.clone(), conditions: .Some(merged(before, parent.1, route.metadata.generation, now)) }
+        }
+        if new != old { all.push(status_of("HTTPRoute", "httproutes", route.metadata, RouteStatus { parents: .Some(new) })) }
+    }
+    all
+}
+
+priv fn JudgedGateway.status(one: JudgedGateway, cluster: Cluster, options: Options, gateway: Gateway, trouble: str, now: str) -> GatewayStatus {
+    let addresses = cluster.addresses(options, one.key)
+    let doors = cluster.doors_of(options, one.key)
+    // What was ready stays ready while the server takes over something else, also for another pod that is not as far yet.
+    let was_ready = gateway.status is .Some(status) && (status.conditions ?? []).any({ each => each.kind == "Programmed" && each.status == "True" && each.generation == gateway.metadata.generation })
+    let why = if options.service == "" {
+        ("Pending", "without --publish-service there is no address for a Gateway")
+    } else if cluster.services.get_view(options.service).is_none() {
+        ("Pending", "there is no service \"${options.service}\"")
+    } else if trouble != "" && !was_ready {
+        ("Pending", trouble.clone())
+    } else if cluster.unwritten.lookup(options.door_what(one.key)) is .Some(refusal) {
+        ("Pending", "its service cannot be written: $refusal")
+    } else if addresses.is_empty() {
+        ("AddressNotAssigned", "its service has no address yet")
+    } else { ("", "") }
+    let old = gateway.status.clone() ?? GatewayStatus {}
+    let listeners: Vec<ListenerStatus> = []
+    let is_any = false
+    for each in one.listeners {
+        let said = each.said.clone()
+        let is_open = one.is_accepted && each.is_served
+        if is_open { is_any = true }
+        said.push(if !is_open { says("Programmed", false, "Invalid", "it is not served") } else if why.0 != "" { says("Programmed", false, "Pending", why.1) } else if !doors.contains(each.port) { says("Programmed", false, "Pending", "its service has no such port yet") } else { says("Programmed", true, "Programmed", "") })
+        let before: Option<Vec<Condition>> = .None
+        for known in old.listeners ?? [] { if known.name == each.name { before = .Some(known.conditions.clone()) } }
+        let kinds: Vec<KindOf> = if each.has_http { [KindOf { group: .Some(GROUP.clone()), kind: "HTTPRoute" }].to_vec() } else { [] }
+        listeners.push(ListenerStatus { name: each.name.clone(), kinds, routes: each.routes, conditions: merged(before, said, gateway.metadata.generation, now) })
+    }
+    let said = one.said.clone()
+    said.push(if !is_any { says("Programmed", false, "Invalid", "no listener is served") } else if why.0 != "" { says("Programmed", false, why.0, why.1) } else { says("Programmed", true, "Programmed", "") })
+    GatewayStatus { addresses: .Some(addresses), conditions: .Some(merged(old.conditions, said, gateway.metadata.generation, now)), listeners: .Some(listeners) }
+}
