@@ -538,6 +538,8 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
         w.jobs[j].tries += 1
     }
     w.jobs[j].asked = w.now.steady
+    w.jobs[j].visit.reply.is_reached = false
+    w.jobs[j].visit.reply.connected = 0
     let member = w.jobs[j].member
     while !w.jobs[j].is_again && !w.ups_of.parties[party].members[member].idle.is_empty() {
         let u = w.pick_idle(j)
@@ -553,6 +555,7 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
         w.ups[u].job = j
         w.ups[u].stage = .Busy
         w.jobs[j].up = u
+        w.jobs[j].visit.reply.is_reached = true
         w.send_request(u, mut s)
         return
     }
@@ -715,6 +718,7 @@ priv fn Worker.shake(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net,
 priv fn Worker.is_ready(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let j = w.ups[u].job
     w.ups[u].stage = .Busy
+    w.jobs[j].visit.reply.is_reached = true
     w.jobs[j].visit.reply.connected = w.now.steady - w.jobs[j].asked
     w.send_request(u, mut s)
 }

@@ -47,6 +47,8 @@ struct Slot {
 struct Reply {
     address: str = ""
     status: u16 = 0
+    /// Whether the way to it was open, also if it has not answered then.
+    is_reached: bool = false
     connected: u64 = 0
     head: u64 = 0
     whole: u64 = 0

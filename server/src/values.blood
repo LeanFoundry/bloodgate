@@ -490,7 +490,7 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .AppAddress => { out.push_str(visit.reply.address) }
         .AppStatus => { if visit.reply.status > 0 { out.push_u64(visit.reply.status.to_u64()) } }
         .AppSeconds => { if visit.reply.status > 0 { push_seconds(visit.reply.whole, mut out) } }
-        .AppConnect => { if visit.reply.status > 0 { push_seconds(visit.reply.connected, mut out) } }
+        .AppConnect => { if visit.reply.is_reached { push_seconds(visit.reply.connected, mut out) } }
         .AppHead => { if visit.reply.status > 0 { push_seconds(visit.reply.head, mut out) } }
         .AppSize => { if visit.reply.status > 0 { out.push_u64(visit.reply.size) } }
         .TlsQuantum => { out.push_str("no") }

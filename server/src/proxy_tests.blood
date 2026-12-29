@@ -118,7 +118,7 @@ test "an application answers visitors through the server" {
         std.sys.Fs.make_dir_all(place)?
         defer { std.sys.Fs.remove_tree(place) ?? () }
         let door = "$place/door"
-        let lines = " errors 502 504 /error.html\n errors-from-app off\n timeout answer 500ms\n app unix:$place/app\n /error.html respond 200 \"own page\"\n /two/* app unix:$place/none, unix:$place/app\n /none/* app unix:$place/none\n /count/* app few\n /small/* {\n upload 10\n app unix:$place/app/\n }\n"
+        let lines = " errors 502 504 /error.html\n errors-from-app off\n timeout answer 500ms\n app unix:$place/app\n /error.html respond 200 \"own page\"\n /two/* app unix:$place/none, unix:$place/app\n /none/* app unix:$place/none\n /count/* app few\n /small/* {\n upload 10\n app unix:$place/app/\n }\n @told respond 200 \"[{app.connect}]\"\n = /told/late {\n rewrite ^ /late stop\n errors 504 @told\n }\n = /told/none {\n app unix:$place/none\n errors 502 @told\n }\n"
         std.sys.write_text("$place/a.conf", "workers 1\ngroup few { unix:$place/app; keep 1 60s }\nhttp://a.test {\n listen unix:$door\n log requests \"{status} {uri}\"\n$lines}\n")?
         let app = sys.Linux.fork()?
         if app == 0 {
@@ -170,6 +170,11 @@ test "an application answers visitors through the server" {
         for (path, status) in [("/bad", "502"), ("/nothing", "502"), ("/none/x", "502"), ("/late", "504")] {
             let got = talk(door, get(path))
             expect(got.starts_with("HTTP/1.1 $status ") && got.ends_with("own page"), "$path: $got")?
+        }
+        // Whether an application was there at all is known afterwards.
+        for (path, time) in [("/told/late", "[0."), ("/told/none", "[]")] {
+            let got = body_of(talk(door, get(path)))
+            expect(got.starts_with(time), "$path: $got")?
         }
         // Nobody may take half an answer for a whole one.
         expect(talk(door, get("/cut")).ends_with("half"), "a cut answer")?
