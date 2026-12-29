@@ -159,7 +159,7 @@ fn served(args: [str], folder: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Does what the words after the name of the program say. The folder is where the program was started.
-fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine } {
     if args.is_empty() { return Answered { code: 2, err: HELP } }
     let answered = carry_out(args, folder)
     if command_of(args[0]).is_some() && is_there(args[0], folder) {
@@ -168,7 +168,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
     answered
 }
 
-priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine } {
     let options = config.Options {}
     let (args, file) = without_file(given)
     if args.is_empty() || (file ?? "-") == "" { return misused("-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf") }
@@ -231,6 +231,14 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
         "check" => {
             let path = whole(name ?? USUAL_PATH, folder)
             let checked = config.check(path, options)
+            if checked.is_fine() && checked.config.clone() is .Some(model) {
+                try_start(model, checked.sources, path) catch { Unfit { why, at } => {
+                    // The report names the place itself.
+                    let place = "${checked.sources.place(at)}: "
+                    let text = if why.starts_with(place) { why[place.len()..why.len()].clone() } else { why.clone() }
+                    checked.problems.push(config.Problem { at, text, fix: .Nothing })
+                } }
+            }
             let code: u8 = if checked.is_fine() { 0 } else { 1 }
             if is_json { return Answered { code, out: "${checked.json()}\n" } }
             let text = checked.report(path, is_all)

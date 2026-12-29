@@ -72,7 +72,11 @@ struct Keeper {
 fn Keeper.new(path: str, folder: str, program: str) -> Keeper { Keeper { path: path.clone(), folder: folder.clone(), program: program.clone(), passage: (-1, -1) } }
 
 /// Why the server does not start, or does not change.
-struct Unfit { why: str }
+struct Unfit {
+    why: str
+    /// The line that is to blame, if one is.
+    at: config.At = config.At {}
+}
 
 /// A configuration that nothing is wrong with, and what it needs.
 struct Coming {
@@ -110,13 +114,36 @@ priv fn read_configuration(path: str) -> (config.Config, config.Sources) needs {
     let checked = config.check(path, config.Options {})
     if !checked.is_fine() { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
     let .Some(model) = checked.config.clone() else { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
-    let absent = missing(model)
-    if !absent.is_empty() {
-        let text = "${config.Options {}.product} cannot do this yet, so it does not start with $path:"
-        for one in absent { text = "$text\n  $one" }
-        fail Unfit { why: text }
-    }
+    refuse_missing(model, path)?
     (model, checked.sources.clone())
+}
+
+priv fn refuse_missing(model: config.Config, path: str) fails { Unfit } {
+    let absent = missing(model)
+    if absent.is_empty() { return }
+    let text = "${config.Options {}.product} cannot do this yet, so it does not start with $path:"
+    for one in absent { text = "$text\n  $one" }
+    fail Unfit { why: text }
+}
+
+/// Fails where a start would, as far as somebody can tell who opens no door: also with files of certificates.
+fn try_start(model: config.Config, sources: config.Sources, path: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env, tls.Engine } fails { Unfit } {
+    refuse_missing(model, path)?
+    // A server works in the folder of its configuration, and whoever only checks it may be anywhere.
+    let own = model.clone()
+    let folder = folder_for(path)
+    for site in mut own.sites {
+        for files in mut site.tls.certificates { files = (whole(files.0, folder), whole(files.1, folder)) }
+        if site.tls.clients.clone() is .Some(clients) { site.tls.clients = .Some((whole(clients.0, folder), clients.1)) }
+    }
+    for settings in mut own.settings {
+        if settings.app_certificate.clone() is .ByFile(file) { settings.app_certificate = .ByFile(whole(file, folder)) }
+        if settings.app_identity.clone() is .Some(files) { settings.app_identity = .Some((whole(files.0, folder), whole(files.1, folder))) }
+    }
+    let setup = Setup.new(move own, "") catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.secure()?
+    setup.open_to_tls(sources)?
+    setup.forget_sides()
 }
 
 priv fn open_logs(model: config.Config) -> Vec<Log> needs { sys.Linux } fails { Unfit } {

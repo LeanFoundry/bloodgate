@@ -66,7 +66,7 @@ fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.
         let ends: Option<i64> = .None
         let side = door_for(site.tls, mut ends) catch { Unfit { why } => {
             setup.forget_sides()
-            fail Unfit { why: "${sources.place(site.tls.at)}: $why" }
+            fail Unfit { why: "${sources.place(site.tls.at)}: $why", at: site.tls.at }
         } }
         setup.doors.push(side)
         if ends is .Some(ends) { setup.has_certificate(title_of(site), ends) }

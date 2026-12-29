@@ -20,7 +20,7 @@ test "who is paused is written down and read again" {
 }
 
 /// Does what a command says. ME stands for the server.
-priv fn run(words: str, me: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+priv fn run(words: str, me: str) -> Answered needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine } {
     let args: Vec<str> = []
     for word in words.split(" ") { args.push(if word == "ME" { me.clone() } else { word.clone() }) }
     answer(args, "/")

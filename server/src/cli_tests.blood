@@ -2,7 +2,7 @@
 namespace bloodgate
 
 test "commands say what they found" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         std.sys.Fs.make_dir_all("/etc/bloodgate")?
         std.sys.Fs.make_dir_all("/home/a")?
         std.sys.write_text("/etc/bloodgate/bloodgate.conf", "http://a.test respond 200\n")?
@@ -24,7 +24,7 @@ test "commands say what they found" {
 
 test "a check names the lines of passwords that let nobody in" {
     let place = "/proc/self/cwd/local/server-test-check"
-    provide { std.sys.SystemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         std.sys.Fs.make_dir_all(place)?
         defer { std.sys.Fs.remove_tree(place) ?? () }
         std.sys.write_text("$place/a.conf", "http://a.test {\n login users \"Staff\"\n respond 200 in\n /b/* login nowhere \"Staff\"\n}\n")?
@@ -37,8 +37,22 @@ test "a check names the lines of passwords that let nobody in" {
     }
 }
 
+test "a check finds what only the start would" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/a.conf", "https://a.test {\n certificate no.pem no.key\n respond 200\n}\n")?
+        let found = answer(["check", "a.conf"], "/a")
+        expect(found.code == 1 && found.out == "" && found.err.starts_with("/a/a.conf:2:2: /a/no.pem cannot be read: ") && found.err.contains("\n1 mistake in 1 file."), "no file: ${found.err}")?
+        let json = answer(["check", "--json", "a.conf"], "/a")
+        expect(json.code == 1 && json.out.starts_with("{\"fine\":false,\"problems\":[{\"file\":\"/a/a.conf\",\"line\":2,"), "for scripts: ${json.out}")?
+        std.sys.write_text("/a/b.conf", "http://a.test {\n compress zstd\n respond 200\n}\n")?
+        let absent = answer(["check", "b.conf"], "/a")
+        expect(absent.code == 1 && absent.err.contains("cannot do this yet") && absent.err.contains("compress with zstd alone"), "a line that is missing here: ${absent.err}")?
+    }
+}
+
 test "words and values are shown" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         assert answer(["words", "listen"], "/").out.contains("    listen 8443 tls\n")
         assert !answer(["words"], "/").out.contains("jetgate")
         assert answer(["values", "host"], "/").out == "The name that the visitor asked for, in small letters.\n    {host}\n\n"
@@ -48,7 +62,7 @@ test "words and values are shown" {
 }
 
 test "wrong commands say so" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         for case in [
             ("bogus", "There is no command \"bogus\", and no file or folder with this name. See all with: bloodgate help"),
             ("chekc", "There is no command \"chekc\". Did you mean: bloodgate check"),
@@ -84,7 +98,7 @@ test "wrong commands say so" {
 }
 
 test "what is there is a path, unless it has the name of a command" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         for folder in ["/a/chek", "/a/check"] { std.sys.Fs.make_dir_all(folder)? }
         std.sys.write_text("/a/good", "http://a.test respond 200\n")?
         for case in [
@@ -103,7 +117,7 @@ test "what is there is a path, unless it has the name of a command" {
 }
 
 test "one command is explained alone" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         let shown = answer(["help", "resume"], "/").out
         assert shown == "bloodgate resume ADDRESS [PATH] [--wait [TIME]]\n\nSends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough\nfor an ADDRESS if no other application has it.\n"
         for asked in ["resume -h", "resume --help", "--help resume", "-h resume", "resume a:1 --wait 5s -h"] { assert answer(words_of(asked), "/").out == shown }

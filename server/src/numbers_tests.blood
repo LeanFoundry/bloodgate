@@ -131,7 +131,7 @@ test "the numbers of the server are true, also after a reload and the end of a w
 }
 
 test "a check says where everybody can read the numbers" {
-    provide { std.sys.MemFs, std.sys.Clock.Live, sys.Linux } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         std.sys.Fs.make_dir_all("/etc/bloodgate")?
         for (door, lines, wanted) in [
             ("8080", "/m {\nallow all\nmetrics\n}", true),
