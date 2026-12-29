@@ -134,6 +134,20 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         std.sys.write_text("$place/a.conf", write(door, "two"))?
         let _ = sys.Linux.kill(keeper, sys.HUP)?
         let first = number_of(comes(door, LAST_ONE, "two"))
+        // A command comes back when the next visitor gets the new configuration, and says what is wrong with one.
+        let me: Option<str> = .Some("$keeper")
+        for text in ["three", "four", "two"] {
+            std.sys.write_text("$place/a.conf", write(door, text))?
+            let done = order("reload", me, "/")
+            expect(done.code == 0 && done.out.ends_with("a.conf is in use as it is now: 1 site on 1 address.\n"), "a reload: ${done.err}")?
+            expect(talk(door, LAST_ONE).ends_with(text), "what a reload brings")?
+        }
+        std.sys.write_text("$place/a.conf", "nonsense")?
+        let refused = order("reload", .Some("a.conf"), place)
+        expect(refused.code == 1 && refused.err.contains("a.conf") && refused.err.ends_with("The server goes on as before.\n"), "a refused reload")?
+        expect(order("dance", me, "/").err.contains("does not know \"dance\""), "an unknown word")?
+        expect(order("reload", .Some("$place/b.conf"), "/").err.starts_with("No server with "), "a server that does not run")?
+        std.sys.write_text("$place/a.conf", write(door, "two"))?
         let written = std.sys.Fs.read_text("$place/number")?
         expect(std.text.trim(written) == "$keeper", "the number of the keeper")?
 
@@ -143,7 +157,7 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         let next = number_of(comes(door, LAST_ONE, "two"))
         expect(first.len() == 32 && next.len() == 32 && first != next, "another number")?
 
-        let _ = sys.Linux.kill(keeper, sys.TERM)?
+        expect(order("stop", me, "/").out == "The server has ended.\n", "a stop")?
         let status: i32 = 1
         while sys.Linux.ended(mut status)? != keeper { wait_a_moment() }
         expect(status == 0, "the end")?

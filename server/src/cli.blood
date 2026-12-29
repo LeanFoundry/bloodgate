@@ -13,9 +13,13 @@ bloodgate COMMAND
   explain URL [PATH]              Says which site answers an address, and with what.
   words [NAME]                    Shows the words of a configuration, each with an example.
   values [NAME]                   Shows what can stand in braces in a configuration, like {host}.
+  reload [PATH]                   Has the running server take over its changed configuration. If something is wrong with it, the server
+                                  goes on as before.
+  quit [PATH]                     Ends the running server once its visitors have their answers.
+  stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   help                            Shows this list.
 
-PATH is a file or a folder. Without it, it is /etc/bloodgate.
+If several servers run, reload, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
 "
 
 /// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
@@ -59,7 +63,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } 
         }
     }
     let most: u64 = match command {
-        "check" | "words" | "values" => 1
+        "check" | "words" | "values" | "reload" | "quit" | "stop" => 1
         "explain" => 2
         "help" | "-h" | "--help" => 0
         _ => { return misused("There is no command \"$command\".") }
@@ -90,6 +94,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } 
         }
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
+        "reload" | "quit" | "stop" => order(command, name, folder)
         _ => Answered { out: HELP }
     }
 }

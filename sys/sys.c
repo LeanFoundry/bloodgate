@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #ifdef __GLIBC__
@@ -21,6 +22,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -363,6 +365,81 @@ int32_t bloodgate_reach(const uint8_t *path, uint64_t length) {
     }
     return line;
 }
+
+/* A local socket with a name and no file. Nothing is left behind, and it works where nothing can be written. */
+static int32_t unfiled(const uint8_t *name, uint64_t length, struct sockaddr_un *to, socklen_t *size) {
+    memset(to, 0, sizeof *to);
+    to->sun_family = AF_UNIX;
+    if (length == 0 || length >= sizeof to->sun_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(to->sun_path + 1, name, length);
+    *size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + length);
+    return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+}
+
+static int32_t given_up(int line) {
+    int code = errno;
+    close(line);
+    errno = code;
+    return -1;
+}
+
+/* How long the other end may take for each part. Zero seconds are for ever. */
+static int patience(int line, uint32_t seconds) {
+    struct timeval time = {.tv_sec = seconds};
+    return setsockopt(line, SOL_SOCKET, SO_RCVTIMEO, &time, sizeof time) | setsockopt(line, SOL_SOCKET, SO_SNDTIMEO, &time, sizeof time);
+}
+
+/* Where a server hears what its operator wants. */
+int32_t bloodgate_office(const uint8_t *name, uint64_t length) {
+    struct sockaddr_un to;
+    socklen_t size;
+    int line = unfiled(name, length, &to, &size);
+    if (line < 0)
+        return -1;
+    if (bind(line, (struct sockaddr *)&to, size) < 0 || listen(line, 16) < 0 || fcntl(line, F_SETFL, O_NONBLOCK) < 0)
+        return given_up(line);
+    return line;
+}
+
+/* The next one who wants something: root, or the user of the server. EPERM if it was somebody else. */
+int32_t bloodgate_caller(int32_t office, uint32_t seconds) {
+    struct ucred who;
+    socklen_t size = sizeof who;
+    int line = accept4(office, 0, 0, SOCK_CLOEXEC);
+    if (line < 0)
+        return -1;
+    if (getsockopt(line, SOL_SOCKET, SO_PEERCRED, &who, &size) < 0 || patience(line, seconds) < 0)
+        return given_up(line);
+    if (who.uid != 0 && who.uid != geteuid()) {
+        errno = EPERM;
+        return given_up(line);
+    }
+    return line;
+}
+
+/* Reaches the office of a process. EPERM if another process has taken the name, or somebody else's does. */
+int32_t bloodgate_call(const uint8_t *name, uint64_t length, int32_t process, uint32_t seconds) {
+    struct sockaddr_un to;
+    struct ucred who;
+    socklen_t size, room = sizeof who;
+    int line = unfiled(name, length, &to, &size);
+    if (line < 0)
+        return -1;
+    if (patience(line, seconds) < 0 || connect(line, (struct sockaddr *)&to, size) < 0 ||
+        getsockopt(line, SOL_SOCKET, SO_PEERCRED, &who, &room) < 0)
+        return given_up(line);
+    if (who.pid != process || (geteuid() != 0 && who.uid != 0 && who.uid != geteuid())) {
+        errno = EPERM;
+        return given_up(line);
+    }
+    return line;
+}
+
+/* Waits for the next bytes. 0 at the end. */
+int64_t bloodgate_read(int32_t from, uint8_t *into, uint64_t room) { return read(from, into, room); }
 
 /* From now on, the others go first. */
 int32_t bloodgate_yield(void) { return setpriority(PRIO_PROCESS, 0, 10); }

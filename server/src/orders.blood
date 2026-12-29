@@ -1,0 +1,109 @@
+// Translated from jetgate (Apache-2.0).
+/// The way from a command to the server that runs: a local socket with a name and no file.
+namespace bloodgate
+
+/// How many seconds a server waits for a command that has begun, and a command for a server to say which one it is.
+priv const FOR_A_COMMAND: u32 = 1
+priv const FOR_A_NAME: u32 = 10
+/// What a command says to find out which server this is.
+priv const WHO: str = "who"
+
+/// Containers can share the network and with it these names, but each one numbers its processes by itself.
+priv fn office_of(process: str) -> str needs { std.sys.Fs } {
+    let home = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
+    "bloodgate/$process/${std.text.trim_matches(home, "pid:[]")}"
+}
+
+fn open_office() -> i32 needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
+    sys.Linux.office(std.bytes.of_str(office_of("${sys.Linux.process()}")).view_of())?
+}
+
+/// Everything that the other end says, or its first line.
+priv fn all_from(line: i32, is_line: bool) -> str needs { sys.Linux } fails { std.os.Errno } {
+    let all: Vec<u8> = []
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    while all.len() < 1_000_000 {
+        let count = sys.Linux.read(line, mut room[0..4096])?
+        if count <= 0 { break }
+        all.push_bytes(room[0..count.to_u64()])
+        if is_line && all[all.len() - 1] == 10 { break }
+    }
+    std.text.from_utf8_lossy(all)
+}
+
+/// Who wants something, and what. None if nobody is there any more.
+fn next_order(office: i32) -> Option<(i32, str)> needs { sys.Linux } {
+    while true {
+        let line = sys.Linux.caller(office, FOR_A_COMMAND) catch { std.os.Errno { code } => {
+            if code == std.os.EPERM || code == std.os.EINTR || code == std.os.ECONNABORTED { continue }
+            return .None
+        } }
+        let word = all_from(line, true) ?? ""
+        if word.ends_with("\n") { return .Some((line, std.text.trim(word))) }
+        let _ = sys.Linux.close(line)
+    }
+    .None
+}
+
+fn reply(line: i32, is_done: bool, text: str) needs { sys.Linux } {
+    write_all(line, std.bytes.of_str("${if is_done { "yes" } else { "no" }}\n$text\n").view_of())
+}
+
+/// Says a word to a server, and returns whether it did it, and what it says about it.
+priv fn say_to(process: str, word: str, seconds: u32) -> (bool, str) needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
+    let number = (std.num.parse_i32(process)) ?? 0
+    let line = sys.Linux.call(std.bytes.of_str(office_of(process)).view_of(), number, seconds)?
+    write_all(line, std.bytes.of_str("$word\n").view_of())
+    let all = all_from(line, false) catch { std.os.Errno { code } => {
+        let _ = sys.Linux.close(line)
+        fail std.os.Errno { code }
+    } }
+    let _ = sys.Linux.close(line)
+    let halves: Option<std.text.Pair> = try all.split_once("\n")
+    let .Some(parts) = halves else { fail std.os.Errno { code: std.os.ECONNRESET } }
+    (parts.before == "yes", parts.after.clone())
+}
+
+/// The processes of all servers that can be reached from here, and their configurations.
+priv fn servers() -> Vec<(str, str)> needs { std.sys.Fs, sys.Linux } {
+    let ends = office_of("|").split("|")
+    let known: Vec<str> = []
+    // While others open and close sockets, the kernel may leave a line out. It hardly does so twice in a row for the same one.
+    for _ in 0..3 {
+        for line in (std.sys.Fs.read_text("/proc/net/unix") ?? "").lines() {
+            let words = line.split(" ")
+            let name = words[words.len() - 1].clone()
+            if !name.starts_with("@${ends[0]}") || !name.ends_with(ends[1]) { continue }
+            let process = name[1 + ends[0].len()..name.len() - ends[1].len()].clone()
+            if !known.contains(process) { known.push(process) }
+        }
+    }
+    let found: Vec<(str, str)> = []
+    for process in known {
+        let heard: Option<(bool, str)> = try say_to(process, WHO, FOR_A_NAME)
+        if heard is .Some(heard) && heard.0 { found.push(("$process", std.text.trim(heard.1))) }
+    }
+    found
+}
+
+/// Has a server do something. It is meant by its configuration or the number of its process, or it is the only one.
+fn order(word: str, name: Option<str>, folder: str) -> Answered needs { std.sys.Fs, sys.Linux } {
+    let all = servers()
+    let meant: Vec<(str, str)> = []
+    for one in all {
+        if name is .Some(name) && name != one.0 && whole(name, folder) != one.1 { continue }
+        meant.push(("${one.0}", "${one.1}"))
+    }
+    if meant.is_empty() {
+        let which = if name is .Some(name) { " with $name" } else { "" }
+        return Answered { code: 1, err: "No server$which runs here that you may command. If it belongs to another user, say it as that user or with sudo.\n" }
+    }
+    if meant.len() > 1 {
+        let text = "Several servers run. Say which one is meant, by its configuration or its process:\n"
+        for one in meant { text = "$text  ${one.1} (process ${one.0})\n" }
+        return Answered { code: 1, err: text }
+    }
+    let heard: Option<(bool, str)> = try say_to(meant[0].0, word, 0)
+    let .Some(said) = heard else { return Answered { code: 1, err: "The server has not answered.\n" } }
+    if said.0 { Answered { out: said.1.clone() } } else { Answered { code: 1, err: said.1.clone() } }
+}

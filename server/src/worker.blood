@@ -774,7 +774,11 @@ priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, st
         } }
         // Without a keeper nobody would ever end this worker.
         if heard == 0 || word == STOP { return false }
-        if word == LEAVE { w.leave() }
+        if word == LEAVE && !w.is_leaving {
+            w.leave()
+            // The keeper waits for this.
+            let _ = sys.Linux.tell(w.line, LEAVE, -1) ?? 0
+        }
         if word >= REOPEN && with >= 0 {
             let number = word - REOPEN
             if number < w.logs.len() {
