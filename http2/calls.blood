@@ -1,0 +1,179 @@
+/// The side that asks: one connection to an application, for many calls at the same time. A call is a stream like any other. The request
+/// goes in as HTTP/1.1 writes it, and the answer comes out that way.
+// The rules are translated from jetgate (Apache-2.0).
+namespace http2
+
+/// The PING that asks a silent application whether it is still there.
+priv const ANYBODY: [u8; 8] = [97, 110, 121, 98, 111, 100, 121, 63]
+/// There are no streams after this one.
+priv const LAST_STREAM: u32 = 0x7fff_ffff
+
+/// The side of the client. `limit` is the most that the headers of an answer may have.
+pub fn Connection.calling(limit: u64) -> Connection {
+    let all = CALL_WINDOW * CALLS.to_i64()
+    let c = Connection { limit, number: 0, is_calling: true, greeted: PREFACE.len(), room_each: CALL_WINDOW, room_all: all, credit: all }
+    c.output.push_bytes(PREFACE)
+    let out = std.bytes.Bytes.new()
+    for one in [(2u8, 0u64), (4u8, CALL_WINDOW.to_u64()), (6u8, limit)] {
+        out.push_byte(0)
+        out.push_byte(one.0)
+        push_u32(mut out, one.1.to_u32())
+    }
+    c.frame(SETTINGS, 0, 0, out.view_of())
+    c.give_room(0, all - FIRST_WINDOW)
+    c
+}
+
+/// So many more calls can begin now.
+pub fn Connection.room_for_calls(c: Connection) -> u64 {
+    if !c.takes_calls() { 0 } else { std.num.min(c.allowed, CALLS).saturating_sub(c.streams.len()) }
+}
+
+/// Whether the application takes new calls at all.
+pub fn Connection.takes_calls(c: Connection) -> bool { !c.is_leaving && c.failure.is_none() && c.last < LAST_STREAM }
+
+/// Whether the other side has broken the rules, so that nothing goes on.
+pub fn Connection.is_broken(c: Connection) -> bool { c.failure.is_some() }
+
+/// Whether the other side has shown that it speaks HTTP/2.
+pub fn Connection.is_known(c: Connection) -> bool { c.has_settings }
+
+/// Begins a call with the head of its request, and gives its stream. 0 if there is no room, or if this is no head.
+pub fn Connection.begin_call(mut c: Connection, head: [u8], is_secure: bool) -> u32 {
+    let asked = http.Head.new()
+    asked.read_request(head)
+    if asked.state != .Whole || c.room_for_calls() == 0 { return 0 }
+    let id = if c.last == 0 { 1u32 } else { c.last + 2 }
+    c.last = id
+    let is_empty = asked.body == .Length(0)
+    let from = c.output.len()
+    push_head(mut c.output, 0, HEADERS, 0, id)
+    c.encoder.start(mut c.output)
+    c.encoder.field(b":method", head[0..asked.method], mut c.output)
+    c.encoder.field(b":scheme", std.bytes.of_str(if is_secure { "https" } else { "http" }), mut c.output)
+    c.encoder.field(b":authority", if asked.host is .Some(number) { asked.value(head, number) } else { head[0..0] }, mut c.output)
+    c.encoder.field(b":path", head[asked.target..asked.target_end], mut c.output)
+    for k in 0..asked.fields.len() {
+        let name = asked.name(head, k)
+        // The frames say how long the body is.
+        if is_old(name) || http.same(name, "host") || http.same(name, "te") || http.same(name, "content-length") { continue }
+        c.encoder.field(name, asked.value(head, k), mut c.output)
+    }
+    c.encoder.field(b"te", b"trailers", mut c.output)
+    c.end_block(from, id, is_empty)
+    c.earn(4)
+    c.streams.push(Stream {
+        id
+        own_name: 0
+        head: std.bytes.Bytes.new()
+        is_chunked: false
+        is_head: head[0..asked.method].eq(b"HEAD")
+        is_tunnel: false
+        left: .None
+        has_ended: false
+        credit: CALL_WINDOW
+        window: c.first_window
+        at: match asked.body { .Length(0) | .UntilClose => .Over, .Length(length) => .Length(length), .Chunked => .Chunks }
+        place: 0
+    })
+    id
+}
+
+/// The headers of an answer, or those after its body.
+fn Connection.read_answer(mut c: Connection, id: u32, open: Option<u64>, is_last: bool, block: [u8]) -> Option<Code> {
+    if id % 2 == 0 || id > c.last { return .Some(.Protocol) }
+    // Also for a call that is gone: later ones build on this one.
+    let read = c.decoder.read(block, c.limit, mut c.fields)
+    if read == .Bad { return .Some(.Compression) }
+    let .Some(i) = open else { return c.tire() }
+    if c.streams[i].lost.is_some() { return c.tire() }
+    if c.streams[i].has_ended { return .Some(.Closed) }
+    if read == .TooMuch { return c.turn_down(i, false, .Calm) }
+    if c.streams[i].is_answered {
+        if !is_last || (c.streams[i].left ?? 0) > 0 || !write_trailers(c.fields, mut c.streams[i].trailers) { return c.turn_down(i, false, .Protocol) }
+        c.streams[i].has_ended = true
+        return .None
+    }
+    let head = std.bytes.Bytes.with_capacity(c.fields.text.len() + 4 * c.fields.len() + 64)
+    let .Some((status, length)) = written_answer(c.fields, is_last, c.streams[i].is_head, mut head) else { return c.turn_down(i, false, .Protocol) }
+    // There is no 101 in HTTP/2, and an answer before the answer cannot end it.
+    if status < 200 { return if status == 101 || is_last { c.turn_down(i, false, .Protocol) } else { c.tire() } }
+    let left: Option<u64> = if c.streams[i].is_head || status == 204 || status == 304 { .Some(0) } else { length }
+    if is_last && (left ?? 0) > 0 { return c.turn_down(i, false, .Protocol) }
+    c.earn(4)
+    c.streams[i].head = move head
+    c.streams[i].left = left
+    c.streams[i].is_answered = true
+    c.streams[i].is_chunked = !is_last
+    c.streams[i].has_ended = is_last
+    .None
+}
+
+/// The rest of an answer never comes.
+fn Connection.lose(mut c: Connection, i: u64, why: Loss) {
+    if c.streams[i].lost.is_none() && !c.streams[i].has_ended { c.streams[i].lost = .Some(why) }
+    // Nobody reads what the visitor may still send.
+    c.streams[i].at = .Over
+}
+
+fn Connection.was_reset(mut c: Connection, i: u64, code: u32) {
+    c.lose(i, if code == 7 && !c.streams[i].is_answered { .Refused } else { .GivenUp(code) })
+}
+
+/// The application is going to leave, and works on nothing after this stream.
+fn Connection.lose_after(mut c: Connection, last: u32) {
+    for i in 0..c.streams.len() { if c.streams[i].id > last { c.lose(i, .Refused) } }
+}
+
+/// The connection is gone, and all calls that are not over yet.
+pub fn Connection.lose_all(mut c: Connection) {
+    for i in 0..c.streams.len() { c.lose(i, .Gone) }
+    c.is_leaving = true
+}
+
+/// Why there is no whole answer.
+pub fn Connection.loss_of(c: Connection, id: u32) -> Option<Loss> { if c.find(id) is .Some(i) { c.streams[i].lost } else { .None } }
+
+/// The headers after the body of an answer that has come whole, as lines.
+pub fn Connection.trailers_of(c: Connection, id: u32) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    if c.find(id) is .Some(i) { all.push_bytes(c.streams[i].trailers.view_of()) }
+    all
+}
+
+/// Asks the application whether it is there. `has_echo` says when it has answered.
+pub fn Connection.ask_for_echo(mut c: Connection) {
+    c.has_echo = false
+    c.frame(PING, 0, 0, ANYBODY)
+}
+
+/// Writes the head of an answer as HTTP/1.1 does, and says its status and the length of its body, if that is told. Nothing if it breaks the
+/// rules.
+fn written_answer(fields: Fields, is_last: bool, is_head: bool, mut out: std.bytes.Bytes) -> Option<(u16, Option<u64>)> {
+    if fields.len() == 0 || !fields.name(0).eq(b":status") || fields.value(0).len() != 3 { return .None }
+    let status = (http.number(fields.value(0)) ?? return .None).to_u16()
+    if status < 100 { return .None }
+    let length: Option<u64> = .None
+    out.push_str("HTTP/1.1 $status ${http.reason(status)}\r\n")
+    for i in 1..fields.len() {
+        let (name, value) = (fields.name(i), fields.value(i))
+        if !is_good_name(name) || !is_good_value(value) || is_old(name) { return .None }
+        if name.eq(b"content-length") {
+            if length.is_some() { return .None }
+            length = .Some(http.number(value) ?? return .None)
+            // With a body in chunks there can be no length.
+            if !is_last || !is_head && status != 304 { continue }
+        }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(value)
+        out.push_str("\r\n")
+    }
+    if !is_last {
+        out.push_str("transfer-encoding: chunked\r\n")
+    } else if status >= 200 && status != 204 && status != 304 && !is_head {
+        out.push_str("content-length: 0\r\n")
+    }
+    out.push_str("\r\n")
+    .Some((status, length))
+}

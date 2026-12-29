@@ -1,0 +1,183 @@
+/// Both sides of a connection: one asks, and the other answers.
+// The cases are translated from jetgate (Apache-2.0).
+namespace http2
+
+priv struct Pair {
+    caller: Connection = Connection.calling(4096)
+    server: Connection = Connection.new(4096, 7)
+    /// The largest piece in which bytes go from one to the other.
+    size: u64
+}
+
+/// Carries everything to the other side until nobody has more to say. False if one of them cannot go on.
+priv fn Pair.carry(mut p: Pair) -> bool {
+    while true {
+        let up = std.mem.take(mut p.caller.output)
+        let down = std.mem.take(mut p.server.output)
+        if up.is_empty() && down.is_empty() { return true }
+        let at: u64 = 0
+        while at < up.len() {
+            let end = std.num.min(at + p.size, up.len())
+            if !p.server.receive(up.view_of()[at..end]) { return false }
+            at = end
+        }
+        at = 0
+        while at < down.len() {
+            let end = std.num.min(at + p.size, down.len())
+            if !p.caller.receive(down.view_of()[at..end]) { return false }
+            at = end
+        }
+    }
+    true
+}
+
+priv fn read_all(mut c: Connection, stream: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    while c.read_stream(stream, mut out, 65536) > 0 { }
+    text_of(out.view_of())
+}
+
+priv const ASKED: str = "POST /one HTTP/1.1\r\nhost: app\r\ncontent-type: application/grpc\r\nte: gzip\r\ntransfer-encoding: chunked\r\n\r\n"
+priv const GOOD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+priv fn Pair.call(mut p: Pair, head: str) -> u32 { p.caller.begin_call(std.bytes.of_str(head), false) }
+priv fn Pair.asks(mut p: Pair, stream: u32, text: str) -> i64 { p.caller.write_stream(stream, std.bytes.of_str(text), b"") }
+priv fn Pair.answers(mut p: Pair, stream: u32, text: str) -> i64 { p.server.write_stream(stream, std.bytes.of_str(text), b"") }
+
+test "a call and its answer" {
+    for size in [1u64, 7, 1000] {
+        let p = Pair { size }
+        let stream = p.call(ASKED)
+        check(stream == 1, "$stream")?
+        let _ = p.asks(stream, "8\r\nquestion\r\n0\r\n\r\n")
+        check(p.carry(), "the call does not arrive")?
+        let heard = read_all(mut p.server, 1)
+        check(heard == "POST /one HTTP/1.1\r\nhost: app\r\nconnection: close\r\ntransfer-encoding: chunked\r\ncontent-type: application/grpc\r\n\r\n8\r\nquestion\r\n0\r\n\r\n", heard)?
+        let _ = p.answers(1, "HTTP/1.1 103 Early Hints\r\nlink: x\r\n\r\n")
+        let _ = p.answers(1, "${GOOD}6\r\nanswer\r\n0\r\nGrpc-Status: 0\r\n\r\n")
+        check(p.carry(), "the answer does not arrive")?
+        heard = read_all(mut p.caller, 1)
+        check(heard == "HTTP/1.1 200 OK\r\ncontent-type: application/grpc\r\ntransfer-encoding: chunked\r\n\r\n6\r\nanswer\r\n0\r\ngrpc-status: 0\r\n\r\n", heard)?
+        check(text_of(p.caller.trailers_of(1).view_of()) == "grpc-status: 0\r\n", "the headers behind the body are lost")?
+        p.caller.close_stream(1)
+        p.server.close_stream(1)
+        check(p.caller.output.is_empty() && p.server.output.is_empty(), "a call that is over leaves something behind")?
+    }
+}
+
+test "the headers of a call are those that gRPC wants" {
+    let caller = Connection.calling(4096)
+    caller.output.clear()
+    let _ = caller.begin_call(std.bytes.of_str("POST /one?a=b HTTP/1.1\r\nhost: app\r\nconnection: close\r\ncontent-length: 3\r\nTE: gzip\r\nX-Own: 1\r\n\r\n"), true)
+    let (decoder, fields) = (Decoder.new(), Fields {})
+    check(decoder.read(caller.output.view_of()[HEAD..], 4096, mut fields) == .Good, "it cannot be read")?
+    let all = ""
+    for i in 0..fields.len() { all.push("${text_of(fields.name(i))}=${text_of(fields.value(i))} ") }
+    check(all == ":method=POST :scheme=https :authority=app :path=/one?a=b x-own=1 te=trailers ", all)?
+}
+
+test "an answer that is only a head ends at once" {
+    let p = Pair { size: 1000 }
+    let stream = p.call("GET / HTTP/1.1\r\nhost: app\r\n\r\n")
+    check(p.carry(), "the call does not arrive")?
+    let _ = p.answers(stream, "HTTP/1.1 200 OK\r\ngrpc-status: 5\r\ncontent-length: 0\r\n\r\n")
+    check(p.carry(), "the answer does not arrive")?
+    let heard = read_all(mut p.caller, stream)
+    check(heard == "HTTP/1.1 200 OK\r\ngrpc-status: 5\r\ncontent-length: 0\r\n\r\n", heard)?
+}
+
+test "both sides talk at once" {
+    let p = Pair { size: 7 }
+    let stream = p.call(ASKED)
+    let _ = p.answers(stream, "")
+    check(p.carry(), "the call does not arrive")?
+    let _ = read_all(mut p.server, stream)
+    let _ = p.answers(stream, GOOD)
+    check(p.carry() && read_all(mut p.caller, stream).ends_with("chunked\r\n\r\n"), "no answer")?
+    for word in ["one", "two"] {
+        let _ = p.asks(stream, "3\r\n$word\r\n")
+        let _ = p.answers(stream, "3\r\n$word\r\n")
+        check(p.carry(), "they stop")?
+        check(read_all(mut p.server, stream) == "3\r\n$word\r\n" && read_all(mut p.caller, stream) == "3\r\n$word\r\n", word)?
+    }
+    // The answer is over, and nobody needs the rest of the request.
+    let _ = p.answers(stream, "0\r\n\r\n")
+    check(p.carry() && read_all(mut p.caller, stream) == "0\r\n\r\n", "no end")?
+    p.caller.close_stream(stream)
+    check(p.carry() && p.server.len() == 0, "the server waits for the rest of the request")?
+}
+
+test "calls that end badly say why" {
+    // What came before the end is not lost.
+    let p = Pair { size: 1000 }
+    let stream = p.call(ASKED)
+    check(p.carry(), "the call does not arrive")?
+    let _ = p.answers(stream, "${GOOD}4\r\nhalf\r\n")
+    p.server.close_stream(stream)
+    check(p.carry() && p.caller.loss_of(stream) == .Some(.GivenUp(2)), "it is not given up")?
+    check(p.caller.can_read(stream) && read_all(mut p.caller, stream).ends_with("4\r\nhalf\r\n"), "the start of the answer is lost")?
+    let out = std.bytes.Bytes.new()
+    check(p.caller.read_stream(stream, mut out, 100) == FAILED, "nobody hears of the end")?
+    p.caller.close_stream(stream)
+    check(p.caller.len() == 0 && p.caller.output.is_empty(), "something is left")?
+
+    // The application leaves. It answers what it has, and has not seen the rest.
+    let p = Pair { size: 1000 }
+    let first = p.call(ASKED)
+    check(p.carry(), "the call does not arrive")?
+    let second = p.call(ASKED)
+    p.caller.output.clear()
+    let leave = std.bytes.Bytes.new()
+    push_u32(mut leave, first)
+    push_u32(mut leave, 0)
+    check(p.caller.receive(frame_of(LEAVE, 0, 0, leave.view_of())), "leaving is no mistake")?
+    check(p.caller.loss_of(first).is_none() && p.caller.loss_of(second) == .Some(.Refused), "the wrong calls are lost")?
+    check(!p.caller.takes_calls() && p.call(ASKED) == 0, "it calls one that leaves")?
+    p.caller.lose_all()
+    check(p.caller.loss_of(first) == .Some(.Gone), "a call outlives its connection")?
+
+    // Refused before there was an answer, and an answer that breaks the rules.
+    let p = Pair { size: 1000 }
+    let (first, second) = (p.call(ASKED), p.call(ASKED))
+    check(p.carry(), "the calls do not arrive")?
+    check(p.caller.receive(number_frame(RESET, first, 7)) && p.caller.loss_of(first) == .Some(.Refused), "it is not refused")?
+    check(p.caller.receive(frame_of(DATA, 0, second, b"early")) && p.caller.loss_of(second) == .Some(.Wrong), "a body without a head is taken")?
+}
+
+test "an application has its limits, and so have we" {
+    let p = Pair { size: 1000 }
+    let count: u64 = 0
+    while p.call(ASKED) != 0 { count += 1 }
+    check(count == 100, "$count calls")?
+    let p = Pair { size: 1000 }
+    check(p.caller.receive(setting(3, 2)), "a limit is no mistake")?
+    check(p.call(ASKED) == 1 && p.call(ASKED) == 3 && p.call(ASKED) == 0, "it does not keep to the limit")?
+    let p = Pair { size: 1000 }
+    check(!p.caller.receive(b"HTTP/1.1 400 Bad Request\r\n\r\n") && !p.caller.is_known(), "HTTP/1.1 is taken for HTTP/2")?
+    let p = Pair { size: 1000 }
+    check(p.carry(), "they do not meet")?
+    check(!p.caller.has_echo, "an echo without a call")?
+    p.caller.ask_for_echo()
+    check(p.carry() && p.caller.has_echo, "no echo")?
+}
+
+test "large bodies wait for room, and a slow call does not stop the others" {
+    let p = Pair { size: 65536 }
+    let (slow, other) = (p.call(ASKED), p.call(ASKED))
+    check(p.carry(), "the calls do not arrive")?
+    let part = "4000\r\n${"x".repeat(16384)}\r\n"
+    let sent: u64 = 0
+    let _ = p.answers(slow, GOOD)
+    // Nobody reads this one, so it ends at the window of its own.
+    for _ in 0..40 {
+        let took = p.answers(slow, part)
+        if took > 0 { sent += took.to_u64() }
+        check(p.carry(), "they stop")?
+        if took < part.len().to_i64() { break }
+    }
+    check(sent > 200_000 && sent < 300_000, "$sent bytes")?
+    let _ = p.answers(other, "${GOOD}2\r\nok\r\n0\r\n\r\n")
+    check(p.carry() && read_all(mut p.caller, other).ends_with("ok\r\n0\r\n\r\n"), "the other one waits")?
+    let _ = read_all(mut p.caller, slow)
+    check(p.carry() && p.server.can_write(slow), "the window stays closed")?
+}
