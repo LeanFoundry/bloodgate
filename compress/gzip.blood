@@ -1,0 +1,258 @@
+// Translated from jetgate (Apache-2.0).
+/// gzip (RFC 1952) and the blocks of deflate (RFC 1951) in it.
+namespace compress
+
+/// The symbol that ends a block, and the first one for the length of a repeat.
+const END: u64 = 256
+const LENGTHS: u64 = 257
+/// Two of them stand for nothing, but the codes that everybody knows leave room for them.
+const LETTERS: u64 = 288
+/// Four letters fit into the bits that are free at any time, if none has more than this.
+const LONGEST_CODE: u64 = 14
+
+/// What is left of a gzip file besides the search.
+@derive(Copy)
+struct Gzip {
+    sum: u32 = 0
+    length: u32 = 0
+}
+
+/// Which symbol stands for a length, given less three.
+@inline
+@overflow(wrap)
+fn length_symbol(length: u64) -> u64 {
+    if length < 8 { return length }
+    if length >= 255 { return 28 }
+    let extra = 61 - length.leading_zeros()
+    (extra << 2) + (length >> (extra & 63))
+}
+
+/// The symbol for a distance, given less one, and how many bits follow it.
+@inline
+@overflow(wrap)
+priv fn distance_symbol(distance: u64) -> (u64, u64) {
+    if distance < 4 { return (distance, 0) }
+    let extra = 62 - distance.leading_zeros()
+    ((extra + 1) * 2 + (distance >> (extra & 63) & 1), extra)
+}
+
+/// The lengths of the codes that everybody knows. They need no head.
+priv fn known_letter(symbol: u64) -> u8 { if symbol < 144 { 8 } else if symbol < 256 { 9 } else if symbol < 280 { 7 } else { 8 } }
+
+fn cost_of(counts: [u32], lengths: [u8]) -> u64 {
+    let cost: u64 = 0
+    for symbol in 0..std.num.min(counts.len(), lengths.len()) { cost += counts[symbol].to_u64() * lengths[symbol].to_u64() }
+    cost
+}
+
+/// How the lengths of the codes are written.
+struct Head {
+    letters: u64 = LENGTHS
+    distances: u64 = 1
+    /// Each a symbol, and above eight bits what follows it.
+    words: Vec<u16> = []
+    lengths: [u8; 19] = [0u8; 19]
+    many: u64 = 4
+    /// How many bits it takes.
+    cost: u64 = 0
+}
+
+/// How many bits follow a symbol for lengths.
+priv fn extra_of(symbol: u64) -> u64 { if symbol == 16 { 2 } else if symbol == 17 { 3 } else if symbol == 18 { 7 } else { 0 } }
+
+priv fn Head.new(letters: [u8], distances: [u8]) -> Head {
+    let head = Head {}
+    head.letters = LETTERS
+    while head.letters > LENGTHS && letters[head.letters - 1] == 0 { head.letters -= 1 }
+    head.distances = 30
+    while head.distances > 1 && distances[head.distances - 1] == 0 { head.distances -= 1 }
+    let all: Vec<u8> = []
+    all.push_bytes(letters[0..head.letters])
+    all.push_bytes(distances[0..head.distances])
+    let counts = [0u32; 19]
+    let at: u64 = 0
+    while at < all.len() {
+        let length = all[at].to_u64()
+        let run: u64 = 1
+        while at + run < all.len() && all[at + run].to_u64() == length { run += 1 }
+        at += run
+        if length > 0 {
+            head.words.push(length.to_u16())
+            counts[length] += 1
+            run -= 1
+        }
+        while run > 0 {
+            let part: u64 = if run < 3 { 1 } else if length == 0 { std.num.min(run, 138) } else { std.num.min(run, 6) }
+            let (symbol, extra): (u64, u64) = if part == 1 { (length, 0) } else if length > 0 { (16, part - 3) } else if part < 11 { (17, part - 3) } else { (18, part - 11) }
+            head.words.push((extra << 8 | symbol).to_u16())
+            counts[symbol] += 1
+            run -= part
+        }
+    }
+    let _ = code_lengths(counts[0..19], 7, mut head.lengths[0..19])
+    head.many = 19
+    while head.many > 4 && head.lengths[std.compress.deflate.CL_ORDER[head.many - 1].to_u64()] == 0 { head.many -= 1 }
+    head.cost = 14 + 3 * head.many
+    for symbol in 0u64..19 { head.cost += counts[symbol].to_u64() * (head.lengths[symbol].to_u64() + extra_of(symbol)) }
+    head
+}
+
+priv fn Head.write(head: Head, mut out: [u8], mut b: Bits) {
+    put(mut out, mut b, head.letters - LENGTHS | (head.distances - 1) << 5 | (head.many - 4) << 10, 14)
+    for place in 0..head.many { put(mut out, mut b, head.lengths[std.compress.deflate.CL_ORDER[place].to_u64()].to_u64(), 3) }
+    let codes = [0u32; 19]
+    codes_for(head.lengths[0..19], mut codes[0..19])
+    for word in head.words {
+        let symbol = (word & 255).to_u64()
+        let code = codes[symbol].to_u64()
+        put(mut out, mut b, code >> 8, code & 255)
+        put(mut out, mut b, (word >> 8).to_u64(), extra_of(symbol))
+    }
+}
+
+/// Writes the steps of a block.
+@inline(never)
+@overflow(wrap)
+priv fn write_steps(letters: [u8], steps: [u64], found: Found, codes: [u32], repeats: [u32], distances: [u32], mut out: [u8], mut b: Bits) {
+    if letters.len() < RING_ROOM || codes.len() < LETTERS || repeats.len() < 256 || distances.len() < 32 { return }
+    if out.len() < 8 { return }
+    let most = out.len() - 8
+    let (at, bits, count) = (b.at, b.bits, b.count)
+    let letter: u64 = 0
+    let steps_here = std.num.min(found.step, steps.len())
+    for number in 0..steps_here + 1 {
+        let is_step = number < steps_here
+        let step = if number < steps_here { steps[number] } else { 0 }
+        let stop = if is_step { letter + (step & 65535) } else { found.letter }
+        while letter < stop {
+            let four = std.num.min(letter + 4, stop)
+            while letter < four {
+                let code = codes[letters[letter & 65535].to_u64()].to_u64()
+                bits |= code >> 8 << (count & 63)
+                count += code & 255
+                letter += 1
+            }
+            if at > most { return }
+            std.bytes.store_u64_le_slice(mut out, at, bits)
+            at += count >> 3
+            bits >>= count & 56
+            count &= 7
+        }
+        if !is_step { break }
+        let length = repeats[step >> 16 & 255].to_u64()
+        bits |= length >> 8 << (count & 63)
+        count += length & 255
+        let distance = step >> 32 & 65535
+        let (symbol, extra) = distance_symbol(distance)
+        let code = distances[symbol & 31].to_u64()
+        bits |= code >> 8 << (count & 63)
+        count += code & 255
+        bits |= (distance & ((1u64 << (extra & 63)) - 1)) << (count & 63)
+        count += extra
+        if at > most { return }
+        std.bytes.store_u64_le_slice(mut out, at, bits)
+        at += count >> 3
+        bits >>= count & 56
+        count &= 7
+    }
+    b.at = at
+    b.bits = bits
+    b.count = count
+}
+
+/// Writes a part of the text as it is. The bits before it are filled up to a whole byte.
+priv fn stored(mut b: Bits, text: [u8], mut out: Vec<u8>) {
+    let from = out.len()
+    out.resize_u8(from + 24, 0)
+    b.at = from
+    put(mut out.view_of_mut(), mut b, 0, 3)
+    fill_byte(mut out.view_of_mut(), mut b)
+    put(mut out.view_of_mut(), mut b, text.len() | (65535 - text.len()) << 16, 32)
+    out.truncate(b.at)
+    out.push_bytes(text)
+}
+
+/// Writes all that has been found as one block. It is never the last one.
+fn write_block(mut s: Search, mut b: Bits, mut out: Vec<u8>) {
+    let letters = [0u32; 288]
+    let distances = [0u32; 32]
+    for at in 0..s.found.letter { letters[s.letters[at].to_u64()] += 1 }
+    letters[END] = 1
+    // The extra bits are the same in every way to write it.
+    let extra: u64 = 0
+    for at in 0..s.found.step {
+        let step = s.steps[at]
+        let length = length_symbol(step >> 16 & 255)
+        letters[LENGTHS + length] += 1
+        let (symbol, more) = distance_symbol(step >> 32 & 65535)
+        distances[symbol] += 1
+        extra += more + std.compress.deflate.LENGTH_EXTRA[length].to_u64()
+    }
+    let own_letters = [0u8; 288]
+    let own_distances = [0u8; 32]
+    let _ = code_lengths(letters[0..LETTERS], LONGEST_CODE, mut own_letters[0..LETTERS])
+    let _ = code_lengths(distances[0..30], LONGEST_CODE, mut own_distances[0..30])
+    let known_letters = [0u8; 288]
+    for symbol in 0..LETTERS { known_letters[symbol] = known_letter(symbol) }
+    let known_distances = [5u8; 32]
+    let head = Head.new(own_letters[0..LETTERS], own_distances[0..30])
+    let own = head.cost + cost_of(letters[0..LETTERS], own_letters[0..LETTERS]) + cost_of(distances[0..30], own_distances[0..30])
+    let known = cost_of(letters[0..LETTERS], known_letters[0..LETTERS]) + cost_of(distances[0..30], known_distances[0..30])
+    let cost = extra + 3 + std.num.min(own, known)
+    if cost > 8 * s.found.length + 40 {
+        // A block of the format holds one byte less than the ring.
+        let at = s.here - s.found.length
+        while at < s.here {
+            let start = at % RING
+            let count = std.num.min(std.num.min(s.here - at, RING - start), 65535)
+            stored(mut b, s.ring[start..start + count], mut out)
+            at += count
+        }
+        s.found = Found {}
+        return
+    }
+    let from = out.len()
+    out.resize_u8(from + (b.count + cost) / 8 + 32, 0)
+    b.at = from
+    let is_own = own < known
+    put(mut out.view_of_mut(), mut b, if is_own { 4 } else { 2 }, 3)
+    if is_own {
+        head.write(mut out.view_of_mut(), mut b)
+    } else {
+        own_letters = known_letters
+        own_distances = known_distances
+    }
+    let codes = [0u32; 288]
+    let far = [0u32; 32]
+    codes_for(own_letters[0..LETTERS], mut codes[0..LETTERS])
+    codes_for(own_distances[0..32], mut far[0..32])
+    // For each length from 3 on its code together with the bits that follow.
+    let repeats = [0u32; 256]
+    for length in 0u64..256 {
+        let symbol = length_symbol(length)
+        let code = codes[LENGTHS + symbol]
+        let more = (length + 3 - std.compress.deflate.LENGTH_BASE[symbol].to_u64()).to_u32()
+        let (bits, count) = (code >> 8, code & 255)
+        repeats[length] = (bits | more << count) << 8 | (count + std.compress.deflate.LENGTH_EXTRA[symbol].to_u32())
+    }
+    write_steps(s.letters.view_of(), s.steps.view_of(), s.found, codes[0..LETTERS], repeats[0..256], far[0..32], mut out.view_of_mut(), mut b)
+    let end = codes[END].to_u64()
+    put(mut out.view_of_mut(), mut b, end >> 8, end & 255)
+    out.truncate(b.at)
+    s.found = Found {}
+}
+
+/// Lets a visitor read all that is here.
+fn pause_gzip(mut b: Bits, mut out: Vec<u8>) { stored(mut b, b"", mut out) }
+
+/// Ends the text with an empty block.
+fn end_gzip(gzip: Gzip, mut b: Bits, mut out: Vec<u8>) {
+    let from = out.len()
+    out.resize_u8(from + 32, 0)
+    b.at = from
+    put(mut out.view_of_mut(), mut b, 3, 10)
+    fill_byte(mut out.view_of_mut(), mut b)
+    put(mut out.view_of_mut(), mut b, gzip.sum.to_u64(), 32)
+    put(mut out.view_of_mut(), mut b, gzip.length.to_u64(), 32)
+    out.truncate(b.at)
+}

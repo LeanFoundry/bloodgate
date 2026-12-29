@@ -1,0 +1,6 @@
+/// Makes texts smaller while they pass (`namespace compress`): gzip and Brotli, part by part, so that what is here can leave at once.
+/// It opens nothing. Whole texts for gzip are better off with [[std.compress.gzip]].
+Package {
+    name: "compress"
+    test_deps: [Dep { name: "brotli", source: .Blood }]
+}

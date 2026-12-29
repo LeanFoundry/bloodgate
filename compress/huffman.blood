@@ -1,0 +1,93 @@
+// Translated from jetgate (Apache-2.0).
+/// Short codes for what comes often (Huffman 1952), with a limit for the longest.
+namespace compress
+
+/// No alphabet here has more symbols.
+const SYMBOLS: u64 = 704
+
+/// Finds the best length of a code for each symbol, given how often it comes. A symbol that never comes gets 0. The lengths fill the
+/// whole room of codes, except when there is only one. Says how many symbols come at all.
+fn code_lengths(counts: [u32], longest: u64, mut lengths: [u8]) -> u64 {
+    let leaves = [0u64; 704]
+    let used: u64 = 0
+    for symbol in 0..std.num.min(counts.len(), SYMBOLS) {
+        lengths[symbol] = 0
+        if counts[symbol] > 0 {
+            leaves[used] = counts[symbol].to_u64() << 10 | symbol
+            used += 1
+        }
+    }
+    if used == 0 { return 0 }
+    if used == 1 {
+        lengths[leaves[0] & 1023] = 1
+        return 1
+    }
+    std.slice.sort_u64(mut leaves[0..used])
+
+    // The two that come least often become one, again and again. Those that were made come in order too, so there is nothing to sort.
+    let weights = [std.u64.MAX; 704]
+    let parents = [0u16; 704]
+    let (leaf, node) = (0u64, 0u64)
+    let root = used - 2
+    for new in 0..root + 1 {
+        let weight: u64 = 0
+        for _ in 0..2 {
+            let next = if leaf < used { leaves[leaf] >> 10 } else { std.u64.MAX }
+            if next <= weights[node] {
+                weight += next
+                leaf += 1
+            } else {
+                weight += weights[node]
+                parents[node] = new.to_u16()
+                node += 1
+            }
+        }
+        weights[new] = weight
+    }
+
+    // From the root down, each of them takes one code and gives two that are longer by one. Where that would be too long, a shorter
+    // code is given up for it.
+    let depths = [0u16; 704]
+    let many = [0u64; 17]
+    many[1] = 2
+    let at = root
+    while at > 0 {
+        at -= 1
+        depths[at] = depths[parents[at].to_u64()] + 1
+        let depth = std.num.min(depths[at].to_u64(), longest - 1)
+        while many[depth] == 0 { depth -= 1 }
+        many[depth] -= 1
+        many[depth + 1] += 2
+    }
+    let from: u64 = 0
+    let length = longest
+    while length > 0 {
+        for _ in 0..many[length] {
+            lengths[leaves[from] & 1023] = length.to_u8()
+            from += 1
+        }
+        length -= 1
+    }
+    used
+}
+
+/// The code for each symbol with its first bit lowest, above eight bits that say how long it is.
+fn codes_for(lengths: [u8], mut codes: [u32]) {
+    let many = [0u64; 17]
+    for length in lengths { many[(length & 15).to_u64()] += 1 }
+    many[0] = 0
+    let next = [0u64; 17]
+    let code: u64 = 0
+    for length in 1u64..16 {
+        code = (code + many[length - 1]) << 1
+        next[length] = code
+    }
+    for symbol in 0..std.num.min(lengths.len(), codes.len()) {
+        let length = (lengths[symbol] & 15).to_u64()
+        codes[symbol] = 0
+        if length == 0 { continue }
+        let turned = next[length].to_u16().reverse_bits() >> (16 - length).to_u16()
+        codes[symbol] = turned.to_u32() << 8 | length.to_u32()
+        next[length] += 1
+    }
+}

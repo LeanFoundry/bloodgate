@@ -1,0 +1,217 @@
+// Translated from jetgate (Apache-2.0).
+/// Finds what a text says for the second time.
+///
+/// The text lies in a ring of 64 KB. A table keeps the last four places for each beginning of four bytes. It is only a hint: what is
+/// found there is always compared with the text itself.
+///
+/// Only every second place is remembered or looked at where that is enough. A repeat that was found too late is made longer towards its
+/// beginning, so hardly anything is missed. The table then reaches back twice as far, and the result even gets smaller.
+namespace compress
+
+/// So much text fits in, and a block never has more.
+const RING: u64 = 65536
+/// Eight more bytes, which are the first ones again or have no meaning.
+const RING_ROOM: u64 = 65544
+/// How far back a repeat may be.
+const FAR: u64 = 32768
+const BUCKETS: u64 = 8192
+/// So many steps fit in: a repeat has at least four bytes.
+const STEPS: u64 = 16384
+const LONGEST: u64 = 258
+/// After a repeat of this length nobody looks for a longer one at the next byte.
+const LONG: u64 = 24
+
+/// A text and what has been found in it since the last block.
+struct Search {
+    ring: Vec<u8> = []
+    /// Four places, the latest in the lowest bits.
+    table: Vec<u64> = []
+    /// The last bucket that is used. A short text needs only some of them.
+    last: u64 = 0
+    /// So much of the text has been put into the ring, and so much of that has been searched.
+    end: u64 = 0
+    here: u64 = 0
+    /// The bytes that are in no repeat.
+    letters: Vec<u8> = []
+    /// Some letters and then a repeat: from the lowest bits on 16 each for the letters, the length and the distance.
+    steps: Vec<u64> = []
+    found: Found = Found {}
+}
+
+@derive(Copy)
+struct Found {
+    letter: u64 = 0
+    step: u64 = 0
+    /// How many letters belong to these steps.
+    told: u64 = 0
+    /// The length of the text.
+    length: u64 = 0
+}
+
+fn Search.new() -> Search {
+    Search { ring: Vec.filled(RING_ROOM, 0u8), table: Vec.filled(BUCKETS, 0u64), letters: Vec.filled(RING_ROOM, 0u8), steps: Vec.filled(STEPS, 0u64) }
+}
+
+/// Forgets the last text. What comes out must not depend on what somebody else has got before.
+fn Search.begin(mut s: Search, length: Option<u64>) {
+    let buckets: u64 = 512
+    let third = (length ?? RING) / 3
+    while buckets < BUCKETS && buckets < third { buckets *= 2 }
+    s.last = buckets - 1
+    std.slice.fill(mut s.table.slice_mut(0, buckets), 0)
+    s.end = 0
+    s.here = 0
+    s.found = Found {}
+}
+
+/// Takes as much of a text from here on as there is room for, and says how much that was.
+fn Search.put(mut s: Search, text: [u8], from: u64) -> u64 {
+    let waiting = s.end - s.here
+    let room = std.num.min(RING - std.num.min(s.here, FAR), RING - s.found.length) - waiting
+    let count = std.num.min(text.len() - from, room)
+    let at = s.end % RING
+    let first = std.num.min(count, RING - at)
+    s.ring.copy_from_slice(at, text, from, first)
+    if count > first { s.ring.copy_from_slice(0, text, from + first, count - first) }
+    s.ring.copy_within(RING, 0, 8)
+    s.end += count
+    count
+}
+
+/// How long the block gets with the text that has not been searched yet.
+fn Search.length(s: Search) -> u64 { s.found.length + s.end - s.here }
+
+/// Searches the text that has been put in.
+fn Search.go(mut s: Search) {
+    let (here, end, last) = (s.here, s.end, s.last)
+    look(s.ring.view_of(), mut s.table.view_of_mut(), last, here, end, mut s.letters.view_of_mut(), mut s.steps.view_of_mut(), mut s.found)
+    s.here = end
+}
+
+@inline
+@overflow(wrap)
+priv fn bucket_of(word: u64, last: u64) -> u64 { ((word & 0xffffffff) * 0x9e3779b185ebca87u64) >> 51 & last }
+
+/// How many bytes are the same at two places, up to `most`.
+@inline
+@overflow(wrap)
+priv fn same_from(ring: [u8], one: u64, other: u64, most: u64) -> u64 {
+    if ring.len() < RING_ROOM { return 0 }
+    let length: u64 = 0
+    while length < most {
+        let differs = std.bytes.load_u64_le(ring, (one + length) & 65535) ^ std.bytes.load_u64_le(ring, (other + length) & 65535)
+        if differs != 0 { return std.num.min(length + (differs.trailing_zeros() >> 3), most) }
+        length += 8
+    }
+    most
+}
+
+/// Copies letters eight at a time. What is too much is written over by the next ones.
+@inline
+@overflow(wrap)
+priv fn keep_letters(ring: [u8], from: u64, count: u64, mut letters: [u8], mut found: Found) {
+    if ring.len() < RING_ROOM || letters.len() < RING_ROOM { return }
+    let done: u64 = 0
+    while done < count {
+        std.bytes.store_u64_le_slice(mut letters, (found.letter + done) & 65535, std.bytes.load_u64_le(ring, (from + done) & 65535))
+        done += 8
+    }
+    found.letter += count
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn look(ring: [u8], mut table: [u64], last: u64, start: u64, end: u64, mut letters: [u8], mut steps: [u64], mut found: Found) {
+    if ring.len() < RING_ROOM || table.len() < BUCKETS || steps.len() < STEPS || last >= BUCKETS { return }
+    let here = start
+    found.length += end - here
+    // The end of the last repeat.
+    let from = here
+    while here + 8 < end {
+        let text = std.bytes.load_u64_le(ring, here & 65535)
+        let word = text & 0xffffffff
+        let bucket = bucket_of(word, last)
+        let old = table[bucket & 8191]
+        table[bucket & 8191] = old << 16 | here & 65535
+        let left: u64 = 4
+        while left > 0 && std.bytes.load_u64_le(ring, old & 65535) & 0xffffffff != word {
+            old >>= 16
+            left -= 1
+        }
+        let distance = (here - old) & 65535
+        if left == 0 || distance - 1 >= FAR {
+            let next = bucket_of(text >> 8, last) & 8191
+            table[next] = table[next] << 16 | (here + 1) & 65535
+            // Where nothing comes back for long, as in a picture, only a few places are worth a look.
+            here += 2 + ((here - from) >> 6)
+            continue
+        }
+        let most = std.num.min(end - here, LONGEST)
+        let length = same_from(ring, here, old, most)
+        while left > 1 {
+            left -= 1
+            old >>= 16
+            if length >= most { break }
+            let far = (here - old) & 65535
+            let tail = length - 3
+            if far - 1 < FAR && std.bytes.load_u64_le(ring, (old + tail) & 65535) & 0xffffffff == std.bytes.load_u64_le(ring, (here + tail) & 65535) & 0xffffffff {
+                let more = same_from(ring, here, old, most)
+                if more > length {
+                    length = more
+                    distance = far
+                }
+            }
+        }
+        // Perhaps it began one byte earlier.
+        let next = here + 1
+        if length < LONGEST && here > from && here > distance && ring[(here - 1) & 65535] == ring[(here - 1 - distance) & 65535] {
+            here -= 1
+            length += 1
+        }
+        // Perhaps there is a longer one that begins at the next byte.
+        while length < LONG && next + 8 < end {
+            let word_there = std.bytes.load_u64_le(ring, next & 65535)
+            let there = bucket_of(word_there, last) & 8191
+            let olds = table[there]
+            table[there] = olds << 16 | next & 65535
+            // It has to reach further than this one.
+            let least = here + length - next
+            let limit = std.num.min(end - next, LONGEST)
+            let tail = next + least - 3
+            let is_better = false
+            if least >= 3 {
+                let end_of_it = std.bytes.load_u64_le(ring, tail & 65535) & 0xffffffff
+                for _ in 0..4 {
+                    let far = (next - olds) & 65535
+                    if far - 1 < FAR && std.bytes.load_u64_le(ring, (tail - far) & 65535) & 0xffffffff == end_of_it {
+                        let more = same_from(ring, next, olds, limit)
+                        let earlier: u64 = if more < LONGEST && next > from && next > far && ring[(next - 1) & 65535] == ring[(next - 1 - far) & 65535] { 1 } else { 0 }
+                        if more + earlier > length {
+                            here = next - earlier
+                            length = more + earlier
+                            distance = far
+                            is_better = true
+                        }
+                    }
+                    olds >>= 16
+                }
+            }
+            next += 1
+            if !is_better { break }
+        }
+        keep_letters(ring, from, here - from, mut letters, mut found)
+        // Some letters may wait since the last time that there was no more text.
+        steps[found.step & 16383] = found.letter - found.told | (length - 3) << 16 | (distance - 1) << 32
+        found.step += 1
+        found.told = found.letter
+        here += length
+        from = here
+        let stop = std.num.min(here, end - 8)
+        while next < stop {
+            let there = bucket_of(std.bytes.load_u64_le(ring, next & 65535), last) & 8191
+            table[there] = table[there] << 16 | next & 65535
+            next += 2
+        }
+    }
+    keep_letters(ring, from, end - from, mut letters, mut found)
+}

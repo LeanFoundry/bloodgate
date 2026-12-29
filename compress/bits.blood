@@ -1,0 +1,29 @@
+/// Bits on their way out, the first one lowest.
+namespace compress
+
+/// Those that do not fill a byte yet, and the place for the next byte.
+@derive(Copy)
+struct Bits {
+    at: u64 = 0
+    bits: u64 = 0
+    count: u64 = 0
+}
+
+/// Adds up to 56 bits. Eight bytes have to be free behind the last one.
+@inline
+@overflow(wrap)
+fn put(mut out: [u8], mut b: Bits, bits: u64, count: u64) {
+    b.bits |= bits << (b.count & 63)
+    b.count += count
+    if out.len() < 8 || b.at > out.len() - 8 { return }
+    std.bytes.store_u64_le_slice(mut out, b.at, b.bits)
+    b.at += b.count >> 3
+    b.bits >>= b.count & 56
+    b.count &= 7
+}
+
+/// Fills the last byte with zeros.
+@overflow(wrap)
+fn fill_byte(mut out: [u8], mut b: Bits) {
+    if b.count > 0 { put(mut out, mut b, 0, 8 - b.count) }
+}

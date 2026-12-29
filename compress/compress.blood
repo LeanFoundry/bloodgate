@@ -1,0 +1,73 @@
+/// Texts that get smaller on their way.
+namespace compress
+
+@derive(Eq, Copy)
+pub enum Coding { Gzip, Brotli }
+
+/// What comes after a part of a text.
+@derive(Eq, Copy)
+pub enum Then {
+    /// More, so there is no hurry to give anything out.
+    More,
+    /// Nobody knows. The visitor should be able to read all that is here.
+    Pause,
+    Nothing,
+}
+
+/// Compresses one text after the other. Its memory is made once.
+pub struct Encoder {
+    coding: Coding
+    search: Search
+    bits: Bits = Bits {}
+    gzip: Gzip = Gzip {}
+    /// The last distance, as the reader of Brotli knows it.
+    distance: u64 = 4
+    is_new: bool = true
+}
+
+pub fn Encoder.new() -> Encoder { Encoder { coding: .Gzip, search: Search.new() } }
+
+/// Starts a new text, whether the last one came to its end or not. With its length it takes less time.
+pub fn Encoder.begin(mut e: Encoder, coding: Coding, length: Option<u64>) {
+    e.coding = coding
+    e.search.begin(length)
+    e.bits = Bits {}
+    e.gzip = Gzip {}
+    e.distance = 4
+    e.is_new = true
+}
+
+/// Adds the next part, and writes what comes out of it. After `Then.Nothing` only `begin` may follow.
+pub fn Encoder.add(mut e: Encoder, text: [u8], then: Then, mut out: Vec<u8>) {
+    let is_new = e.is_new
+    e.is_new = false
+    if e.coding == .Gzip {
+        // Deflate, no name, no time, an unknown system.
+        if is_new { out.push_bytes([0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255][0..10]) }
+        e.gzip.sum = std.hash.crc32_from(e.gzip.sum, text)
+        e.gzip.length = e.gzip.length.wrapping_add(text.len().to_u32())
+    } else if is_new {
+        // Nothing comes from further back than 64 KB.
+        e.bits.count = 1
+    }
+    let from: u64 = 0
+    while from < text.len() {
+        if e.search.length() == RING { e.write(mut out) }
+        let count = e.search.put(text, from)
+        if count == 0 { e.search.go() }
+        from += count
+    }
+    if then == .More { return }
+    if e.search.length() > 0 { e.write(mut out) }
+    match (e.coding, then) {
+        (.Gzip, .Pause) => pause_gzip(mut e.bits, mut out)
+        (.Gzip, _) => end_gzip(e.gzip, mut e.bits, mut out)
+        (.Brotli, .Pause) => pause_brotli(mut e.bits, mut out)
+        (.Brotli, _) => end_brotli(mut e.bits, mut out)
+    }
+}
+
+priv fn Encoder.write(mut e: Encoder, mut out: Vec<u8>) {
+    e.search.go()
+    if e.coding == .Gzip { write_block(mut e.search, mut e.bits, mut out) } else { e.distance = write_brotli(mut e.search, mut e.bits, e.distance, mut out) }
+}

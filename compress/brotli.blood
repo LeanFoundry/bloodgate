@@ -1,0 +1,315 @@
+/// Brotli (RFC 7932): the same search, written with codes that say letters and repeat at once.
+namespace compress
+
+/// So many codes there are for letters and a repeat together, and for distances.
+const COMMANDS: u64 = 704
+const DISTANCES: u64 = 64
+
+/// How many letters stand in front of a repeat: the first number for each code, and how many bits follow.
+const INSERT_BASE: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594]
+const INSERT_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+/// The same for the length of the repeat.
+const COPY_BASE: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118]
+const COPY_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+/// The order in which the lengths of the codes for lengths are written, and the code for each of them with its length.
+const LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+const LENGTH_CODES: [(u8, u8); 6] = [(0, 2), (7, 4), (3, 3), (2, 2), (1, 2), (15, 4)]
+
+@inline
+@overflow(wrap)
+priv fn insert_code(count: u64) -> u64 {
+    if count < 6 { return count }
+    if count < 130 {
+        let bits = 62 - (count - 2).leading_zeros()
+        return bits * 2 + ((count - 2) >> (bits & 63)) + 2
+    }
+    if count < 2114 { return 73 - (count - 66).leading_zeros() }
+    if count < 6210 { 21 } else if count < 22594 { 22 } else { 23 }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_code(count: u64) -> u64 {
+    if count < 10 { return count - 2 }
+    if count < 134 {
+        let bits = 62 - (count - 6).leading_zeros()
+        return bits * 2 + ((count - 6) >> (bits & 63)) + 4
+    }
+    if count < 2118 { 75 - (count - 70).leading_zeros() } else { 23 }
+}
+
+/// The code for both together. The first 128 also say that the distance is the same as before.
+@inline
+@overflow(wrap)
+priv fn command_code(insert: u64, copy: u64, is_same: bool) -> u64 {
+    let low = copy & 7 | (insert & 7) << 3
+    if is_same && insert < 8 && copy < 16 { return if copy < 8 { low } else { low | 64 } }
+    let cell = 2 * ((copy >> 3) + 3 * (insert >> 3))
+    (cell << 5) + 64 + (0x520d40u64 >> cell & 0xc0) | low
+}
+
+/// The code for a distance and how many bits follow it.
+@inline
+@overflow(wrap)
+priv fn distance_code(distance: u64) -> (u64, u64) {
+    let from = distance + 3
+    let extra = 62 - from.leading_zeros()
+    (16 + 2 * (extra - 1) + (from >> (extra & 63) & 1), extra)
+}
+
+/// Joins repeats that follow each other at the same distance, and gives each step its codes: the count of letters from the lowest bits
+/// on (17), the length (17), the distance (16), and one bit if it is the distance before.
+@overflow(wrap)
+priv fn to_commands(mut s: Search, before: u64) -> u64 {
+    let last = before
+    let kept: u64 = 0
+    let steps = s.steps.view_of_mut()
+    for number in 0..std.num.min(s.found.step, steps.len()) {
+        let step = steps[number]
+        let (letters, length, distance) = (step & 65535, (step >> 16 & 65535) + 3, (step >> 32 & 65535) + 1)
+        if letters == 0 && kept > 0 && distance == last {
+            steps[kept - 1] += length << 17
+            continue
+        }
+        steps[kept] = letters | length << 17 | (distance - 1) << 34 | (if distance == last { 1u64 << 50 } else { 0 })
+        last = distance
+        kept += 1
+    }
+    s.found.step = kept
+    last
+}
+
+/// Writes which lengths the codes of an alphabet have, whose symbols take `width` bits.
+priv fn write_lengths(lengths: [u8], used: u64, width: u64, mut out: [u8], mut b: Bits) {
+    if used <= 4 {
+        // Their names are enough, the shortest code first.
+        let names = [0u64; 4]
+        let count: u64 = 0
+        for length in 1u8..4 {
+            for symbol in 0..lengths.len() {
+                if lengths[symbol] == length && count < 4 {
+                    names[count] = symbol
+                    count += 1
+                }
+            }
+        }
+        if count == 0 { count = 1 }
+        put(mut out, mut b, 1 | (count - 1) << 2, 4)
+        for number in 0..count { put(mut out, mut b, names[number], width) }
+        if count == 4 { put(mut out, mut b, if lengths[names[0]] == 1 { 1 } else { 0 }, 1) }
+        return
+    }
+    let most = lengths.len()
+    while lengths[most - 1] == 0 { most -= 1 }
+    let words: Vec<u16> = []
+    let counts = [0u32; 18]
+    let at: u64 = 0
+    // The decoder thinks that there was an 8 before the first one.
+    let before: u8 = 8
+    while at < most {
+        let length = lengths[at]
+        let run: u64 = 1
+        while at + run < most && lengths[at + run] == length { run += 1 }
+        at += run
+        if length > 0 && length != before {
+            words.push(length.to_u16())
+            counts[length.to_u64()] += 1
+            run -= 1
+            before = length
+        }
+        if run < 3 {
+            for _ in 0..run { words.push(length.to_u16()) }
+            counts[length.to_u64()] += run.to_u32()
+            continue
+        }
+        // Several in a row are digits of one number, the highest first.
+        let (symbol, bits): (u64, u64) = if length == 0 { (17, 3) } else { (16, 2) }
+        run -= 3
+        let first = words.len()
+        while true {
+            words.push(((run & ((1u64 << bits) - 1)) << 8 | symbol).to_u16())
+            counts[symbol] += 1
+            run >>= bits
+            if run == 0 { break }
+            run -= 1
+        }
+        let last = words.len() - 1
+        while first < last {
+            std.slice.swap(mut words.view_of_mut(), first, last)
+            first += 1
+            last -= 1
+        }
+    }
+    let own = [0u8; 18]
+    let many = code_lengths(counts[0..18], 5, mut own[0..18])
+    let shown: u64 = 18
+    if many > 1 { while own[LENGTH_ORDER[shown - 1].to_u64()] == 0 { shown -= 1 } }
+    let skipped: u64 = if own[1] > 0 || own[2] > 0 { 0 } else if own[3] > 0 { 2 } else { 3 }
+    put(mut out, mut b, skipped, 2)
+    for place in skipped..shown {
+        let code = LENGTH_CODES[own[LENGTH_ORDER[place].to_u64()].to_u64()]
+        put(mut out, mut b, code.0.to_u64(), code.1.to_u64())
+    }
+    let codes = [0u32; 18]
+    codes_for(own[0..18], mut codes[0..18])
+    for word in words {
+        let symbol = (word & 255).to_u64()
+        // A single one needs no bits.
+        if many > 1 { put(mut out, mut b, (codes[symbol] >> 8).to_u64(), (codes[symbol] & 255).to_u64()) }
+        if symbol > 15 { put(mut out, mut b, (word >> 8).to_u64(), symbol - 14) }
+    }
+}
+
+/// Writes all that has been found as one block, which is never the last one. Gives back the last distance.
+fn write_brotli(mut s: Search, mut b: Bits, before: u64, mut out: Vec<u8>) -> u64 {
+    let last = to_commands(mut s, before)
+    let letters = [0u32; 256]
+    let commands = [0u32; 704]
+    let distances = [0u32; 64]
+    for at in 0..s.found.letter { letters[s.letters[at].to_u64()] += 1 }
+    let extra: u64 = 0
+    let told: u64 = 0
+    for at in 0..s.found.step {
+        let step = s.steps[at]
+        let (insert, copy) = (insert_code(step & 0x1ffff), copy_code(step >> 17 & 0x1ffff))
+        let is_same = step >> 50 != 0
+        let command = command_code(insert, copy, is_same)
+        told += step & 0x1ffff
+        commands[command] += 1
+        extra += INSERT_EXTRA[insert].to_u64() + COPY_EXTRA[copy].to_u64()
+        if command < 128 { continue }
+        if is_same {
+            distances[0] += 1
+        } else {
+            let (code, more) = distance_code((step >> 34 & 65535) + 1)
+            distances[code] += 1
+            extra += more
+        }
+    }
+    let rest = s.found.letter - told
+    if rest > 0 {
+        let insert = insert_code(rest)
+        commands[command_code(insert, 0, false)] += 1
+        extra += INSERT_EXTRA[insert].to_u64()
+    }
+    let letter_lengths = [0u8; 256]
+    let command_lengths = [0u8; 704]
+    let distance_lengths = [0u8; 64]
+    let used_letters = code_lengths(letters[0..256], LONGEST_CODE, mut letter_lengths[0..256])
+    let used_commands = code_lengths(commands[0..COMMANDS], LONGEST_CODE, mut command_lengths[0..COMMANDS])
+    let used_distances = code_lengths(distances[0..DISTANCES], LONGEST_CODE, mut distance_lengths[0..DISTANCES])
+    // One that is alone needs no bits.
+    if used_letters == 1 { letter_lengths = [0u8; 256] }
+    if used_commands == 1 { command_lengths = [0u8; 704] }
+    if used_distances == 1 { distance_lengths = [0u8; 64] }
+    let cost = extra + cost_of(letters[0..256], letter_lengths[0..256]) + cost_of(commands[0..COMMANDS], command_lengths[0..COMMANDS]) + cost_of(distances[0..DISTANCES], distance_lengths[0..DISTANCES])
+    let length = s.found.length
+    let from = out.len()
+    if cost > 8 * length {
+        out.resize_u8(from + 24, 0)
+        b.at = from
+        put(mut out.view_of_mut(), mut b, (length - 1) << 3 | 1u64 << 19, 20)
+        fill_byte(mut out.view_of_mut(), mut b)
+        out.truncate(b.at)
+        let start = (s.here - length) % RING
+        let first = std.num.min(length, RING - start)
+        out.push_bytes(s.ring[start..start + first])
+        out.push_bytes(s.ring[0..length - first])
+        s.found = Found {}
+        // Distances of repeats that were not written do not count.
+        return before
+    }
+    // The three alphabets take less than 1 KB.
+    out.resize_u8(from + cost / 8 + 1500, 0)
+    b.at = from
+    put(mut out.view_of_mut(), mut b, (length - 1) << 3, 20)
+    // One kind of block, distances without tricks, one code for each alphabet.
+    put(mut out.view_of_mut(), mut b, 0, 13)
+    // Those that are alone are needed by name.
+    if used_letters == 1 { for at in 0u64..256 { if letters[at] > 0 { letter_lengths[at] = 1 } } }
+    if used_commands == 1 { for at in 0..COMMANDS { if commands[at] > 0 { command_lengths[at] = 1 } } }
+    if used_distances == 1 { for at in 0..DISTANCES { if distances[at] > 0 { distance_lengths[at] = 1 } } }
+    write_lengths(letter_lengths[0..256], used_letters, 8, mut out.view_of_mut(), mut b)
+    write_lengths(command_lengths[0..COMMANDS], used_commands, 10, mut out.view_of_mut(), mut b)
+    write_lengths(distance_lengths[0..DISTANCES], used_distances, 6, mut out.view_of_mut(), mut b)
+    let letter_codes = [0u32; 256]
+    let command_codes = [0u32; 704]
+    let distance_codes = [0u32; 64]
+    if used_letters > 1 { codes_for(letter_lengths[0..256], mut letter_codes[0..256]) }
+    if used_commands > 1 { codes_for(command_lengths[0..COMMANDS], mut command_codes[0..COMMANDS]) }
+    if used_distances > 1 { codes_for(distance_lengths[0..DISTANCES], mut distance_codes[0..DISTANCES]) }
+    write_commands(s.letters.view_of(), s.steps.view_of(), s.found, rest, letter_codes[0..256], command_codes[0..COMMANDS], distance_codes[0..DISTANCES], mut out.view_of_mut(), mut b)
+    out.truncate(b.at)
+    s.found = Found {}
+    last
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_commands(letters: [u8], steps: [u64], found: Found, rest: u64, letter_codes: [u32], command_codes: [u32], distance_codes: [u32], mut out: [u8], mut b: Bits) {
+    if letters.len() < RING_ROOM || letter_codes.len() < 256 || command_codes.len() < COMMANDS || distance_codes.len() < DISTANCES || out.len() < 8 { return }
+    let most = out.len() - 8
+    let steps_here = std.num.min(found.step, steps.len())
+    let letter: u64 = 0
+    for number in 0..steps_here + 1 {
+        let is_step = number < steps_here
+        // What is left at the end stands before a repeat that nobody reads.
+        let step = if number < steps_here { steps[number] } else { rest | 2 << 17 }
+        let (count, length, is_same) = (step & 0x1ffff, step >> 17 & 0x1ffff, step >> 50 != 0)
+        if !is_step && count == 0 { break }
+        let (insert, copy) = (insert_code(count), copy_code(length))
+        let command = command_code(insert, copy, is_same)
+        if command >= COMMANDS || insert >= 24 || copy >= 24 { return }
+        let code = command_codes[command].to_u64()
+        put(mut out, mut b, code >> 8 | (count - INSERT_BASE[insert].to_u64()) << (code & 255), (code & 255) + INSERT_EXTRA[insert].to_u64())
+        put(mut out, mut b, length - COPY_BASE[copy].to_u64(), COPY_EXTRA[copy].to_u64())
+        let stop = letter + count
+        let (at, bits, waiting) = (b.at, b.bits, b.count)
+        while letter < stop {
+            let four = std.num.min(letter + 4, stop)
+            while letter < four {
+                let one = letter_codes[letters[letter & 65535].to_u64()].to_u64()
+                bits |= one >> 8 << (waiting & 63)
+                waiting += one & 255
+                letter += 1
+            }
+            if at > most { return }
+            std.bytes.store_u64_le_slice(mut out, at, bits)
+            at += waiting >> 3
+            bits >>= waiting & 56
+            waiting &= 7
+        }
+        b.at = at
+        b.bits = bits
+        b.count = waiting
+        if !is_step || command < 128 { continue }
+        if is_same {
+            put(mut out, mut b, (distance_codes[0] >> 8).to_u64(), (distance_codes[0] & 255).to_u64())
+            continue
+        }
+        let distance = (step >> 34 & 65535) + 1
+        let (name, more) = distance_code(distance)
+        let far = distance_codes[name & 63].to_u64()
+        put(mut out, mut b, far >> 8 | (distance + 3 & ((1u64 << (more & 63)) - 1)) << (far & 255), (far & 255) + more)
+    }
+}
+
+/// Lets a visitor read all that is here: a block with nothing in it that ends at a whole byte.
+fn pause_brotli(mut b: Bits, mut out: Vec<u8>) {
+    let from = out.len()
+    out.resize_u8(from + 16, 0)
+    b.at = from
+    put(mut out.view_of_mut(), mut b, 6, 6)
+    fill_byte(mut out.view_of_mut(), mut b)
+    out.truncate(b.at)
+}
+
+/// Ends the text with an empty block.
+fn end_brotli(mut b: Bits, mut out: Vec<u8>) {
+    let from = out.len()
+    out.resize_u8(from + 16, 0)
+    b.at = from
+    put(mut out.view_of_mut(), mut b, 3, 2)
+    fill_byte(mut out.view_of_mut(), mut b)
+    out.truncate(b.at)
+}

@@ -1,0 +1,71 @@
+namespace compress
+
+/// A text with much and little in it that comes again, of any length.
+priv fn text_of(length: u64, kind: u64) -> Vec<u8> {
+    let text: Vec<u8> = []
+    let seed: u64 = 88172645463325252 + kind
+    while text.len() < length {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        match kind {
+            0 => text.push_bytes(std.bytes.of_str("{\"id\": ${seed % 1000}, \"name\": \"model-${seed >> 20 & 63}\", \"is_on\": true}, ").view_of())
+            1 => text.push(seed.to_u8())
+            2 => text.push('a')
+            _ => { for _ in 0..(seed & 15) + 1 { text.push((seed >> 8 & 7).to_u8() + 'a') } }
+        }
+    }
+    text.truncate(length)
+    text
+}
+
+priv fn whole(mut e: Encoder, coding: Coding, text: [u8], part: u64, then: Then) -> Vec<u8> {
+    let out: Vec<u8> = []
+    e.begin(coding, if part >= text.len() { .Some(text.len()) } else { .None })
+    let at: u64 = 0
+    while at + part < text.len() {
+        e.add(text[at..at + part], then, mut out)
+        at += part
+    }
+    e.add(text[at..], .Nothing, mut out)
+    out
+}
+
+test "a text comes back as it was, in one part and in many" {
+    let e = Encoder.new()
+    for coding in [Coding.Gzip, .Brotli] { for kind in 0u64..4 {
+        for length in [0u64, 1, 2, 3, 4, 8, 9, 255, 1000, 32767, 65535, 65536, 65537, 200_000] {
+            let text = text_of(length, kind)
+            for part in [1_000_000u64, 40_000, 1000] {
+                for then in [Then.More, .Pause] {
+                    let small = whole(mut e, coding, text.view_of(), part, then)
+                    let back = if coding == .Gzip { std.compress.gzip.decompress(small.view_of(), 1_000_000)? } else { brotli.decompress(small.view_of(), 1_000_000)? }
+                    assert back == text
+                }
+            }
+        }
+    } }
+}
+
+test "what is here can be read after a pause" {
+    let e = Encoder.new()
+    e.begin(.Gzip, .None)
+    let out: Vec<u8> = []
+    let reader = std.compress.gzip.Decoder.new()
+    let seen: Vec<u8> = []
+    for number in 0u64..5 {
+        let before = out.len()
+        e.add(std.bytes.of_str("part $number;").view_of(), .Pause, mut out)
+        let _ = reader.push_bounded(out[before..], 1000, mut seen)?
+        assert std.bytes.ends_with(seen.view_of(), "part $number;")
+    }
+}
+
+test "it gets small, and hardly longer if nothing comes again" {
+    let e = Encoder.new()
+    let text = text_of(60_000, 0)
+    let own = whole(mut e, .Gzip, text.view_of(), 100_000, .More).len()
+    assert own < std.compress.gzip.compress_level(text.view_of(), 1).len() * 11 / 10
+    let noise = text_of(100_000, 1)
+    assert whole(mut e, .Gzip, noise.view_of(), 100_000, .More).len() < 100_060
+}
