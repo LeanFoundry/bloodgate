@@ -281,6 +281,13 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     k.round += 1
     k.read = steady()
     let before = std.mem.replace(mut k.doors, move doors)
+    // New workers must not get them.
+    let closed: Vec<str> = []
+    for door in before {
+        if has_door(k.doors, door.wanted) { continue }
+        door.close()
+        closed.push(door.name.clone())
+    }
     // Those from before let nobody in any more once there are others, and end with their last answers.
     let old = k.mates.len()
     k.empty.clear()
@@ -297,12 +304,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     wait_for(leaving, LEAVE)
     said = "$said${k.path} is in use as it is now: ${k.about()}.\n"
     for door in k.doors { if !has_door(before, door.wanted) { said = "${said}listening on ${door.name}\n" } }
-    for door in before {
-        if !has_door(k.doors, door.wanted) {
-            door.close()
-            said = "${said}no longer listening on ${door.name}\n"
-        }
-    }
+    for name in closed { said = "${said}no longer listening on $name\n" }
     k.write_number() ?? ()
     std.text.trim_end(said)
 }

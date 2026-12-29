@@ -190,9 +190,13 @@ fn Door.close(door: Door) needs { std.sys.Net, std.sys.Fs } {
     if door.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
 }
 
-/// What a worker gets of the doors.
-fn ears(doors: Vec<Door>, worker: u64) -> Vec<Ear> {
+/// What a worker gets of the doors. It closes the sockets of the others, or visitors would still get in there once the others have left.
+fn ears(doors: Vec<Door>, worker: u64) -> Vec<Ear> needs { std.sys.Net } {
     let all: Vec<Ear> = []
-    for door in doors { all.push(Ear { descriptor: door.sockets[worker % door.sockets.len()], listener: door.listener }) }
+    for door in doors {
+        let own = worker % door.sockets.len()
+        for number in 0..door.sockets.len() { if number != own { hang_up(door.sockets[number]) } }
+        all.push(Ear { descriptor: door.sockets[own], listener: door.listener })
+    }
     all
 }

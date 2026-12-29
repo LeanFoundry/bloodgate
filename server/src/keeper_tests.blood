@@ -303,3 +303,47 @@ test "the memory of large requests goes back, whether others come or not" {
         }
     }
 }
+
+test "nobody else gets in while the last answers are under way" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-ending"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        // It never answers.
+        let app = std.sys.Unix.listen_with_mode("$place/app", 64, 0o666)?
+        defer { std.sys.Net.close_quiet(move app) }
+        let write: fn(str, str) -> str = { place, more => "workers 3\nhttp://a.test {\n listen unix:$place/door\n$more app unix:$place/app\n}\n" }
+        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:38995\n listen 127.0.0.1:38996\n"))?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        for _ in 0..500 { if std.sys.Fs.exists("$place/door") ?? false { break } else { wait_a_moment() } }
+        let held = std.sys.Unix.connect("$place/door")?
+        defer { std.sys.Net.close_quiet(move held) }
+        std.sys.Net.send(held, std.bytes.of_str(LAST_ONE))?
+        wait_a_moment()
+        expect(gets_in(38995) && gets_in(38996), "both doors are open")?
+        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:38996\n"))?
+        expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
+        expect(!gets_in(38995) && gets_in(38996), "one door is closed")?
+        let how = order("status", .Some("$keeper"), "/").out
+        expect(how.contains("\nSome visitors still get answers that began with 1 configuration before this one.\n"), "who is still there: $how")?
+        let _ = sys.Linux.kill(keeper, sys.QUIT)?
+        wait_a_moment()
+        let ending = order("status", .Some("$keeper"), "/").out
+        expect(ending.contains("\nIt ends as soon as everybody has the whole answer.\n") && ending.contains("  Connections    1\n"), "it ends: $ending")?
+        expect(!gets_in(38996), "the other door is closed")?
+        expect(order("reload", .Some("$keeper"), "/").err == "The server ends right now, so nothing new is taken over.\n", "nothing is taken over")?
+    }
+}
+
+priv fn gets_in(port: u16) -> bool needs { std.sys.Net } {
+    match (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])), port), .None)) {
+        .Ok(line) => {
+            std.sys.Net.close_quiet(move line)
+            true
+        }
+        .Err(_) => false
+    }
+}
