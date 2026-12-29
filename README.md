@@ -1,0 +1,121 @@
+# bloodgate
+
+A small, fast web server and reverse proxy for Linux, written in
+[Blood](https://blood-lang.org). It serves files, passes requests on to
+applications, and is one 4.3 MB program.
+
+**Inspired by [jetgate](https://github.com/blackshrub/jetgate).** bloodgate
+speaks jetgate's configuration language, and much of its code is translated from
+jetgate's Rust. It is an independent project with fewer functions; see
+[jetgate and bloodgate](#jetgate-and-bloodgate).
+
+[Website and benchmarks](https://leanfoundry.github.io/bloodgate/)
+
+> **Not for production yet.** bloodgate is new, and Blood itself is an early
+> pre-alpha that asks people not to use it in production.
+
+## Speed and memory
+
+Static files from an app frontend, and an API behind the proxy. Every server ran
+with one worker on one core, with the same routes, headers, limits and access log.
+
+| | bloodgate | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
+| --- | ---: | ---: | ---: | ---: |
+| Style sheet, 53 KB, gzip file ready | 68,434/s | 20,549/s | 16,618/s | |
+| API answer, 1 KB of JSON | 16,124/s | 6,130/s | 8,558/s | 6,476/s |
+| Streamed answer, 256 at a time | 2,227/s | 1,889/s | 2,154/s | 1,982/s |
+| API, streams and files mixed | 9,838/s | 5,483/s | 6,553/s | |
+| Memory at rest | 4.4 MB | 27.2 MB | 6.3 MB | 88.0 MB |
+
+AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-29, the best of 3 rounds of
+2 seconds, no failed requests. Traefik serves no files. The
+[website](https://leanfoundry.github.io/bloodgate/#benchmarks) has all loads,
+and how they were measured.
+
+## Install
+
+You need Linux on x86-64 (Intel Haswell, AMD Zen or newer) with glibc 2.36 or
+newer: Debian 12, Ubuntu 24.04 and later. Download
+`bloodgate_v0.1.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
+[latest release](https://github.com/LeanFoundry/bloodgate/releases/latest), then:
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf bloodgate_v0.1.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.1.0_linux_amd64/bloodgate /usr/local/bin/
+```
+
+## Use
+
+Save this as `site.conf`:
+
+```
+http://example.com {
+    files /var/www/app
+    ready-made on
+    compress gzip brotli
+
+    /api/* {
+        app 127.0.0.1:3000
+    }
+}
+```
+
+`ready-made` sends `style.css.gz` or `style.css.br` if it lies next to `style.css`.
+
+```sh
+bloodgate check site.conf                              # finds mistakes, and says what to write instead
+bloodgate explain http://example.com/api/users site.conf  # says what answers an address
+bloodgate site.conf                                    # serves it
+bloodgate reload site.conf                             # takes over a changed configuration
+bloodgate words                                        # lists every line of the language, with examples
+```
+
+## What it does
+
+- Files: ranges, conditional requests, folder listings, ready-made and live gzip and Brotli.
+- Reverse proxy: several addresses per application, retries, time limits, kept
+  connections, WebSocket, streamed answers, HTTPS to the application.
+- Access: address lists, htpasswd logins, signed links, questions to a login
+  service, limits for requests and connections.
+- Operation: own access log formats, reload without dropping running requests,
+  graceful stop.
+
+## What is missing
+
+- HTTPS for visitors, HTTP/2 and HTTP/3. Put it behind something that ends TLS.
+- gRPC, `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
+- Health checks, and a Kubernetes ingress or gateway controller.
+- A reload closes idle kept connections. A request sent at that moment is lost.
+- Limits and logins are tested by the package tests, but nobody has audited the code.
+
+## Build
+
+You need clang 16 or newer, g++, cmake, ninja, git and curl.
+
+```sh
+git clone https://github.com/LeanFoundry/bloodgate
+cd bloodgate
+BLOOD_CC=clang-16 ./build.sh      # writes build/bloodgate
+build/blood/blood test
+```
+
+The script fetches the Blood 0.0.25 compiler and builds
+[BoringSSL](https://boringssl.googlesource.com/boringssl). `BLOOD_CC` names your clang.
+
+## jetgate and bloodgate
+
+jetgate came first and does far more: HTTPS with automatic certificates, HTTP/2,
+HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need
+those, use [jetgate](https://jetgate.io).
+
+bloodgate takes over its configuration language, its way to explain mistakes and
+many of its parsers. The server around them is a new design: one process per
+worker, restarted by a keeper that holds the listening sockets. The code was
+translated from jetgate as of 2026-12-28, when it was under the Apache License
+2.0. Later versions of jetgate have another license, and nothing here comes from
+them.
+
+## License
+
+[Apache License 2.0](LICENSE). [NOTICE](NOTICE) names what comes from jetgate.
