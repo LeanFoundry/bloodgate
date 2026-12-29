@@ -155,7 +155,10 @@ priv fn Ready.new(config: config.Config, settings: config.Settings) -> Ready {
             ready.keeps_host = true
             continue
         }
-        ready.replaced.push(line.name.ascii_lower_str())
+        let small = line.name.ascii_lower_str()
+        // What is added stands beside the line of the visitor, except where a second line would be a mistake.
+        let stays_alone = small == "host" || small == "connection" || small == "upgrade" || small == "transfer-encoding"
+        if stays_alone || !(line.change is .Add(_)) { ready.replaced.push(small) }
         match line.change {
             .Remove => ()
             .Set(text) | .Add(text) => {

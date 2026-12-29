@@ -205,6 +205,12 @@ test "an application is asked for what the visitor wants, as this server knows i
 /still/* {
     app-header -Upgrade
     app 10.0.0.1:81
+}
+/more/* {
+    app-header +Accept c/d
+    app-header +X-Own {path}
+    app-header +Host x.test
+    app 10.0.0.1:81
 }"#)?
         let more = "Connection: close, X-Own\r\nX-Own: 1\r\nX_Odd: 2\r\nX-Forwarded-For: 9.9.9.9\r\nAccept: a/b\r\n"
         let usual = "X-Forwarded-For: 0.0.0.0|X-Forwarded-Proto: http|X-Forwarded-Host: a.test||"
@@ -222,6 +228,9 @@ test "an application is asked for what the visitor wants, as this server knows i
         assert asked == "GET /ws HTTP/1.1|Host: a.test|connection: upgrade|upgrade: websocket|$usual"
         asked = asker.forward(get("/still/ws", "Connection: Upgrade\r\nUpgrade: websocket\r\n"), .AsIs)
         assert asked == "GET /still/ws HTTP/1.1|Host: a.test|$usual"
+        asked = asker.forward(get("/more/a", "Accept: a/b\r\nX-Own: 1\r\n"), .AsIs)
+        // Two hosts would be a mistake.
+        assert asked == "GET /more/a HTTP/1.1|Accept: a/b|X-Own: 1|Accept: c/d|Host: x.test|${usual.replace("||", "")}|X-Own: /more/a||"
     }
 }
 
