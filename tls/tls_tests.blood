@@ -190,3 +190,141 @@ test "somebody who speaks no TLS is known as such" {
         }
     }
 }
+
+/// What a line knows about itself.
+priv fn fact(line: i32, which: i32) -> str needs { Engine } {
+    let room: Vec<u8> = Vec.filled(1024, 0)
+    let length = Engine.fact(line, which, mut room)
+    if length <= 0 { "" } else { std.text.from_utf8_lossy(room.view_of()[0..length.to_u64()].to_vec()) }
+}
+
+/// The side that visitors come to before anybody knows which site they want.
+priv fn front() -> i32 needs { Engine } { Engine.side(1, ANY, b"", b"", b"") }
+
+/// Lets both speak until each is done or broken. The server shows the certificate of the side that belongs to the name.
+priv fn meet_front(client: i32, front: i32, name: str, sites: [(str, i32)]) -> Ends needs { Engine, std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let sockets = (std.os.into_raw(move a), std.os.into_raw(move b))
+    let ends = Ends { ours: Engine.open(client, sockets.0, std.bytes.of_str(name), b"app"), theirs: Engine.open(front, sockets.1, b"", b""), sockets }
+    for _ in 0..10 {
+        let _ = Engine.shake(ends.ours)
+        if Engine.shake(ends.theirs) == WANTS_SITE {
+            // Nobody goes on before it is said.
+            assert Engine.shake(ends.theirs) == WANTS_SITE
+            for site in sites { if site.0 == fact(ends.theirs, NAME) { let _ = Engine.choose(ends.theirs, site.1) } }
+        }
+    }
+    ends
+}
+
+priv fn rules_for(side: i32, oldest: i32, newest: i32, is_safe: i32, ciphers: str) -> i32 needs { Engine } {
+    Engine.rules(side, oldest, newest, is_safe, 0, 0, std.bytes.of_str(ciphers))
+}
+
+test "each name has its own certificate and rules" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, front) = (side_with(CHECKED, "ca.pem"), front())
+        let (usual, old, safe, wrong) = (server_with("site"), server_with("site"), server_with("site"), server_with("self"))
+        assert rules_for(usual, 12, 13, 0, "") == 0
+        assert rules_for(old, 12, 12, 0, "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305") == 0
+        assert rules_for(safe, 13, 13, 1, "TLS_AES_256_GCM_SHA384") == 0
+        let table: [(i32, str, bool); 4] = [
+            (usual, "TLSv1.3 TLS_AES_128_GCM_SHA256 X25519MLKEM768", true),
+            (old, "TLSv1.2 ECDHE-ECDSA-CHACHA20-POLY1305 X25519", true),
+            (safe, "TLSv1.3 TLS_AES_256_GCM_SHA384 X25519MLKEM768", true),
+            (wrong, "", false),
+        ]
+        for (side, said, is_good) in table {
+            let ends = meet_front(client, front, "site.test", [("site.test", side), ("other.test", wrong)])?
+            assert (Engine.shake(ends.ours) == DONE) == is_good
+            if is_good {
+                assert "${fact(ends.theirs, VERSION)} ${fact(ends.theirs, CIPHER)} ${fact(ends.theirs, GROUP)}" == said
+                assert fact(ends.theirs, NAME) == "site.test" && fact(ends.theirs, PROTOCOL) == "http/1.1"
+                assert fact(ends.theirs, SUBJECT) == ""
+            }
+            part(ends)
+        }
+        assert rules_for(usual, 12, 13, 0, "TLS_NOTHING") == -7
+        assert Engine.choose(99, usual) == -1
+        assert Engine.count() == 0
+    }
+}
+
+test "a site can want to know who comes" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (stranger, front) = (side_with(CHECKED, "ca.pem"), front())
+        let friend = Engine.side(0, CHECKED, text_of("ca.pem"), text_of("site.pem"), text_of("site.key"))
+        let liar = Engine.side(0, CHECKED, text_of("ca.pem"), text_of("self.pem"), text_of("self.key"))
+        for is_needed in [0i32, 1] {
+            let side = Engine.side(1, CHECKED, text_of("ca.pem"), text_of("site.pem"), text_of("site.key"))
+            assert Engine.rules(side, 12, 13, 0, is_needed, 0, b"") == 0
+            for (client, is_let_in, name) in [(stranger, is_needed == 0, ""), (friend, true, "CN=site"), (liar, false, "")] {
+                let ends = meet_front(client, front, "site.test", [("site.test", side)])?
+                assert (Engine.shake(ends.theirs) == DONE) == is_let_in
+                if is_let_in {
+                    assert fact(ends.theirs, SUBJECT) == name
+                    assert (fact(ends.theirs, PRINT).len() == 40) == (name != "")
+                    assert (fact(ends.theirs, ISSUER) != "" && fact(ends.theirs, SERIAL) != "") == (name != "")
+                }
+                part(ends)
+            }
+        }
+    }
+}
+
+test "a ticket is good for a day at most, at every site with the same rules" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let (client, front) = (side_with(CHECKED, "ca.pem"), front())
+        let (one, same, strict) = (server_with("site"), server_with("site"), Engine.side(1, CHECKED, text_of("ca.pem"), text_of("site.pem"), text_of("site.key")))
+        let half_a_day: i64 = 43200
+        let now: i64 = 4_000_000_000
+        // Whose turn it is, how many half days later that is, and whether the visitor goes on with its session.
+        for (side, later, is_known) in [(one, 0i64, 0i32), (one, 0, 1), (same, 0, 1), (strict, 0, 0), (one, 0, 0), (one, 1, 1), (one, 3, 0), (one, 3, 1)] {
+            assert Engine.renew(now + later * half_a_day) == 0
+            let ends = meet_front(client, front, "site.test", [("site.test", side)])?
+            assert Engine.shake(ends.theirs) == DONE
+            assert Engine.is_resumed(ends.theirs) == is_known
+            // The ticket comes behind the handshake, before anybody has asked for something.
+            assert all_from(ends.ours).1 == BLOCKED
+            part(ends)
+        }
+    }
+}
+
+test "what a visitor hears after the handshake comes without a question" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let ends = meet_front(side_with(CHECKED, "ca.pem"), front(), "site.test", [("site.test", server_with("site"))])?
+        let more = std.bytes.Bytes.new()
+        let socket = std.os.from_raw(ends.sockets.0)
+        assert (std.sys.Net.recv_upto(socket, mut more, 1000) ?? 0) > 0
+        let _ = std.os.into_raw(move socket)
+        part(ends)
+    }
+}
+
+test "the rest of a text may come in smaller parts than it did at first" {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+        let ends = meet(side_with(CHECKED, "ca.pem"), server_with("site"), "site.test")?
+        let all = std.bytes.Bytes.new()
+        for i in 0u64..700_000 { all.push_byte((i * 31 % 251).to_u8()) }
+        let sent: u64 = 0
+        let came = std.bytes.Bytes.new()
+        while came.len() < all.len() {
+            // All of it at first, and then very little at once.
+            let n = Engine.write(ends.ours, all.view_of()[sent..], b"")
+            if n > 0 { sent += n.to_u64() }
+            let (first, _) = all_from(ends.theirs)
+            came.push_bytes(first.view_of())
+            for _ in 0..100 {
+                let to = std.num.min(sent + 700, all.len())
+                let m = Engine.write(ends.ours, all.view_of()[sent..to], b"")
+                assert m != FAILED
+                if m > 0 { sent += m.to_u64() }
+            }
+            let (more, _) = all_from(ends.theirs)
+            came.push_bytes(more.view_of())
+        }
+        assert came.view_of().eq(all.view_of())
+        part(ends)
+    }
+}

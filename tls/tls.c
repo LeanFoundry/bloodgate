@@ -5,25 +5,31 @@
 #include <limits.h>
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/mem.h>
 #include <openssl/pem.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 
 /* What a call gives if it is no number of bytes. */
 enum { BLOCKED = -1, FAILED = -2 };
 /* What a handshake waits for. */
-enum { DONE = 0, WANTS_READ = 1, WANTS_WRITE = 2, BROKEN = -1 };
+enum { DONE = 0, WANTS_READ = 1, WANTS_WRITE = 2, WANTS_SITE = 3, BROKEN = -1 };
 /* Why something failed. The upper half has the number that the library gives. */
 enum { NOT_TLS = 1, EXPIRED, NOT_YET, OTHER_NAME, UNKNOWN_AUTHORITY, SELF_SIGNED, BAD_CERTIFICATE, ALERT, CLOSED, OTHER };
 /* What is wrong with the files of a side. */
-enum { NO_MEMORY = -1, NO_AUTHORITY = -2, BAD_AUTHORITY = -3, BAD_CHAIN = -4, BAD_KEY = -5, OTHER_KEY = -6 };
+enum { NO_MEMORY = -1, NO_AUTHORITY = -2, BAD_AUTHORITY = -3, BAD_CHAIN = -4, BAD_KEY = -5, OTHER_KEY = -6, BAD_CIPHER = -7 };
+/* What a line tells about itself. */
+enum { NAME = 0, VERSION, CIPHER, GROUP, PROTOCOL, SUBJECT, ISSUER, SERIAL, PRINT };
 
 #define RECORD 16384
 /* No record is longer, with all that the library may hold of it. */
@@ -37,9 +43,39 @@ struct authority {
     uint32_t length;
 };
 
+/* The ciphers that visitors may have, the fastest one first. */
+static const struct cipher { uint16_t id; const char *name, *standard; } ciphers[] = {
+    {0x1301, "TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256"},
+    {0x1302, "TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384"},
+    {0x1303, "TLS_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256"},
+    {0xc02b, "ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"},
+    {0xc02f, "ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+    {0xc02c, "ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"},
+    {0xc030, "ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+    {0xcca9, "ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"},
+    {0xcca8, "ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"},
+};
+#define CIPHERS (sizeof ciphers / sizeof *ciphers)
+/* One bit for each of them. */
+#define OF_13 0x007u
+#define OF_12 0x1f8u
+#define CHACHA 0x184u
+
+/* What visitors have to agree with. */
+struct rules {
+    int32_t oldest, newest, is_safe, needs_client;
+    uint32_t ciphers;
+};
+
 struct side {
     SSL_CTX *ctx;
     int is_server;
+    /* Without one, a line asks which side has it. */
+    int has_certificate;
+    struct rules rules;
+    int has_http2;
+    /* Sessions go on only where the same rules hold. */
+    uint8_t context[SHA256_DIGEST_LENGTH];
     struct authority *authorities;
     uint32_t count;
     uint8_t *all;
@@ -54,7 +90,13 @@ struct line {
     SSL *ssl;
     int fd;
     int32_t side;
+    /* The side with the certificate and the rules for a visitor, or -1. */
+    int32_t chosen;
     int32_t why;
+    /* The library still has a message of its own to send. */
+    int is_behind;
+    /* The length of a part that the library has taken without saying so, and how much of what comes next it had already. */
+    size_t held, known;
     /* 0: open, 1: closed as it should be, 2: broken. */
     int ending;
     /* Which application it is, for the session of the next connection. */
@@ -103,6 +145,10 @@ static int32_t place_in(void ***table, int32_t *room) {
 }
 
 static struct side *side_of(int32_t n) { return n >= 0 && n < side_room ? sides[n] : NULL; }
+/* The key for sessions, and the one before it. All processes make the next one from it at the same time, so they agree. */
+#define TURN 43200
+static struct { uint8_t now[SHA256_DIGEST_LENGTH], before[SHA256_DIGEST_LENGTH]; int64_t turn; int is_there; } secret;
+
 static struct line *line_of(int32_t n) { return n >= 0 && n < line_room ? lines[n] : NULL; }
 
 /* The socket, as the library sees it. */
@@ -199,6 +245,136 @@ static int remember(SSL *ssl, SSL_SESSION *session) {
     return 1;
 }
 
+static void derive(uint8_t into[SHA256_DIGEST_LENGTH], const uint8_t from[SHA256_DIGEST_LENGTH], uint8_t use) {
+    uint8_t text[SHA256_DIGEST_LENGTH + 1];
+    memcpy(text, from, SHA256_DIGEST_LENGTH);
+    text[SHA256_DIGEST_LENGTH] = use;
+    SHA256(text, sizeof text, into);
+    OPENSSL_cleanse(text, sizeof text);
+}
+
+/* Changes the key for sessions if it is time. A key does not tell the ones before it, and is gone after two turns. */
+int32_t bloodgate_tls_renew(int64_t time) {
+    int64_t turn = time / TURN;
+    if (!secret.is_there) {
+        if (RAND_bytes(secret.now, sizeof secret.now) != 1 || RAND_bytes(secret.before, sizeof secret.before) != 1)
+            return NO_MEMORY;
+        secret.turn = turn;
+        secret.is_there = 1;
+    }
+    for (; secret.turn < turn; secret.turn++) {
+        memcpy(secret.before, secret.now, sizeof secret.now);
+        derive(secret.now, secret.before, 'n');
+    }
+    return 0;
+}
+
+/* Gives the library the key for a ticket. */
+static int unlock(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *mac, int is_new) {
+    (void)ssl;
+    if (bloodgate_tls_renew(time(NULL)))
+        return -1;
+    for (int is_old = 0; is_old < 2; is_old++) {
+        const uint8_t *from = is_old ? secret.before : secret.now;
+        uint8_t own[SHA256_DIGEST_LENGTH], key[SHA256_DIGEST_LENGTH], seal[SHA256_DIGEST_LENGTH];
+        derive(own, from, 'i');
+        if (is_new) {
+            memcpy(name, own, SSL_TICKET_KEY_NAME_LEN);
+            if (RAND_bytes(iv, 16) != 1)
+                return -1;
+        } else if (CRYPTO_memcmp(name, own, SSL_TICKET_KEY_NAME_LEN)) {
+            continue;
+        }
+        derive(key, from, 'k');
+        derive(seal, from, 's');
+        int is_fine = EVP_CipherInit_ex(cipher, EVP_aes_256_cbc(), NULL, key, iv, is_new) == 1 &&
+                      HMAC_Init_ex(mac, seal, sizeof seal, EVP_sha256(), NULL) == 1;
+        OPENSSL_cleanse(key, sizeof key);
+        OPENSSL_cleanse(seal, sizeof seal);
+        return !is_fine ? -1 : is_old ? 2 : 1;
+    }
+    return 0;
+}
+
+/* Visitors */
+
+/* Computes what a session depends on. */
+static void mark(struct side *s) {
+    SHA256_CTX hash;
+    SHA256_Init(&hash);
+    SHA256_Update(&hash, &s->rules, sizeof s->rules);
+    if (s->length)
+        SHA256_Update(&hash, s->all, s->length);
+    SHA256_Final(s->context, &hash);
+}
+
+static int set_ciphers(SSL *ssl, const struct side *s, const SSL_CLIENT_HELLO *hello) {
+    /* Small devices without hardware for AES put ChaCha20 first. For all others AES with the shorter key is the fastest. */
+    int is_small = 0;
+    for (size_t i = 0; i + 1 < hello->cipher_suites_len; i += 2) {
+        uint16_t id = (uint16_t)(hello->cipher_suites[i] << 8 | hello->cipher_suites[i + 1]);
+        /* Browsers begin with a number that nobody knows, so that servers get used to such numbers. */
+        if ((id & 0x0f0f) == 0x0a0a)
+            continue;
+        is_small = id == 0x1303 || id == 0xcca8 || id == 0xcca9;
+        break;
+    }
+    uint16_t new[CIPHERS];
+    size_t count = 0;
+    char old[CIPHERS * 32] = "";
+    for (int part = 0; part < 2; part++)
+        for (size_t i = 0; i < CIPHERS; i++) {
+            uint32_t bit = 1u << i;
+            if (!(s->rules.ciphers & bit) || (is_small && !(CHACHA & bit)) != part)
+                continue;
+            if (bit & OF_13) {
+                new[count++] = ciphers[i].id;
+            } else {
+                strcat(old, *old ? ":" : "");
+                strcat(old, ciphers[i].name);
+            }
+        }
+    SSL_set_options(ssl, SSL_OP_CIPHER_SERVER_PREFERENCE);
+    return SSL_set1_tls13_ciphers(ssl, new, NULL, count) == 1 && SSL_set_strict_cipher_list(ssl, old) == 1;
+}
+
+/* The library has read what a visitor wants, and nothing is decided yet. */
+static enum ssl_select_cert_result_t select_side(const SSL_CLIENT_HELLO *hello) {
+    static const uint16_t all[] = {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_X25519, SSL_GROUP_SECP256R1, SSL_GROUP_SECP384R1};
+    SSL *ssl = hello->ssl;
+    struct line *l = SSL_get_ex_data(ssl, line_index);
+    struct side *s = side_of(l->chosen);
+    if (!s) {
+        s = side_of(l->side);
+        if (!s->has_certificate)
+            return ssl_select_cert_retry;
+    }
+    const struct rules *r = &s->rules;
+    int checks = SSL_CTX_get_verify_mode(s->ctx);
+    if (checks != SSL_VERIFY_NONE && r->needs_client)
+        checks |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    if (!SSL_set_SSL_CTX(ssl, s->ctx) || SSL_set_min_proto_version(ssl, r->oldest == 13 ? TLS1_3_VERSION : TLS1_2_VERSION) != 1 ||
+        SSL_set_max_proto_version(ssl, r->newest == 12 ? TLS1_2_VERSION : TLS1_3_VERSION) != 1 ||
+        SSL_set1_group_ids(ssl, all, r->is_safe ? 1 : sizeof all / sizeof *all) != 1 || !set_ciphers(ssl, s, hello) ||
+        SSL_set_session_id_context(ssl, s->context, sizeof s->context) != 1)
+        return ssl_select_cert_error;
+    SSL_set_verify(ssl, checks, NULL);
+    return ssl_select_cert_success;
+}
+
+/* Chooses between HTTP/2 and HTTP/1.1. */
+static int select_protocol(SSL *ssl, const uint8_t **out, uint8_t *length, const uint8_t *offered, unsigned size, void *data) {
+    static const uint8_t known[] = "\x02h2\x08http/1.1";
+    const struct side *s = data;
+    (void)ssl;
+    size_t from = s->has_http2 ? 0 : 3;
+    uint8_t *found;
+    if (SSL_select_next_proto(&found, length, known + from, (unsigned)(sizeof known - 1 - from), offered, size) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = found;
+    return SSL_TLSEXT_ERR_OK;
+}
+
 /* Certificates */
 
 /* Checks what the other side shows. Only the authorities that could have signed it are read. */
@@ -274,32 +450,45 @@ static int32_t trust(struct side *s, const uint8_t *text, uint64_t length, int i
     return result ? result : s->count ? 0 : NO_AUTHORITY;
 }
 
-/* Shows a certificate, with those that have signed it behind it. */
-static int32_t show(SSL_CTX *ctx, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
+/* Shows a certificate, with those that have signed it behind it. The other side gets the first one that it can use. */
+static int32_t show(struct side *s, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
     if (chain_length > INT_MAX || key_length > INT_MAX)
         return BAD_CHAIN;
+    CRYPTO_BUFFER *all[16];
+    size_t count = 0;
+    int32_t result = 0;
     BIO *bio = BIO_new_mem_buf(chain, (int)chain_length);
-    X509 *one = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
-    int32_t result = one && SSL_CTX_use_certificate(ctx, one) == 1 ? 0 : BAD_CHAIN;
-    X509_free(one);
-    while (!result && (one = PEM_read_bio_X509(bio, NULL, NULL, NULL)))
-        if (SSL_CTX_add0_chain_cert(ctx, one) != 1) {
-            X509_free(one);
+    X509 *one;
+    while (bio && !result && (one = PEM_read_bio_X509(bio, NULL, NULL, NULL))) {
+        uint8_t *bytes = NULL;
+        int size = i2d_X509(one, &bytes);
+        X509_free(one);
+        if (count == sizeof all / sizeof *all || size <= 0 || !(all[count] = CRYPTO_BUFFER_new(bytes, (size_t)size, pool)))
             result = BAD_CHAIN;
-        }
+        else
+            count++;
+        OPENSSL_free(bytes);
+    }
     BIO_free(bio);
+    SSL_CREDENTIAL *own = SSL_CREDENTIAL_new_x509();
+    if (!result && (!own || !count || SSL_CREDENTIAL_set1_cert_chain(own, all, count) != 1))
+        result = BAD_CHAIN;
     if (!result) {
         bio = BIO_new_mem_buf(key, (int)key_length);
         /* An empty password, so that nobody is asked for one at the terminal. */
-        EVP_PKEY *own = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, (void *)"") : NULL;
-        if (!own)
+        EVP_PKEY *read = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, (void *)"") : NULL;
+        if (!read)
             result = BAD_KEY;
-        else if (SSL_CTX_use_PrivateKey(ctx, own) != 1 || SSL_CTX_check_private_key(ctx) != 1)
+        else if (SSL_CREDENTIAL_set1_private_key(own, read) != 1 || SSL_CTX_add1_credential(s->ctx, own) != 1)
             result = OTHER_KEY;
-        EVP_PKEY_free(own);
+        EVP_PKEY_free(read);
         BIO_free(bio);
     }
+    while (count)
+        CRYPTO_BUFFER_free(all[--count]);
+    SSL_CREDENTIAL_free(own);
     ERR_clear_error();
+    s->has_certificate |= !result;
     return result;
 }
 
@@ -347,19 +536,73 @@ int32_t bloodgate_tls_side(int32_t is_server, int32_t checks, const uint8_t *aut
             SSL_CTX_set_session_cache_mode(s->ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL);
             SSL_CTX_sess_set_new_cb(s->ctx, remember);
         }
-        /* The library would make the keys for sessions with the first one, and so others in each process after a fork. */
-        uint8_t keys[48];
-        if (is_server && (RAND_bytes(keys, sizeof keys) != 1 || SSL_CTX_set_tlsext_ticket_keys(s->ctx, keys, sizeof keys) != 1))
-            result = NO_MEMORY;
+        if (is_server) {
+            s->rules = (struct rules){12, 13, 0, 0, OF_12 | OF_13};
+            SSL_CTX_set_select_certificate_cb(s->ctx, select_side);
+            SSL_CTX_set_alpn_select_cb(s->ctx, select_protocol, s);
+            SSL_CTX_set_num_tickets(s->ctx, 1);
+            SSL_CTX_set_session_psk_dhe_timeout(s->ctx, 2 * TURN);
+            SSL_CTX_set_session_cache_mode(s->ctx, SSL_SESS_CACHE_OFF);
+            if (bloodgate_tls_renew(time(NULL)) || SSL_CTX_set_tlsext_ticket_key_cb(s->ctx, unlock) != 1)
+                result = NO_MEMORY;
+        }
         if (checks && !result)
             result = trust(s, authorities, authorities_length, checks == 2);
     }
     if (!result && chain_length)
-        result = show(s->ctx, chain, chain_length, key, key_length);
-    if (!result)
+        result = show(s, chain, chain_length, key, key_length);
+    if (!result) {
+        mark(s);
         return n;
+    }
     let_go(n);
     return result;
+}
+
+/* Another certificate for visitors who cannot use those before it. */
+int32_t bloodgate_tls_add(int32_t side, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
+    struct side *s = side_of(side);
+    return s ? show(s, chain, chain_length, key, key_length) : NO_MEMORY;
+}
+
+/* What a side asks of visitors: versions are 12 or 13, and names of ciphers have a colon between them. A version without a cipher in
+ * the list keeps all of its own. */
+int32_t bloodgate_tls_rules(int32_t side, int32_t oldest, int32_t newest, int32_t is_safe, int32_t needs_client, int32_t has_http2,
+                            const uint8_t *names, uint64_t length) {
+    struct side *s = side_of(side);
+    if (!s)
+        return NO_MEMORY;
+    uint32_t wanted = 0;
+    for (uint64_t from = 0; from < length;) {
+        const uint8_t *end = memchr(names + from, ':', length - from);
+        size_t size = end ? (size_t)(end - names - from) : length - from, i = 0;
+        while (i < CIPHERS && !(strlen(ciphers[i].name) == size && !memcmp(ciphers[i].name, names + from, size)) &&
+               !(strlen(ciphers[i].standard) == size && !memcmp(ciphers[i].standard, names + from, size)))
+            i++;
+        if (i == CIPHERS)
+            return BAD_CIPHER;
+        wanted |= 1u << i;
+        from += size + 1;
+    }
+    wanted |= (wanted & OF_13 ? 0 : OF_13) | (wanted & OF_12 ? 0 : OF_12);
+    s->rules = (struct rules){oldest, newest, is_safe, needs_client, wanted};
+    s->has_http2 = has_http2;
+    if (SSL_CTX_get_verify_mode(s->ctx) != SSL_VERIFY_NONE) {
+        /* So a browser offers only certificates that will do. */
+        STACK_OF(X509_NAME) *known = sk_X509_NAME_new_null();
+        for (uint32_t i = 0; known && i < s->count; i++) {
+            const uint8_t *at = s->all + s->authorities[i].at;
+            X509 *one = d2i_X509(NULL, &at, (long)s->authorities[i].length);
+            X509_NAME *name = one ? X509_NAME_dup(X509_get_subject_name(one)) : NULL;
+            if (name && !sk_X509_NAME_push(known, name))
+                X509_NAME_free(name);
+            X509_free(one);
+        }
+        SSL_CTX_set_client_CA_list(s->ctx, known);
+        ERR_clear_error();
+    }
+    mark(s);
+    return 0;
 }
 
 /* The caller needs a side no more. Its lines go on. */
@@ -425,6 +668,7 @@ int32_t bloodgate_tls_open(int32_t side, int32_t fd, const uint8_t *name, uint64
     l->ssl = ssl;
     l->fd = fd;
     l->side = side;
+    l->chosen = -1;
     l->serial = s->serial;
     l->length = length;
     memcpy(l->key, text, name_length + 1);
@@ -433,11 +677,11 @@ int32_t bloodgate_tls_open(int32_t side, int32_t fd, const uint8_t *name, uint64
     BIO_set_init(bio, 1);
     SSL_set_bio(ssl, bio, bio);
     SSL_set_shed_handshake_config(ssl, 1);
+    SSL_set_ex_data(ssl, line_index, l);
     if (s->is_server) {
         SSL_set_accept_state(ssl);
     } else {
         SSL_set_connect_state(ssl);
-        SSL_set_ex_data(ssl, line_index, l);
         uint8_t address[16];
         size_t bytes = inet_pton(AF_INET, text, address) == 1 ? 4 : inet_pton(AF_INET6, text, address) == 1 ? 16 : 0;
         SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
@@ -458,6 +702,25 @@ wrong:
     return -1;
 }
 
+/* Says whose certificate and rules a visitor gets, after a handshake that wants to know. */
+int32_t bloodgate_tls_choose(int32_t line, int32_t side) {
+    struct line *l = line_of(line);
+    struct side *s = side_of(side);
+    if (!l || !s || !s->is_server || !s->has_certificate || l->chosen >= 0)
+        return -1;
+    l->chosen = side;
+    s->users++;
+    return 0;
+}
+
+/* Sends what the library has kept back. It has no text of the caller. */
+static int catch_up(struct line *l) {
+    int n = SSL_write(l->ssl, "", 0);
+    l->is_behind = n < 0 && SSL_get_error(l->ssl, n) == SSL_ERROR_WANT_WRITE;
+    ERR_clear_error();
+    return !l->is_behind;
+}
+
 /* Goes on with the handshake. */
 int32_t bloodgate_tls_shake(int32_t line) {
     struct line *l = line_of(line);
@@ -466,13 +729,19 @@ int32_t bloodgate_tls_shake(int32_t line) {
     is_exact = 1;
     int done = SSL_do_handshake(l->ssl);
     is_exact = 0;
-    if (done == 1)
+    if (done == 1) {
+        /* A visitor gets the ticket at once. Many systems keep back its next small packet until something has come. */
+        if (side_of(l->side)->is_server)
+            catch_up(l);
         return DONE;
+    }
     int error = SSL_get_error(l->ssl, done);
     if (error == SSL_ERROR_WANT_READ)
         return WANTS_READ;
     if (error == SSL_ERROR_WANT_WRITE)
         return WANTS_WRITE;
+    if (error == SSL_ERROR_PENDING_CERTIFICATE)
+        return WANTS_SITE;
     l->why = why_of(l, error);
     l->ending = 2;
     ERR_clear_error();
@@ -510,17 +779,29 @@ int64_t bloodgate_tls_read(int32_t line, uint8_t *into, uint64_t room) {
     return l->ending == 0 ? BLOCKED : l->ending == 1 ? 0 : FAILED;
 }
 
-/* Sends two parts, one behind the other. What it did not take has to come again, with the same bytes in front. */
+/* Sends two parts, one behind the other. What it did not take has to come again, with the same bytes in front, but maybe fewer. */
 int64_t bloodgate_tls_write(int32_t line, const uint8_t *a, uint64_t a_length, const uint8_t *b, uint64_t b_length) {
     static uint8_t joined[RECORD];
     struct line *l = line_of(line);
     if (!l)
         return FAILED;
+    if (l->is_behind && !catch_up(l))
+        return BLOCKED;
     uint64_t sent = 0, all = a_length + b_length;
     while (sent < all) {
-        size_t size = all - sent < RECORD ? (size_t)(all - sent) : RECORD;
+        if (l->known) {
+            size_t again = all - sent < l->known ? (size_t)(all - sent) : l->known;
+            sent += again;
+            l->known -= again;
+            continue;
+        }
+        size_t left = all - sent < RECORD ? (size_t)(all - sent) : RECORD;
+        size_t size = l->held ? l->held : left;
         const uint8_t *from;
-        if (sent >= a_length) {
+        if (size > left) {
+            /* The library has made a record of it already, and looks at nothing but the length. */
+            from = joined;
+        } else if (sent >= a_length) {
             from = b + (sent - a_length);
         } else if (a_length - sent >= size) {
             from = a + sent;
@@ -532,13 +813,20 @@ int64_t bloodgate_tls_write(int32_t line, const uint8_t *a, uint64_t a_length, c
         }
         int n = SSL_write(l->ssl, from, (int)size);
         if (n > 0) {
+            l->held = 0;
+            if ((size_t)n > left) {
+                l->known = (size_t)n - left;
+                n = (int)left;
+            }
             sent += (uint64_t)n;
             continue;
         }
         int error = SSL_get_error(l->ssl, n);
         ERR_clear_error();
-        if (error == SSL_ERROR_WANT_WRITE)
+        if (error == SSL_ERROR_WANT_WRITE) {
+            l->held = size;
             return sent ? (int64_t)sent : BLOCKED;
+        }
         return FAILED;
     }
     return (int64_t)sent;
@@ -562,6 +850,85 @@ int32_t bloodgate_tls_is_resumed(int32_t line) {
     return l && SSL_session_reused(l->ssl);
 }
 
+static int32_t copy(const char *text, uint8_t *into, uint64_t room) {
+    size_t length = text ? strlen(text) : 0;
+    if (length > room)
+        length = room;
+    if (length)
+        memcpy(into, text, length);
+    return (int32_t)length;
+}
+
+static int32_t hex(const uint8_t *from, size_t length, const char *digits, uint8_t *into, uint64_t room) {
+    if (length > room / 2)
+        length = room / 2;
+    for (size_t i = 0; i < length; i++) {
+        into[2 * i] = (uint8_t)digits[from[i] >> 4];
+        into[2 * i + 1] = (uint8_t)digits[from[i] & 15];
+    }
+    return (int32_t)(2 * length);
+}
+
+/* Tells something about a line, and gives the length of that. */
+int32_t bloodgate_tls_fact(int32_t line, int32_t which, uint8_t *into, uint64_t room) {
+    struct line *l = line_of(line);
+    if (!l)
+        return -1;
+    if (which == NAME)
+        return copy(SSL_get_servername(l->ssl, TLSEXT_NAMETYPE_host_name), into, room);
+    if (which == VERSION)
+        return copy(SSL_get_version(l->ssl), into, room);
+    if (which == CIPHER) {
+        const SSL_CIPHER *cipher = SSL_get_current_cipher(l->ssl);
+        return copy(cipher ? SSL_CIPHER_get_name(cipher) : NULL, into, room);
+    }
+    if (which == GROUP) {
+        uint16_t group = SSL_get_group_id(l->ssl);
+        /* The names that OpenSSL gives them. */
+        return copy(group == SSL_GROUP_SECP256R1   ? "prime256v1"
+                    : group == SSL_GROUP_SECP384R1 ? "secp384r1"
+                                                   : SSL_get_group_name(group),
+                    into, room);
+    }
+    if (which == PROTOCOL) {
+        const uint8_t *name;
+        unsigned length;
+        SSL_get0_alpn_selected(l->ssl, &name, &length);
+        if (length > room)
+            length = 0;
+        if (length)
+            memcpy(into, name, length);
+        return (int32_t)length;
+    }
+    X509 *one = SSL_get_peer_certificate(l->ssl);
+    if (!one)
+        return 0;
+    int32_t result = 0;
+    if (which == SUBJECT || which == ISSUER) {
+        BIO *bio = BIO_new(BIO_s_mem());
+        const uint8_t *text;
+        size_t length;
+        X509_NAME *name = which == SUBJECT ? X509_get_subject_name(one) : X509_get_issuer_name(one);
+        if (bio && X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253) >= 0 && BIO_mem_contents(bio, &text, &length)) {
+            result = (int32_t)(length < room ? length : room);
+            if (result)
+                memcpy(into, text, (size_t)result);
+        }
+        BIO_free(bio);
+    } else if (which == SERIAL) {
+        const ASN1_INTEGER *number = X509_get0_serialNumber(one);
+        result = hex(ASN1_STRING_get0_data(number), (size_t)ASN1_STRING_length(number), "0123456789ABCDEF", into, room);
+    } else if (which == PRINT) {
+        uint8_t digest[SHA_DIGEST_LENGTH];
+        unsigned length;
+        if (X509_digest(one, EVP_sha1(), digest, &length) == 1)
+            result = hex(digest, length, "0123456789abcdef", into, room);
+    }
+    X509_free(one);
+    ERR_clear_error();
+    return result;
+}
+
 /* Says that nothing more goes out. */
 int32_t bloodgate_tls_end(int32_t line) {
     struct line *l = line_of(line);
@@ -581,6 +948,8 @@ int32_t bloodgate_tls_close(int32_t line) {
     bloodgate_tls_end(line);
     SSL_free(l->ssl);
     let_go(l->side);
+    if (l->chosen >= 0)
+        let_go(l->chosen);
     free(l);
     lines[line] = NULL;
     return 0;

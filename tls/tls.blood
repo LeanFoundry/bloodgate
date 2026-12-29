@@ -15,12 +15,31 @@ pub extern service Engine {
     fn end(line: i32) -> i32 = "bloodgate_tls_end"
     fn close(line: i32) -> i32 = "bloodgate_tls_close"
     fn count() -> i32 = "bloodgate_tls_count"
+    fn rules(side: i32, oldest: i32, newest: i32, is_safe: i32, needs_client: i32, has_http2: i32, ciphers: [u8]) -> i32 = "bloodgate_tls_rules"
+    fn add(side: i32, chain: [u8], key: [u8]) -> i32 = "bloodgate_tls_add"
+    fn choose(line: i32, side: i32) -> i32 = "bloodgate_tls_choose"
+    fn fact(line: i32, which: i32, mut into: [u8]) -> i32 = "bloodgate_tls_fact"
+    fn renew(time: i64) -> i32 = "bloodgate_tls_renew"
 }
 
 /// What [[Engine.shake]] says.
 pub const DONE: i32 = 0
 pub const WANTS_READ: i32 = 1
 pub const WANTS_WRITE: i32 = 2
+/// The visitor has said which name it wants, and [[Engine.choose]] has to say whose certificate it gets. Only on a side without one.
+pub const WANTS_SITE: i32 = 3
+
+/// What [[Engine.fact]] tells about a line, as text. It gives the length, which is 0 if there is nothing to tell.
+pub const NAME: i32 = 0
+pub const VERSION: i32 = 1
+pub const CIPHER: i32 = 2
+pub const GROUP: i32 = 3
+pub const PROTOCOL: i32 = 4
+/// These are about the certificate of a visitor.
+pub const SUBJECT: i32 = 5
+pub const ISSUER: i32 = 6
+pub const SERIAL: i32 = 7
+pub const PRINT: i32 = 8
 
 /// What [[Engine.read]] and [[Engine.write]] say if they have nothing done.
 pub const BLOCKED: i64 = -1
@@ -78,6 +97,7 @@ pub fn trouble_of(side: i32) -> str {
         -4 => "the certificate cannot be read. It has to be a text that begins with BEGIN CERTIFICATE"
         -5 => "the key cannot be read. It has to be a text that begins with BEGIN PRIVATE KEY, without a password"
         -6 => "the key belongs to another certificate"
+        -7 => "one of the ciphers is not known"
         _ => "there is not enough memory"
     }
 }
