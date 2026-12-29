@@ -32,6 +32,9 @@ priv const REST: u64 = 100
 /// Without anything to wait for, the loop still looks around so often.
 priv const QUIET: u64 = 60_000
 
+/// While visitors come all the time, memory that nobody uses goes back this often.
+priv const OFTEN: u64 = 5000
+
 /// Words of the keeper. The number of a log is added to the last one.
 const LEAVE: u64 = 1
 const STOP: u64 = 2
@@ -173,6 +176,8 @@ struct Worker {
     /// How many requests there were then, and whether nobody has come since.
     seen: u64 = 0
     is_trimmed: bool = false
+    /// When memory went back last.
+    trimmed: u64 = 0
     is_leaving: bool = false
     /// Nobody comes in before this, or 0.
     rests: u64 = 0
@@ -845,8 +850,8 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         let now = w.now.steady
         if w.soonest < now + time { time = if w.soonest > now + GRAIN { w.soonest - now } else { GRAIN } }
         for log in w.logs { if !log.lines.is_empty() && time > WRITTEN { time = WRITTEN } }
-        // Their memory goes back soon.
-        if !w.desk.encoders.all.is_empty() && time > 1000 { time = 1000 }
+        // Their memory goes back soon, and so does that of requests, even if nobody comes any more.
+        if (!w.desk.encoders.all.is_empty() || !w.is_trimmed || w.requests != w.seen) && time > 1000 { time = 1000 }
         if !w.again.is_empty() { time = 0 }
         let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(time * 1_000_000))?
         w.now = look(w.now)
@@ -889,7 +894,11 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             w.desk.files.tidy(w.now.steady)
             // Much of what a wave of visitors needed is free now, but the system does not have it yet.
             let is_quiet = w.requests == w.seen
-            if w.desk.encoders.tidy(w.now.steady) || is_quiet && !w.is_trimmed { let _ = sys.Linux.trim() }
+            let is_due = !is_quiet && w.now.steady >= w.trimmed + OFTEN
+            if w.desk.encoders.tidy(w.now.steady) || is_quiet && !w.is_trimmed || is_due {
+                let _ = sys.Linux.trim()
+                w.trimmed = w.now.steady
+            }
             w.is_trimmed = is_quiet
             w.seen = w.requests
         }

@@ -241,3 +241,46 @@ test "a worker rests while there are too many open files, and goes on afterwards
         expect(std.text.from_utf8_lossy(answer.into_vec()).ends_with("here"), "whoever waited gets an answer")?
     }
 }
+
+/// How much memory a process holds, in pages of 4 KB.
+priv fn held_by(process: str) -> u64 needs { std.sys.Fs } {
+    let words = (std.sys.Fs.read_text("/proc/$process/statm") ?? "0 0").split(" ")
+    std.num.parse_u64(words[1]) ?? 0
+}
+
+test "the memory of large requests goes back, whether others come or not" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-memory"
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://a.test {\n listen unix:$door\n = / respond 200 here\n app unix:$place/nobody\n}\n")?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(talk(door, LAST_ONE).ends_with("here"), "an answer")?
+        let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
+        let worker = std.text.trim(children).clone()
+        let before = held_by(worker)
+        let some = "0123456789".repeat(90_000)
+        for is_quiet in [true, false] {
+            let visitors: Vec<i32> = []
+            for _ in 0..8 {
+                let visitor = std.sys.Unix.connect(door)?
+                std.sys.Net.send(visitor, std.bytes.of_str("POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Length: 1000000\r\n\r\n$some")) ?? ()
+                visitors.push(std.os.into_raw(move visitor))
+            }
+            wait_a_moment()
+            let most = held_by(worker)
+            for visitor in visitors { let _ = sys.Linux.close(visitor) }
+            expect(most > before + 1500, "the server holds what has come: $most pages after $before")?
+            let rounds: u64 = if is_quiet { 60 } else { 130 }
+            for _ in 0..rounds {
+                wait_a_moment()
+                if !is_quiet { let _ = talk(door, LAST_ONE) }
+            }
+            let after = held_by(worker)
+            expect(after < before + 500, "it has given it back, quiet $is_quiet: $after pages after $before and $most")?
+        }
+    }
+}

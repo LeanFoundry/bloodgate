@@ -226,6 +226,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     // Those from before let nobody in any more once there are others, and end with their last answers.
     let old = k.mates.len()
     k.empty.clear()
+    let _ = std.mem.trim_heap()
     for place in 0..k.workers { k.start_at(place) }
     let leaving: Vec<i32> = []
     for i in 0..old {
@@ -331,6 +332,8 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
         announce(why)
         return 1
     } }
+    // Otherwise a worker fills what is free in the pages that it shares with this process, and each such page is there twice.
+    let _ = std.mem.trim_heap()
     for place in 0..k.workers { k.start_at(place) }
     if (try k.write_number()) is .Err(refused) {
         announce(refused.why)
@@ -339,7 +342,6 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
         return 1
     }
     for door in k.doors { announce("listening on ${door.name}") }
-    let _ = std.mem.trim_heap()
     k.stay() catch { std.sys.IoError { kind, .. } => {
         announce("the server cannot go on: ${kind.message()}")
         k.tell(STOP, -1)
