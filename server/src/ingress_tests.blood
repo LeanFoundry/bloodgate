@@ -13,7 +13,7 @@ test "what follows the Ingresses says what it does not understand" {
 
 /// What there is of each kind at first. What is written into the file with the name of the kind is told as a change.
 priv fn first_of(path: str) -> (str, str) {
-    if path.contains("/ingresses") { return ("ingresses", "{\"metadata\":{\"name\":\"i\",\"namespace\":\"n\",\"resourceVersion\":\"4\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"rules\":[{\"host\":\"a.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}}]}}") }
+    if path.contains("/ingresses") { return ("ingresses", "{\"metadata\":{\"name\":\"i\",\"namespace\":\"n\",\"resourceVersion\":\"4\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"rules\":[{\"host\":\"a.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}},{\"host\":\"*.w.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}}]}}") }
     if path.contains("/services") { return ("services", "{\"metadata\":{\"name\":\"s\",\"namespace\":\"n\"},\"spec\":{\"ports\":[{\"port\":80}]}}") }
     if path.contains("/endpointslices") { return ("endpointslices", "") }
     ("secrets", "")
@@ -116,6 +116,8 @@ test "what changes in a cluster arrives at the server beside it" {
         expect((std.sys.Fs.read_text("$place/patched")?).starts_with("PATCH /apis/networking.k8s.io/v1/namespaces/n/ingresses/i/status "), "where the status goes")?
         tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\""))
         expect(asks_ingress("a.test", "from the pod"), "a pod is there")?
+        expect(asks_ingress("one.w.test", "from the pod"), "a star stands for one name")?
+        expect(asks_ingress("two.one.w.test", " 404 "), "a star does not stand for two names")?
         // A certificate that is no certificate costs nothing but itself.
         tell_change(place, "secrets", "ADDED", "{\"metadata\":{\"name\":\"c\",\"namespace\":\"n\",\"resourceVersion\":\"7\"},\"data\":{\"tls.crt\":\"eA==\",\"tls.key\":\"eA==\"}}")
         tell_change(place, "endpointslices", "DELETED", pods("8", ""))

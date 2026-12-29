@@ -267,7 +267,7 @@ priv fn Maker.write_host(m: Maker, host: Host, mut text: str) {
     if host.name.starts_with("*.") {
         // In our language the star stands for any number of names.
         let end = host.name[1..host.name.len()].clone().replace(".", "\\.")
-        text.push("    if {host} is not ~^[^.]+$end$ { ${m.rest} }\n")
+        text.push("    if {host} !~ ^[^.]+$end$ { ${m.rest} }\n")
     }
     let has_all = false
     for way in host.ways {

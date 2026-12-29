@@ -103,7 +103,7 @@ test "a host with a star stands for one name more, and the default backend answe
     let made = routes(cluster, Options {})
     assert unless(made.said.is_empty(), "${made.said}") == ""
     assert unless(made.text.contains("\"*.a.test\" {\n    listen 8000\n"), made.text) == ""
-    assert unless(made.text.contains("    if {host} is not ~^[^.]+\\.a\\.test$ { app shop.api.80 }\n    = \"/x\" app shop.web.80\n    /* app shop.api.80\n}"), made.text) == ""
+    assert unless(made.text.contains("    if {host} !~ ^[^.]+\\.a\\.test$ { app shop.api.80 }\n    = \"/x\" app shop.web.80\n    /* app shop.api.80\n}"), made.text) == ""
     assert unless(made.text.contains("* {\n    listen 8000\n    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }\n    /* app shop.api.80\n}"), made.text) == ""
 }
 
