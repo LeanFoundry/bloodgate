@@ -1,0 +1,159 @@
+/// The objects of Kubernetes that matter here, with the fields that matter. All others are skipped when they are read.
+/// What the cluster may leave out or send as `null` is an `Option`.
+namespace controller
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Labels {
+    @std.Json(rename: "kubernetes.io/service-name") pub service: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Notes {
+    /// How a class was written before there was a field for it.
+    @std.Json(rename: "kubernetes.io/ingress.class") pub class: Option<str> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Meta {
+    @std.Json(rename_all: "camelCase") pub name: str = ""
+    /// The namespace, which is a word of Blood.
+    @std.Json(rename: "namespace") pub space: str = ""
+    pub resource_version: str = ""
+    pub creation_timestamp: Option<str> = .None
+    pub labels: Option<Labels> = .None
+    pub annotations: Option<Notes> = .None
+}
+
+/// A port of a service, by its name or its number.
+@derive(std.Json, std.Eq, std.Default)
+pub struct PortOf {
+    pub name: str = ""
+    pub number: u16 = 0
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ServiceOf {
+    pub name: str = ""
+    pub port: Option<PortOf> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Backend { pub service: Option<ServiceOf> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct PathRule {
+    @std.Json(rename_all: "camelCase") pub path: str = ""
+    pub path_type: str = ""
+    pub backend: Backend = Backend {}
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Paths { pub paths: Option<Vec<PathRule>> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Rule {
+    pub host: str = ""
+    pub http: Option<Paths> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct TlsOf {
+    @std.Json(rename_all: "camelCase") pub hosts: Option<Vec<str>> = .None
+    pub secret_name: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct IngressSpec {
+    @std.Json(rename_all: "camelCase") pub ingress_class_name: Option<str> = .None
+    pub default_backend: Option<Backend> = .None
+    pub rules: Option<Vec<Rule>> = .None
+    pub tls: Option<Vec<TlsOf>> = .None
+}
+
+/// Where a load balancer is reached.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Point {
+    @std.Json(omit_empty) pub ip: str = ""
+    @std.Json(omit_empty) pub hostname: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Points { pub ingress: Option<Vec<Point>> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Status { @std.Json(rename_all: "camelCase") pub load_balancer: Option<Points> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Ingress {
+    pub metadata: Meta = Meta {}
+    pub spec: Option<IngressSpec> = .None
+    pub status: Option<Status> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ServicePort {
+    pub name: str = ""
+    pub port: u16 = 0
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct ServiceSpec { pub ports: Option<Vec<ServicePort>> = .None }
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Service {
+    pub metadata: Meta = Meta {}
+    pub spec: Option<ServiceSpec> = .None
+    pub status: Option<Status> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Conditions {
+    pub ready: Option<bool> = .None
+    pub serving: Option<bool> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Endpoint {
+    pub addresses: Option<Vec<str>> = .None
+    pub conditions: Option<Conditions> = .None
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct EndpointPort {
+    pub name: Option<str> = .None
+    pub port: Option<u16> = .None
+}
+
+/// Some of the pods behind a service. A service with many has several of these.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Slice {
+    @std.Json(rename_all: "camelCase") pub metadata: Meta = Meta {}
+    pub address_type: str = ""
+    pub endpoints: Option<Vec<Endpoint>> = .None
+    pub ports: Option<Vec<EndpointPort>> = .None
+}
+
+/// A certificate and its key, in base64.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Pair {
+    @std.Json(rename: "tls.crt") pub chain: str = ""
+    @std.Json(rename: "tls.key") pub key: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Default)
+pub struct Secret {
+    pub metadata: Meta = Meta {}
+    pub data: Option<Pair> = .None
+}
+
+/// Everything that is known about a cluster. The keys are `namespace/name`.
+pub struct Cluster {
+    pub ingresses: Map<str, Ingress> = Map.new()
+    pub services: Map<str, Service> = Map.new()
+    pub slices: Map<str, Slice> = Map.new()
+    pub secrets: Map<str, Secret> = Map.new()
+    /// Why the certificate in a Secret cannot be used.
+    pub refused: Map<str, str> = Map.new()
+}
+
+pub fn Meta.key(meta: Meta) -> str { "${meta.space}/${meta.name}" }

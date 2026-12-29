@@ -1,0 +1,6 @@
+/// `controller`: what a Kubernetes cluster says about its Ingresses, and the configuration that follows from it (`namespace controller`).
+Package {
+    name: "controller"
+    src: "."
+    caps: []
+}

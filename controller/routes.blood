@@ -1,0 +1,317 @@
+/// The configuration that follows from the Ingresses of a cluster.
+namespace controller
+
+pub struct Options {
+    /// The class of the Ingresses that count.
+    pub class: str = "bloodgate"
+    pub http_port: u16 = 8000
+    pub https_port: u16 = 8443
+    /// Where the files of certificates lie.
+    pub folder: str = ""
+    /// The Secret with the certificate for hosts that have none of their own, as `namespace/name`. Without it they have no https.
+    pub certificate: str = ""
+}
+
+/// A certificate and its key, for the files `name.pem` and `name.key`.
+pub struct Files {
+    pub name: str
+    pub chain: Vec<u8>
+    pub key: Vec<u8>
+}
+
+pub struct Routes {
+    pub text: str = ""
+    pub files: Vec<Files> = []
+    /// What is wrong with the Ingresses. Everything else is served.
+    pub said: Vec<str> = []
+}
+
+/// What answers: the lines that a block holds.
+priv struct Way {
+    path: str
+    is_exact: bool
+    does: str
+    from: str
+}
+
+priv struct Host {
+    name: str
+    ways: Vec<Way> = []
+    files: str = ""
+}
+
+priv struct Maker {
+    options: Options
+    hosts: Vec<Host> = []
+    /// Where a host stands in the list.
+    places: Map<str, u64> = Map.new()
+    /// The slices of each service.
+    slices: Map<str, Vec<str>> = Map.new()
+    groups: Map<str, Vec<str>> = Map.new()
+    /// The names of the files for each Secret that is used.
+    pairs: Map<str, str> = Map.new()
+    /// What answers when nothing else does.
+    rest: str = ""
+    made: Routes = Routes {}
+}
+
+/// Behind another proxy, visitors may have come with https. Only addresses that "trust" names can say so: for others, {client} is {peer}.
+priv const SAYS_HTTPS: str = "    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }\n"
+
+/// Whether an Ingress says that this class is meant.
+pub fn Ingress.is_of(one: Ingress, class: str) -> bool {
+    if one.spec is .Some(spec) && spec.ingress_class_name is .Some(named) { return named == class }
+    one.metadata.annotations is .Some(notes) && notes.class is .Some(old) && old == class
+}
+
+pub fn routes(cluster: Cluster, options: Options) -> Routes {
+    let m = Maker { options: options.clone() }
+    for slice in cluster.slices.values_view() {
+        if slice.metadata.labels is .Some(labels) && labels.service is .Some(service) {
+            m.slices.push_entry("${slice.metadata.space}/$service", slice.metadata.key())
+        }
+    }
+    // The key makes the order the same each time.
+    let order: Vec<(str, str)> = []
+    for one in cluster.ingresses.values_view() {
+        if one.is_of(options.class) { order.push((one.metadata.creation_timestamp.clone() ?? "", one.metadata.key())) }
+    }
+    order.sort()
+    for one in order {
+        if cluster.ingresses.get_view(one.1) is .Some(found) { m.add(cluster, found, one.1) }
+    }
+    m.write(cluster)
+    m.made
+}
+
+priv fn Maker.say(mut m: Maker, from: str, line: str) { m.made.said.push("Ingress $from: $line") }
+
+priv fn Maker.add(mut m: Maker, cluster: Cluster, one: Ingress, key: str) {
+    let .Some(spec) = one.spec else { return }
+    if m.rest == "" && spec.default_backend is .Some(backend) { m.rest = m.does(cluster, one, backend, "the default backend") }
+    for rule in spec.rules ?? [] {
+        let name = rule.host.ascii_lower_str()
+        if name != "" && !is_host(name) {
+            m.say(key, "${std.json.encode(rule.host)} is no host, so its rules are left out")
+            continue
+        }
+        let place = m.places.lookup(name) ?? m.hosts.len()
+        if place == m.hosts.len() {
+            m.places.insert(name.clone(), place)
+            m.hosts.push(Host { name: name.clone() })
+        }
+        if name != "" && m.hosts[place].files == "" { m.hosts[place].files = m.files_for(cluster, one, spec, name) }
+        let .Some(http) = rule.http else { continue }
+        for path in http.paths ?? [] {
+            let is_exact = path.path_type == "Exact"
+            let written = if path.path == "" { "/" } else { path.path.clone() }
+            if !is_path(written) {
+                m.say(key, "${std.json.encode(path.path)} is no path that can be served, so it is left out")
+                continue
+            }
+            // "/foo" and "/foo/" are the same prefix.
+            if !is_exact && written.ends_with("/") { written = written[0..written.len() - 1].clone() }
+            let shown = "\"${if name == "" { "*" } else { name.clone() }}${if written == "" { "/" } else { written.clone() }}\""
+            let older = ""
+            for way in m.hosts[place].ways { if way.is_exact == is_exact && way.path == written { older = way.from.clone() } }
+            if older != "" {
+                m.say(key, "$shown belongs to ${if older == key { "another path of the same Ingress" } else { "the older Ingress $older" }}")
+                continue
+            }
+            let does = m.does(cluster, one, path.backend, shown)
+            m.hosts[place].ways.push(Way { path: written, is_exact, does, from: key.clone() })
+        }
+    }
+}
+
+/// The line that has a backend answer.
+priv fn Maker.does(mut m: Maker, cluster: Cluster, one: Ingress, backend: Backend, shown: str) -> str {
+    let key = one.metadata.key()
+    let .Some(service) = backend.service else {
+        m.say(key, "only services can answer, so $shown answers 503")
+        return "respond 503"
+    }
+    let wanted = service.port.clone() ?? PortOf {}
+    let whole = "${one.metadata.space}/${service.name}"
+    let port: Option<ServicePort> = .None
+    if cluster.services.get_view(whole) is .Some(found) && found.spec is .Some(spec) {
+        for each in spec.ports ?? [] {
+            if port.is_none() && (if wanted.name != "" { each.name == wanted.name } else { each.port == wanted.number }) { port = .Some(each.clone()) }
+        }
+    }
+    let .Some(port) = port else {
+        let named = if wanted.name != "" { "\"${wanted.name}\"" } else { "${wanted.number}" }
+        m.say(key, "there is no service \"${service.name}\" with the port $named, so $shown answers 503")
+        return "respond 503"
+    }
+    let group = "${one.metadata.space}.${service.name}.${port.port}"
+    if !m.groups.contains(group) { m.groups.insert(group.clone(), m.pods(cluster, whole, port.name)) }
+    if m.groups.get_view(group) is .Some(pods) && pods.is_empty() { return "respond 503" }
+    "app $group"
+}
+
+/// The addresses of the pods that answer at a port: those that are ready, or if none is, those that still work while they end.
+priv fn Maker.pods(m: Maker, cluster: Cluster, service: str, port: str) -> Vec<str> {
+    // A service with two families has all its pods in both.
+    for family in ["IPv4", "IPv6"] {
+        for is_last_choice in [false, true] {
+            let found: Vec<str> = []
+            for key in m.slices.lookup(service) ?? [] {
+                let .Some(slice) = cluster.slices.get_view(key) else { continue }
+                if slice.address_type != family { continue }
+                let number: u16 = 0
+                for each in slice.ports ?? [] { if (each.name.clone() ?? "") == port { number = each.port ?? 0 } }
+                if number == 0 { continue }
+                for end in slice.endpoints ?? [] {
+                    let state = end.conditions.clone() ?? Conditions {}
+                    // What is not said counts as ready.
+                    if !(if is_last_choice { state.serving ?? false } else { state.ready ?? true }) { continue }
+                    let addresses = end.addresses.clone() ?? []
+                    if addresses.is_empty() || (try std.sys.IpAddr.parse(addresses[0])).is_err() { continue }
+                    let written = if family == "IPv6" { "[${addresses[0]}]:$number" } else { "${addresses[0]}:$number" }
+                    // While a pod moves to another slice, both have it.
+                    if !found.contains(written) { found.push(written) }
+                }
+            }
+            if !found.is_empty() {
+                found.sort()
+                return found
+            }
+        }
+    }
+    []
+}
+
+/// The name of the files with the certificate that an Ingress has for a host.
+priv fn Maker.files_for(mut m: Maker, cluster: Cluster, one: Ingress, spec: IngressSpec, host: str) -> str {
+    for tls in spec.tls ?? [] {
+        let hosts = tls.hosts.clone() ?? []
+        let is_meant = hosts.is_empty()
+        for name in hosts { if covers(name.ascii_lower_str(), host) { is_meant = true } }
+        if !is_meant || tls.secret_name == "" { continue }
+        let files = m.pair(cluster, "${one.metadata.space}/${tls.secret_name}") catch { NoPair { why } => {
+            m.say(one.metadata.key(), "there is no certificate \"${tls.secret_name}\"$why, so \"$host\" has none")
+            continue
+        } }
+        return files
+    }
+    ""
+}
+
+priv struct NoPair { why: str }
+
+/// Has the files of a Secret written, and gives their name. What they hold is part of it, so a new certificate has new files.
+priv fn Maker.pair(mut m: Maker, cluster: Cluster, key: str) -> str fails { NoPair } {
+    if m.pairs.lookup(key) is .Some(known) { return known }
+    if cluster.refused.lookup(key) is .Some(why) { fail NoPair { why: " that can be used ($why)" } }
+    let missing = " in a Secret of the type kubernetes.io/tls"
+    let .Some(secret) = cluster.secrets.get_view(key) else { fail NoPair { why: missing } }
+    let .Some((chain, private)) = secret.pair() else { fail NoPair { why: missing } }
+    let all = chain.clone()
+    all.push_bytes(private)
+    let name = "${secret.metadata.space}.${secret.metadata.name}."
+    for byte in std.crypto.sha256(all)[0..8] {
+        name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte >> 4).to_u64()).to_u32()))
+        name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte & 15).to_u64()).to_u32()))
+    }
+    m.made.files.push(Files { name: name.clone(), chain, key: private })
+    m.pairs.insert(key.clone(), name.clone())
+    name
+}
+
+/// The certificate and the key that a Secret holds.
+pub fn Secret.pair(secret: Secret) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some(data) = secret.data else { return .None }
+    let chain = std.enc.base64_decode_vec(std.bytes.of_str(data.chain), .Standard) ?? []
+    let key = std.enc.base64_decode_vec(std.bytes.of_str(data.key), .Standard) ?? []
+    if chain.is_empty() || key.is_empty() { .None } else { .Some((chain, key)) }
+}
+
+priv fn Maker.write(mut m: Maker, cluster: Cluster) {
+    if m.options.certificate != "" {
+        let usual = m.pair(cluster, m.options.certificate) catch { NoPair { why } => {
+            m.made.said.push("there is no certificate \"${m.options.certificate}\"$why, so hosts without one of their own have no https")
+            ""
+        } }
+        for host in mut m.hosts { if host.files == "" { host.files = usual.clone() } }
+        if !m.places.contains("") { m.hosts.push(Host { name: "", files: usual }) }
+    } else if !m.places.contains("") {
+        m.hosts.push(Host { name: "" })
+    }
+    if m.rest == "" { m.rest = "respond 404" }
+    let text = ""
+    let names = m.groups.keys()
+    names.sort()
+    for name in names {
+        let pods = m.groups.lookup(name) ?? []
+        if pods.is_empty() { continue }
+        text.push("group $name {\n")
+        for pod in pods { text.push("    $pod\n") }
+        text.push("}\n")
+    }
+    // Who gives no host stands for all others, and that reads best at the end.
+    for is_last in [false, true] {
+        for host in m.hosts { if (host.name == "") == is_last { m.write_host(host, mut text) } }
+    }
+    m.made.text = text
+}
+
+priv fn Maker.write_host(m: Maker, host: Host, mut text: str) {
+    text.push("${if host.name == "" { "*" } else { "\"${host.name}\"" }} {\n    listen ${m.options.http_port}\n")
+    if host.files != "" {
+        let path = "${m.options.folder}/${host.files}"
+        text.push("    listen ${m.options.https_port} tls\n    certificate $path.pem $path.key\n")
+    }
+    if !host.ways.is_empty() || m.rest != "respond 404" { text.push(SAYS_HTTPS) }
+    if host.name.starts_with("*.") {
+        // In our language the star stands for any number of names.
+        let end = host.name[1..host.name.len()].clone().replace(".", "\\.")
+        text.push("    if {host} is not ~^[^.]+$end$ { ${m.rest} }\n")
+    }
+    let has_all = false
+    for way in host.ways {
+        if way.is_exact {
+            text.push("    = \"${way.path}\" ${way.does}\n")
+        } else if way.path == "" {
+            has_all = true
+            text.push("    /* ${way.does}\n")
+        } else {
+            let is_taken = false
+            for other in host.ways { if other.is_exact && other.path == way.path { is_taken = true } }
+            if !is_taken { text.push("    = \"${way.path}\" ${way.does}\n") }
+            text.push("    \"${way.path}/*\" ${way.does}\n")
+        }
+    }
+    if !has_all { text.push("    /* ${m.rest}\n") }
+    text.push("}\n")
+}
+
+/// Whether a host in the part about certificates means this one. A star stands for one name.
+priv fn covers(name: str, host: str) -> bool {
+    if name == host { return true }
+    if !name.starts_with("*.") { return false }
+    let .Ok(dot) = (try host.find(".")) else { return false }
+    dot > 0 && host[dot..host.len()] == name[1..name.len()]
+}
+
+/// Letters, digits and hyphens between dots, and perhaps a star as the first name. Nothing of it means anything else in a configuration.
+priv fn is_host(name: str) -> bool {
+    let bare = if name.starts_with("*.") { name[2..name.len()].clone() } else { name.clone() }
+    if bare.len() > 253 { return false }
+    for part in bare.split(".") {
+        if part.is_empty() { return false }
+        for c in std.bytes.of_str(part) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false } }
+    }
+    true
+}
+
+/// Whether a path can stand between quotation marks and means only itself there.
+priv fn is_path(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") { return false }
+    let others: view str = "/-._~!$&'()+,;=:@"
+    for c in std.bytes.of_str(path) {
+        let is_plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        if !is_plain && std.text.find_byte_from(others, 0, { b => b == c }).is_none() { return false }
+    }
+    true
+}

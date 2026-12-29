@@ -1,0 +1,143 @@
+/// The rules are those of the Kubernetes documentation of Ingress: its table of path types, its hosts and its default backend.
+namespace controller
+
+/// Says what it is about if something is not so.
+priv fn unless(is_so: bool, what: str) -> str { if is_so { "" } else { "not as expected: $what" } }
+
+priv fn ingress(text: str) -> Ingress { std.json.decode<Ingress>(text) ?? Ingress {} }
+
+priv fn rule(host: str, paths: [(str, str, str)]) -> str {
+    let all: Vec<str> = []
+    for one in paths { all.push("{\"path\":\"${one.0}\",\"pathType\":\"${one.1}\",\"backend\":{\"service\":{\"name\":\"${one.2}\",\"port\":{\"name\":\"http\"}}}}") }
+    "{${if host == "" { "" } else { "\"host\":\"$host\"," }}\"http\":{\"paths\":[${std.text.join(all, ",")}]}}"
+}
+
+priv fn add(mut cluster: Cluster, name: str, since: str, spec: str) {
+    let one = ingress("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"creationTimestamp\":\"$since\"},\"spec\":$spec}")
+    cluster.ingresses.insert(one.metadata.key(), one)
+}
+
+/// A service `name` with a port 80 that is called http, and pods that listen at 8080.
+priv fn serve(mut cluster: Cluster, name: str, pods: [(str, str)]) {
+    let ends: Vec<str> = []
+    for pod in pods { ends.push("{\"addresses\":[\"${pod.0}\"],\"conditions\":${pod.1}}") }
+    let service = std.json.decode<Service>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\"},\"spec\":{\"ports\":[{\"name\":\"http\",\"port\":80}]}}") ?? Service {}
+    let list = if ends.is_empty() { "null" } else { "[${std.text.join(ends, ",")}]" }
+    let slice = std.json.decode<Slice>("{\"metadata\":{\"name\":\"$name-x\",\"namespace\":\"shop\",\"labels\":{\"kubernetes.io/service-name\":\"$name\"}},\"addressType\":\"IPv4\",\"endpoints\":$list,\"ports\":[{\"name\":\"http\",\"port\":8080,\"protocol\":\"TCP\"}]}") ?? Slice {}
+    cluster.services.insert(service.metadata.key(), service)
+    cluster.slices.insert(slice.metadata.key(), slice)
+}
+
+priv fn shop() -> Cluster {
+    let cluster = Cluster {}
+    serve(mut cluster, "web", [("10.0.0.2", "{\"ready\":true}"), ("10.0.0.1", "{}")])
+    serve(mut cluster, "api", [("10.0.0.3", "{\"ready\":true}")])
+    cluster
+}
+
+const HEAD: str = "\"a.test\" {
+    listen 8000
+    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }
+"
+const REST: str = "* {
+    listen 8000
+    /* respond 404
+}
+"
+
+test "a prefix also stands for its path alone, and an exact path only for itself" {
+    let cluster = shop()
+    add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", [("/foo/", "Prefix", "web"), ("/foo", "Exact", "api"), ("/bar", "Prefix", "api"), ("/", "Prefix", "web")])}]}")
+    let made = routes(cluster, Options {})
+    assert unless(made.said.is_empty(), "${made.said}") == ""
+    let wanted = "group shop.api.80 {\n    10.0.0.3:8080\n}\ngroup shop.web.80 {\n    10.0.0.1:8080\n    10.0.0.2:8080\n}\n$HEAD    \"/foo/*\" app shop.web.80
+    = \"/foo\" app shop.api.80
+    = \"/bar\" app shop.api.80
+    \"/bar/*\" app shop.api.80
+    /* app shop.web.80
+}
+$REST"
+    assert made.text == wanted
+}
+
+test "only Ingresses of this class count, also those that say it in the old way" {
+    let cluster = shop()
+    let web = rule("a.test", [("/", "Prefix", "web")])
+    add(mut cluster, "other", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"traefik\",\"rules\":[$web]}")
+    add(mut cluster, "none", "2026-01-01T00:00:00Z", "{\"rules\":[$web]}")
+    assert unless(routes(cluster, Options {}).text == REST, routes(cluster, Options {}).text) == ""
+    let old = ingress("{\"metadata\":{\"name\":\"old\",\"namespace\":\"shop\",\"annotations\":{\"kubernetes.io/ingress.class\":\"bloodgate\",\"x\":\"y\"}},\"spec\":{\"rules\":[$web]}}")
+    cluster.ingresses.insert(old.metadata.key(), old)
+    assert unless(routes(cluster, Options {}).text.contains("/* app shop.web.80"), "the old way") == ""
+}
+
+test "without a pod that is ready, one that still answers is asked, and otherwise the answer is 503" {
+    let cluster = shop()
+    add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", [("/", "Prefix", "web")])}]}")
+    serve(mut cluster, "web", [("10.0.0.1", "{\"ready\":true,\"serving\":true}"), ("10.0.0.2", "{\"ready\":false,\"serving\":true}"), ("10.0.0.4", "{\"ready\":false,\"serving\":false}")])
+    assert unless(routes(cluster, Options {}).text.contains("{\n    10.0.0.1:8080\n}"), routes(cluster, Options {}).text) == ""
+    serve(mut cluster, "web", [("10.0.0.2", "{\"ready\":false,\"serving\":true}"), ("10.0.0.4", "{\"ready\":false,\"serving\":false}")])
+    assert unless(routes(cluster, Options {}).text.contains("{\n    10.0.0.2:8080\n}"), routes(cluster, Options {}).text) == ""
+    serve(mut cluster, "web", [])
+    let made = routes(cluster, Options {})
+    assert unless(made.text.contains("    /* respond 503\n") && !made.text.contains("group"), made.text) == ""
+    // A service that somebody has not made yet is a mistake, and one without pods is not.
+    assert unless(made.said.is_empty(), "${made.said}") == ""
+    let _ = cluster.services.remove("shop/web")
+    let missing = routes(cluster, Options {})
+    assert unless(missing.text.contains("    /* respond 503\n") && missing.said == ["Ingress shop/one: there is no service \"web\" with the port \"http\", so \"a.test/\" answers 503"], "${missing.said}") == ""
+}
+
+test "the oldest Ingress has a path that two want" {
+    let cluster = shop()
+    add(mut cluster, "a-new", "2026-02-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", [("/", "Prefix", "api"), ("/new", "Exact", "api")])}]}")
+    add(mut cluster, "z-old", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("A.test", [("/", "Prefix", "web")])}]}")
+    let made = routes(cluster, Options {})
+    assert unless(made.text.contains("$HEAD    /* app shop.web.80\n    = \"/new\" app shop.api.80\n}"), made.text) == ""
+    assert unless(made.said == ["Ingress shop/a-new: \"a.test/\" belongs to the older Ingress shop/z-old"], "${made.said}") == ""
+}
+
+test "a host with a star stands for one name more, and the default backend answers what nobody else does" {
+    let cluster = shop()
+    add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"defaultBackend\":{\"service\":{\"name\":\"api\",\"port\":{\"number\":80}}},\"rules\":[${rule("*.a.test", [("/x", "Exact", "web")])}]}")
+    let made = routes(cluster, Options {})
+    assert unless(made.said.is_empty(), "${made.said}") == ""
+    assert unless(made.text.contains("\"*.a.test\" {\n    listen 8000\n"), made.text) == ""
+    assert unless(made.text.contains("    if {host} is not ~^[^.]+\\.a\\.test$ { app shop.api.80 }\n    = \"/x\" app shop.web.80\n    /* app shop.api.80\n}"), made.text) == ""
+    assert unless(made.text.contains("* {\n    listen 8000\n    if {peer} is not {client} and {header.x-forwarded-proto} is https { app-header X-Forwarded-Proto https }\n    /* app shop.api.80\n}"), made.text) == ""
+}
+
+test "nobody writes a line of the configuration with a host or a path" {
+    let cluster = shop()
+    for bad in ["/a{path}", "/a b", "/a\\\"b", "/a*", "/a\\nfiles /", "a", "/a//b"] {
+        add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", [(bad.clone(), "ImplementationSpecific", "web")])}]}")
+        let made = routes(cluster, Options {})
+        assert unless(!made.text.contains("app shop") && made.said.len() == 1, "$bad: ${made.text}") == ""
+    }
+    for bad in ["a.test {", "a*.test", "*", "a_b\\n", "~x"] {
+        add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule(bad.clone(), [("/", "Prefix", "web")])}]}")
+        let made = routes(cluster, Options {})
+        assert unless(made.text == REST && made.said.len() == 1, "$bad: ${made.text}") == ""
+    }
+}
+
+test "a certificate belongs to the hosts that its Ingress names, and the default one to all others" {
+    let cluster = shop()
+    let pair = "\"data\":{\"tls.crt\":\"Y2hhaW4=\",\"tls.key\":\"a2V5\"}"
+    for name in ["own", "usual"] {
+        let secret = std.json.decode<Secret>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\"},$pair}") ?? Secret {}
+        cluster.secrets.insert(secret.metadata.key(), secret)
+    }
+    let web: [(str, str, str)] = [("/", "Prefix", "web")]
+    add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", web)},${rule("b.test", web)}],\"tls\":[{\"hosts\":[\"*.test\"],\"secretName\":\"own\"}]}")
+    add(mut cluster, "two", "2026-01-02T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("c.b.test", web)}],\"tls\":[{\"hosts\":[\"c.b.test\"],\"secretName\":\"gone\"}]}")
+    let made = routes(cluster, Options { folder: "/run/x" })
+    assert unless(made.files.len() == 1, "one pair of files") == ""
+    let file = made.files[0].name.clone()
+    assert unless(file.starts_with("shop.own.") && made.files[0].chain == b"chain" && made.files[0].key == b"key", file) == ""
+    let secured = "    listen 8443 tls\n    certificate /run/x/$file.pem /run/x/$file.key\n"
+    assert unless(made.text.split(secured).len() == 3, made.text) == ""
+    assert unless(made.said == ["Ingress shop/two: there is no certificate \"gone\" in a Secret of the type kubernetes.io/tls, so \"c.b.test\" has none"], "${made.said}") == ""
+    let both = routes(cluster, Options { folder: "/run/x", certificate: "shop/usual" })
+    assert unless(both.files.len() == 2 && both.text.split("listen 8443 tls").len() == 5, both.text) == ""
+}
