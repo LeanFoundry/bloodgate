@@ -160,7 +160,7 @@ priv fn Worker.complain(mut w: Worker, i: u64) needs { sys.Linux } {
     line.push_str(": ")
     push_ip(came.from, mut line)
     line.push_str(" did not begin with the PROXY protocol, so its connection was closed. Have the server in front send it, or take the word \"proxy\" out of the line with \"listen\"")
-    w.desk.said.note(w.setup, line)
+    w.desk.said.note(w.setup, .Warning, w.now, line)
 }
 
 /// The number of this complaint among all that is counted.

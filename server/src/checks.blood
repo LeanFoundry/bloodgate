@@ -454,7 +454,7 @@ priv fn Worker.ends_probe(mut w: Worker, n: u64, why: Option<str>) needs { std.s
         if !was_out && !is_new && w.probes[n].failed < check.fails { return }
         if !health.leave_out(why, now) { return }
         let more = if w.ups_of.parties[party].has_well() { "" } else { ". Nobody else in the group is well, so it is still asked" }
-        if !health.is(PAUSED) { w.tell("$name gets no requests until its checks pass: $why$more") }
+        if !health.is(PAUSED) { w.tell(.Warning, "$name gets no requests until its checks pass: $why$more") }
         return
     }
     w.probes[n].passed += 1
@@ -463,12 +463,12 @@ priv fn Worker.ends_probe(mut w: Worker, n: u64, why: Option<str>) needs { std.s
     w.probes[n].failed = 0
     if !was_out { return }
     let away = health.take_back(now)
-    if !health.is(PAUSED) { w.tell("$name is back after ${away / 1000}s") }
+    if !health.is(PAUSED) { w.tell(.Info, "$name is back after ${away / 1000}s") }
 }
 
 /// Writes a line that belongs to no request.
-fn Worker.tell(mut w: Worker, text: str) {
+fn Worker.tell(mut w: Worker, level: Level, text: str) {
     let line = std.bytes.Bytes.new()
     line.push_str(text)
-    w.desk.said.note(w.setup, line)
+    w.desk.said.note(w.setup, level, w.now, line)
 }

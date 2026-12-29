@@ -70,6 +70,26 @@ fn push_time(now: Moment, is_iso: bool, mut out: std.bytes.Bytes) {
     push_padded(mut out, minutes % 60, 2)
 }
 
+/// Writes a time in thousandths of a second since 1970 as `2026-12-26T10:00:00.123Z`.
+fn push_utc(wall: u64, mut out: std.bytes.Bytes) {
+    let (year, month, day) = civil(wall / 86_400_000)
+    let second = wall / 1000 % 86_400
+    push_padded(mut out, year, 4)
+    out.push_byte('-')
+    push_padded(mut out, month + 1, 2)
+    out.push_byte('-')
+    push_padded(mut out, day, 2)
+    out.push_byte('T')
+    push_padded(mut out, second / 3600, 2)
+    out.push_byte(':')
+    push_padded(mut out, second / 60 % 60, 2)
+    out.push_byte(':')
+    push_padded(mut out, second % 60, 2)
+    out.push_byte('.')
+    push_padded(mut out, wall % 1000, 3)
+    out.push_byte('Z')
+}
+
 /// Writes thousandths of a second as seconds.
 fn push_seconds(thousandths: u64, mut out: std.bytes.Bytes) {
     out.push_u64(thousandths / 1000)

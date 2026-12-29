@@ -7,12 +7,12 @@ priv const STICKY_FILE: str = "sticky.key"
 priv const LONG_ENOUGH: u64 = 32
 
 /// Prepares the cookies of all groups that want them. `key` is the one of this server, or empty as long as nobody has needed it.
-fn Setup.know_visitors(mut setup: Setup, mut key: Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+fn Setup.know_visitors(mut setup: Setup, mut key: Vec<u8>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
     let all: Vec<Vec<str>> = []
     for group in setup.config.groups {
         let values: Vec<str> = []
         if group.sticky.is_some() {
-            if key.is_empty() { key = sticky_key()? }
+            if key.is_empty() { key = sticky_key(setup.config.messages_json)? }
             for member in group.members {
                 let tag = std.crypto.hmac_sha256(key, std.bytes.of_str(member.address.written()))
                 let value = ""
@@ -26,20 +26,20 @@ fn Setup.know_visitors(mut setup: Setup, mut key: Vec<u8>) needs { std.sys.Env, 
 }
 
 /// The key of this server. It is in a file, so the next start has it too.
-priv fn sticky_key() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+priv fn sticky_key(is_json: bool) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
     let new = std.sys.Random.bytes(LONG_ENOUGH)?
     let path = "${state_folder()}/$STICKY_FILE"
     let kept: std.Result<Vec<u8>, std.sys.IoError> = try kept_key(path, new)
     match kept {
         .Ok(key) if key.len() == LONG_ENOUGH => { return key.clone() }
-        .Ok(_) => { complain_of_key(path, "there is something else in it. Take the file away, and there will be a new one") }
-        .Err(e) => { complain_of_key(path, e.kind.message()) }
+        .Ok(_) => { complain_of_key(is_json, path, "there is something else in it. Take the file away, and there will be a new one") }
+        .Err(e) => { complain_of_key(is_json, path, e.kind.message()) }
     }
     new
 }
 
-priv fn complain_of_key(path: str, why: str) needs { sys.Linux } {
-    announce("After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies cannot be kept in $path: $why. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own.")
+priv fn complain_of_key(is_json: bool, path: str, why: str) needs { std.sys.Clock, sys.Linux } {
+    report(is_json, .Warning, "After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies cannot be kept in $path: $why. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own.")
 }
 
 /// What is in this file. If there is none yet, `new` is put there.

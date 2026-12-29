@@ -14,6 +14,17 @@ struct Said {
     waiting: Vec<u8> = []
 }
 
+/// How much somebody should care about a line.
+@derive(Copy, Eq)
+enum Level {
+    /// All is well.
+    Info,
+    /// It goes on, but somebody should know.
+    Warning,
+    /// Something did not work.
+    Error,
+}
+
 /// Writes a line with the request that it is about. The same one comes once a minute at most.
 fn Said.say(mut said: Said, setup: Setup, visit: Visit, line: str) {
     let now = visit.now.steady
@@ -27,32 +38,69 @@ fn Said.say(mut said: Said, setup: Setup, visit: Visit, line: str) {
     }
     if said.lines.len() >= MOST { said.lines = Map.new() }
     said.lines.insert(line.clone(), (now + PAUSE, 0))
+    let host = std.bytes.Bytes.new()
+    visit.push_host(setup, mut host)
     let out = std.bytes.Bytes.new()
     out.push_str(line)
     out.push_str(" (")
     push_word(visit.method(), mut out)
     out.push_byte(' ')
-    let host = std.bytes.Bytes.new()
-    visit.push_host(setup, mut host)
     push_word(host.view_of(), mut out)
     if visit.is_read() { push_word(visit.asked_path(), mut out) }
     if more > 0 { out.push_str(", and $more more since the last time") }
     out.push_byte(')')
-    said.note(setup, out)
+    let about: Vec<(str, Vec<u8>)> = []
+    if setup.config.messages_json {
+        let client = std.bytes.Bytes.new()
+        push_ip(visit.client, mut client)
+        about.push(("client", client.into_vec()))
+        about.push(("site", host.into_vec()))
+        if visit.is_read() {
+            let request = visit.method().to_vec()
+            request.push(32)
+            // The query may hold secrets.
+            request.push_bytes(visit.asked_path())
+            about.push(("request", request))
+        }
+    }
+    push_message(setup.config.messages_json, .Error, visit.now.wall, about, out.view_of(), mut said.waiting)
 }
 
-/// Adds a line that has to be written.
-fn Said.note(mut said: Said, setup: Setup, line: std.bytes.Bytes) {
-    if setup.config.messages_json {
-        said.waiting.push_str("{\"message\":\"")
-        let out = std.bytes.Bytes.new()
-        push_escaped(line.view_of(), true, mut out)
-        said.waiting.push_bytes(out.view_of())
-        said.waiting.push_str("\"}\n")
-    } else {
-        said.waiting.push_bytes(line.view_of())
-        said.waiting.push_byte('\n')
+/// Adds a line that belongs to no request.
+fn Said.note(mut said: Said, setup: Setup, level: Level, now: Moment, line: std.bytes.Bytes) {
+    push_message(setup.config.messages_json, level, now.wall, [], line.view_of(), mut said.waiting)
+}
+
+/// Writes a line for people, or one of JSON, which has a place of its own for what the line is about.
+priv fn push_message(is_json: bool, level: Level, wall: u64, about: [(str, Vec<u8>)], text: [u8], mut to: Vec<u8>) {
+    let end = text.len()
+    while end > 0 && text[end - 1] == 10 { end -= 1 }
+    if !is_json {
+        to.push_bytes(text[0..end])
+        to.push(10)
+        return
     }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"time\":\"")
+    push_utc(wall, mut out)
+    out.push_str("\",\"level\":\"${match level { .Info => "info", .Warning => "warning", .Error => "error" }}\"")
+    for one in about {
+        if one.1.is_empty() { continue }
+        out.push_str(",\"${one.0}\":\"")
+        push_escaped(one.1, true, mut out)
+        out.push_byte('"')
+    }
+    out.push_str(",\"text\":\"")
+    push_escaped(text[0..end], true, mut out)
+    out.push_str("\"}\n")
+    to.push_bytes(out.view_of())
+}
+
+/// Writes a message of the server at once.
+fn report(is_json: bool, level: Level, line: str) needs { std.sys.Clock, sys.Linux } {
+    let out: Vec<u8> = []
+    push_message(is_json, level, (std.sys.Clock.wall().ns / 1_000_000).to_u64(), [], std.bytes.of_str(line), mut out)
+    write_all(2, out)
 }
 
 fn is_odd(c: u8) -> bool { c < ' ' || c >= 0x7f || c == '"' || c == '\\' }

@@ -57,8 +57,13 @@ struct Keeper {
 /// Why the server does not start, or does not change.
 struct Unfit { why: str }
 
-/// Writes a line for the people who run the server.
+/// Writes a line for the people who run the server, before it knows how they want it.
 fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$line\n").view_of()) }
+
+/// Writes a line for them as the configuration wants it.
+fn Keeper.say(k: Keeper, level: Level, line: str) needs { std.sys.Clock, sys.Linux } {
+    report(if k.setup is .Some(setup) { setup.config.messages_json } else { false }, level, line)
+}
 
 fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -168,17 +173,18 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     let folder = here()
     if k.rights is .Some(rights) { may = (try sys.Linux.become(rights.user, rights.groups.view_of())) is .Ok(_) }
     if !may {
-        announce("a worker cannot become the user that it should be, so it ends")
+        k.say(.Error, "a worker cannot become the user that it should be, so it ends")
     } else if (std.mem.take(mut k.setup)) is .Some(held) {
         let setup = move held
         // One of the workers says it for all, because the keeper may write everywhere.
         if place == 0 {
-            if setup.no_files() is .Some(line) { announce(line) }
-            for line in no_logins(setup.config, folder) { announce(line) }
+            if setup.no_files() is .Some(line) { report(setup.config.messages_json, .Warning, line) }
+            for line in no_logins(setup.config, folder) { report(setup.config.messages_json, .Warning, line) }
         }
+        let is_json = setup.config.messages_json
         match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other, place, k.workers)) {
             .Ok(_) => { code = 0 }
-            .Err(e) => { announce("a worker cannot go on: ${e.kind.message()}") }
+            .Err(e) => { report(is_json, .Error, "a worker cannot go on: ${e.kind.message()}") }
         }
     }
     let _ = sys.Linux.leave(code)
@@ -198,7 +204,7 @@ priv fn Keeper.free_seat(k: Keeper) -> i32 {
 
 priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     if (try k.start(place)) is .Err(e) {
-        announce("the system has no room for a worker: ${e.message()}. It is tried again in a second")
+        k.say(.Error, "the system has no room for a worker: ${e.message()}. It is tried again in a second")
         k.empty.push((place, steady() + SHORT))
     }
 }
@@ -344,7 +350,7 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
             let _ = k.mates.swap_remove(i) ?? break
             if status != 0 {
                 let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "status ${status >> 8}" }
-                announce("a worker has ended by a fault ($how)${if k.is_ending || place.is_none() { "" } else { ", and another one takes its place" }}")
+                k.say(.Error, "a worker has ended by a fault ($how)${if k.is_ending || place.is_none() { "" } else { ", and another one takes its place" }}")
             }
             if place is .Some(place) && !k.is_ending {
                 let now = steady()
@@ -365,14 +371,14 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
     let _ = std.mem.trim_heap()
     for place in 0..k.workers { k.start_at(place) }
     if (try k.write_number()) is .Err(refused) {
-        announce(refused.why)
+        k.say(.Error, refused.why)
         k.end(.Some(0), true, "the file for its number cannot be written")
         k.tell(STOP, -1)
         return 1
     }
-    for door in k.doors { announce("listening on ${door.name}") }
+    for door in k.doors { k.say(.Info, "listening on ${door.name}") }
     k.stay() catch { std.sys.IoError { kind, .. } => {
-        announce("the server cannot go on: ${kind.message()}")
+        k.say(.Error, "the server cannot go on: ${kind.message()}")
         k.tell(STOP, -1)
         return 1
     } }
@@ -400,7 +406,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     if workers == 0 { workers = 1 }
     let logs = open_logs(model)?
     let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
-    if rights is .Some(own) { for line in own.complain(model) { announce(line) } }
+    if rights is .Some(own) { for line in own.complain(model) { report(model.messages_json, .Warning, line) } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.secure()?
     setup.open_to_tls(sources)?
@@ -411,7 +417,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     let visitors: Vec<u8> = []
     setup.know_visitors(mut visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     let office = open_office() catch { std.os.Errno { code } => {
-        announce("commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
+        report(setup.config.messages_json, .Warning, "commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
     let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office, visitors }

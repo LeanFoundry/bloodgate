@@ -151,7 +151,7 @@ fn Keeper.remember_paused(mut k: Keeper) needs { std.sys.Env, std.sys.Fs, std.sy
         for row in known { if row.address == one.address { is_known = true } }
         if !is_known { continue }
         rest_there(setup.config, one.address, true, one.is_ended)
-        announce("${one.address} is still paused, for ${how_long(now.saturating_sub(one.since))} now. Send requests there again with: bloodgate resume ${one.address}")
+        k.say(.Warning, "${one.address} is still paused, for ${how_long(now.saturating_sub(one.since))} now. Send requests there again with: bloodgate resume ${one.address}")
         k.paused.push(Resting { address: one.address.clone(), since: one.since, is_ended: one.is_ended })
     }
 }
@@ -280,7 +280,7 @@ priv fn Keeper.pause(mut k: Keeper, text: str, is_forced: bool) -> str needs { s
     for one in mut k.paused { if one.address == address { one.is_ended = false } }
     if k.setup is .Some(setup) { rest_there(setup.config, address, true, false) }
     k.tell(PAUSES, -1)
-    announce("$address gets no requests any more, because somebody has said \"bloodgate pause\"")
+    k.say(.Info, "$address gets no requests any more, because somebody has said \"bloodgate pause\"")
     let busy = busy_at(rows, address)
     let more = if busy > 0 { " It still works on ${count(busy, "request", "requests")}." } else { "" }
     std.text.trim_end("$address gets no new requests.$more\n${k.save_paused()}")
@@ -296,7 +296,7 @@ priv fn Keeper.end_there(mut k: Keeper, text: str) -> str needs { std.sys.Env, s
     for one in mut k.paused { if one.address == address { one.is_ended = true } }
     if k.setup is .Some(setup) { rest_there(setup.config, address, true, true) }
     k.tell(PAUSES, -1)
-    announce("$address does not go on with what it had ($left), because somebody has said \"bloodgate pause --end\"")
+    k.say(.Info, "$address does not go on with what it had ($left), because somebody has said \"bloodgate pause --end\"")
     std.text.trim_end("Ended there: $left.\n${k.save_paused()}")
 }
 
@@ -305,7 +305,7 @@ priv fn Keeper.resume(mut k: Keeper, text: str) -> str needs { std.sys.Env, std.
     if k.paused_since(address).is_none() { return "$address was not paused. See how it is with: bloodgate apps" }
     k.paused.retain({ one => one.address != address })
     if k.setup is .Some(setup) { rest_there(setup.config, address, false, false) }
-    announce("$address gets requests again, because somebody has said \"bloodgate resume\"")
+    k.say(.Info, "$address gets requests again, because somebody has said \"bloodgate resume\"")
     let said = "$address gets requests again."
     for row in k.rows() {
         if row.address != address || row.health.state(steady()) != .Out { continue }

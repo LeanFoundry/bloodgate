@@ -128,20 +128,20 @@ priv fn Book.look(mut book: Book) needs { std.sys.Fs, sys.Linux } {
 }
 
 /// The place of a file whose passwords are as they are now. A change counts within a second.
-priv fn Desk.book(mut desk: Desk, setup: Setup, path: str, now: u64) -> u64 needs { std.sys.Fs, sys.Linux } {
+priv fn Desk.book(mut desk: Desk, setup: Setup, path: str, now: Moment) -> u64 needs { std.sys.Fs, sys.Linux } {
     let place: u64 = 0
     while place < desk.books.all.len() && desk.books.all[place].path != path { place += 1 }
     if place == desk.books.all.len() { desk.books.all.push(Book { path: path.clone() }) }
     let looked = desk.books.all[place].looked
-    if looked is .Some(last) && now < last + 1000 { return place }
-    desk.books.all[place].looked = .Some(now)
+    if looked is .Some(last) && now.steady < last + 1000 { return place }
+    desk.books.all[place].looked = .Some(now.steady)
     let before = desk.books.all[place].said.clone()
     desk.books.all[place].look()
     // What was wrong at the start is said already.
     if looked.is_some() && desk.books.all[place].said != "" && desk.books.all[place].said != before {
         let line = std.bytes.Bytes.new()
         line.push_str(desk.books.all[place].said)
-        desk.said.note(setup, line)
+        desk.said.note(setup, .Warning, now, line)
     }
     place
 }
@@ -184,7 +184,7 @@ fn knock(setup: Setup, mut desk: Desk, mut visit: Visit, number: u64) -> Knock n
     // The application could read the other one.
     if count > 1 { return .Out(400) }
     let .Some((name, password)) = who else { return .Out(401) }
-    let book = desk.book(setup, login.file, visit.now.steady)
+    let book = desk.book(setup, login.file, visit.now)
     let is_listed = login.names.is_empty()
     for one in login.names { if std.bytes.of_str(one).view_of().eq(name) { is_listed = true } }
     let is_right = false

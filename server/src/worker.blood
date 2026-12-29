@@ -841,7 +841,7 @@ priv fn Worker.close_doors(mut w: Worker) needs { std.sys.Poll } {
     w.says_so = w.now.steady + QUIET
     let line = std.bytes.Bytes.new()
     line.push_str("there are too many open files or connections, so new visitors wait until others have gone. Allow this program more open files, as with \"ulimit -n\" or LimitNOFILE")
-    w.desk.said.note(w.setup, line)
+    w.desk.said.note(w.setup, .Warning, w.now, line)
 }
 
 priv fn Worker.look_outside(mut w: Worker, bits: u8) needs { std.sys.Poll } {
