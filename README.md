@@ -19,15 +19,15 @@ jetgate's Rust. It is an independent project with fewer functions; see
 Static files, and an API behind the proxy. Every server ran with one worker on
 one core, with the same routes, headers, limits and access log.
 
-| | bloodgate 0.1.1 | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
+| | bloodgate 0.2.0 | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
 | --- | ---: | ---: | ---: | ---: |
-| API, streams and files mixed | 11,183/s | 9,875/s | 7,687/s | |
-| Style sheet, 53 KB, gzip file ready | 64,732/s | 38,755/s | 66,801/s | |
-| API answer, 1 KB of JSON | 19,088/s | 17,203/s | 10,852/s | 6,332/s |
-| Streamed answer, 256 at a time | 2,244/s | 2,212/s | 2,207/s | 2,049/s |
-| Memory at rest | 4.0 MB | 11.4 MB | 5.5 MB | 87.6 MB |
+| API, streams and files mixed | 10,502/s | 9,700/s | 7,294/s | |
+| Style sheet, 53 KB, gzip file ready | 62,373/s | 38,601/s | 66,743/s | |
+| API answer, 1 KB of JSON | 19,144/s | 17,794/s | 10,130/s | 6,569/s |
+| Streamed answer, 256 at a time | 2,165/s | 2,185/s | 2,198/s | 1,983/s |
+| Memory at rest | 4.5 MB | 10.9 MB | 5.7 MB | 87.2 MB |
 
-AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-29, the best of 3 rounds of
+AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-29, the median of 5 rounds of
 2 seconds, no failed requests. Traefik serves no files. The
 [website](https://leanfoundry.github.io/bloodgate/#benchmarks) has all loads,
 and [bench](bench/README.md) has the scripts.
@@ -36,13 +36,13 @@ and [bench](bench/README.md) has the scripts.
 
 You need Linux on x86-64 (Intel Haswell, AMD Zen or newer) with glibc 2.36 or
 newer: Debian 12, Ubuntu 24.04 and later. Download
-`bloodgate_v0.1.1_linux_amd64.tar.gz` and `SHA256SUMS` from the
+`bloodgate_v0.2.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
 [latest release](https://github.com/LeanFoundry/bloodgate/releases/latest), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.1.1_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.1.1_linux_amd64/bloodgate /usr/local/bin/
+tar -xzf bloodgate_v0.2.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.2.0_linux_amd64/bloodgate /usr/local/bin/
 ```
 
 ## Use

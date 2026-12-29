@@ -1,279 +1,279 @@
 {
  "date": "2026-12-29",
  "versions": {
-  "bloodgate": "0.1.1",
+  "bloodgate": "0.2.0",
   "nginx": "1.28.3",
   "lighttpd": "1.4.85",
   "Traefik": "3.7.17"
  },
- "rounds": 3,
+ "rounds": 5,
  "seconds": 2,
  "rest_mb": {
-  "bloodgate": 3.97,
-  "nginx": 11.44,
-  "lighttpd": 5.53,
-  "Traefik": 87.57
+  "bloodgate": 4.55,
+  "nginx": 10.88,
+  "lighttpd": 5.65,
+  "Traefik": 87.23
  },
  "rows": [
   {
    "load": "page",
    "server": "bloodgate",
    "connections": 64,
-   "rate": 71380,
-   "spread": 7,
-   "p99_ms": 1.78,
-   "cpu_us": 13.9,
-   "memory_mb": 4.7
+   "rate": 80074,
+   "spread": 21,
+   "p99_ms": 2.03,
+   "cpu_us": 12.5,
+   "memory_mb": 5.3
   },
   {
    "load": "page",
    "server": "nginx",
    "connections": 64,
-   "rate": 21916,
-   "spread": 5,
-   "p99_ms": 3.62,
-   "cpu_us": 44.9,
-   "memory_mb": 12.8
+   "rate": 23587,
+   "spread": 24,
+   "p99_ms": 3.63,
+   "cpu_us": 41.6,
+   "memory_mb": 12.5
   },
   {
    "load": "page",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 56929,
-   "spread": 12,
-   "p99_ms": 2.77,
-   "cpu_us": 17.3,
+   "rate": 43696,
+   "spread": 39,
+   "p99_ms": 4.14,
+   "cpu_us": 22.4,
    "memory_mb": 6.2
   },
   {
    "load": "style sheet",
    "server": "bloodgate",
    "connections": 64,
-   "rate": 64732,
-   "spread": 1,
-   "p99_ms": 2.13,
-   "cpu_us": 15.4,
-   "memory_mb": 4.4
+   "rate": 62373,
+   "spread": 14,
+   "p99_ms": 2.45,
+   "cpu_us": 15.9,
+   "memory_mb": 5.0
   },
   {
    "load": "style sheet",
    "server": "nginx",
    "connections": 64,
-   "rate": 38755,
-   "spread": 6,
-   "p99_ms": 2.18,
-   "cpu_us": 25.7,
-   "memory_mb": 13.3
+   "rate": 38601,
+   "spread": 13,
+   "p99_ms": 2.27,
+   "cpu_us": 25.9,
+   "memory_mb": 12.9
   },
   {
    "load": "style sheet",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 66801,
-   "spread": 12,
-   "p99_ms": 2.4,
-   "cpu_us": 15.0,
-   "memory_mb": 6.1
-  },
-  {
-   "load": "style sheet, not compressed",
-   "server": "bloodgate",
-   "connections": 64,
-   "rate": 68786,
+   "rate": 66743,
    "spread": 23,
-   "p99_ms": 2.03,
-   "cpu_us": 14.5,
-   "memory_mb": 4.4
+   "p99_ms": 2.51,
+   "cpu_us": 14.9,
+   "memory_mb": 6.2
+  },
+  {
+   "load": "style sheet, not compressed",
+   "server": "bloodgate",
+   "connections": 64,
+   "rate": 65291,
+   "spread": 10,
+   "p99_ms": 2.31,
+   "cpu_us": 15.3,
+   "memory_mb": 5.0
   },
   {
    "load": "style sheet, not compressed",
    "server": "nginx",
    "connections": 64,
-   "rate": 33785,
-   "spread": 5,
-   "p99_ms": 2.51,
-   "cpu_us": 29.5,
+   "rate": 33351,
+   "spread": 89,
+   "p99_ms": 2.65,
+   "cpu_us": 29.8,
    "memory_mb": 13.3
   },
   {
    "load": "style sheet, not compressed",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 43981,
-   "spread": 24,
-   "p99_ms": 3.69,
-   "cpu_us": 22.4,
+   "rate": 46220,
+   "spread": 58,
+   "p99_ms": 4.12,
+   "cpu_us": 21.6,
    "memory_mb": 6.1
   },
   {
    "load": "API",
    "server": "bloodgate",
    "connections": 64,
-   "rate": 19088,
-   "spread": 1,
-   "p99_ms": 4.85,
-   "cpu_us": 52.1,
-   "memory_mb": 4.6
+   "rate": 19144,
+   "spread": 5,
+   "p99_ms": 5.04,
+   "cpu_us": 52.0,
+   "memory_mb": 5.2
   },
   {
    "load": "API",
    "server": "nginx",
    "connections": 64,
-   "rate": 17203,
-   "spread": 5,
-   "p99_ms": 4.44,
-   "cpu_us": 57.8,
-   "memory_mb": 13.3
+   "rate": 17794,
+   "spread": 12,
+   "p99_ms": 4.34,
+   "cpu_us": 56.3,
+   "memory_mb": 13.0
   },
   {
    "load": "API",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 10852,
-   "spread": 4,
-   "p99_ms": 7.18,
-   "cpu_us": 91.5,
-   "memory_mb": 6.5
+   "rate": 10130,
+   "spread": 17,
+   "p99_ms": 7.98,
+   "cpu_us": 98.0,
+   "memory_mb": 6.6
   },
   {
    "load": "API",
    "server": "Traefik",
    "connections": 64,
-   "rate": 6332,
-   "spread": 2,
-   "p99_ms": 19.48,
-   "cpu_us": 157.3,
-   "memory_mb": 109.7
+   "rate": 6569,
+   "spread": 7,
+   "p99_ms": 19.56,
+   "cpu_us": 152.4,
+   "memory_mb": 111.7
   },
   {
    "load": "JSON, compressed on the way",
    "server": "bloodgate",
    "connections": 64,
-   "rate": 12709,
-   "spread": 2,
-   "p99_ms": 7.16,
-   "cpu_us": 77.5,
-   "memory_mb": 4.8
+   "rate": 12648,
+   "spread": 1,
+   "p99_ms": 7.31,
+   "cpu_us": 78.3,
+   "memory_mb": 5.6
   },
   {
    "load": "JSON, compressed on the way",
    "server": "nginx",
    "connections": 64,
-   "rate": 10969,
-   "spread": 5,
-   "p99_ms": 6.33,
-   "cpu_us": 91.6,
-   "memory_mb": 13.3
+   "rate": 10725,
+   "spread": 8,
+   "p99_ms": 6.84,
+   "cpu_us": 92.3,
+   "memory_mb": 12.8
   },
   {
    "load": "JSON, compressed on the way",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 5115,
-   "spread": 6,
-   "p99_ms": 14.4,
-   "cpu_us": 192.0,
+   "rate": 5055,
+   "spread": 7,
+   "p99_ms": 14.53,
+   "cpu_us": 197.2,
    "memory_mb": 6.9
   },
   {
    "load": "events",
    "server": "bloodgate",
    "connections": 256,
-   "rate": 2244,
-   "spread": 1,
-   "p99_ms": 122.88,
-   "cpu_us": 327.7,
-   "memory_mb": 5.5
+   "rate": 2165,
+   "spread": 5,
+   "p99_ms": 128.06,
+   "cpu_us": 442.0,
+   "memory_mb": 6.4
   },
   {
    "load": "events",
    "server": "nginx",
    "connections": 256,
-   "rate": 2212,
-   "spread": 5,
-   "p99_ms": 129.68,
-   "cpu_us": 417.5,
-   "memory_mb": 16.9
+   "rate": 2185,
+   "spread": 4,
+   "p99_ms": 131.18,
+   "cpu_us": 420.5,
+   "memory_mb": 16.3
   },
   {
    "load": "events",
    "server": "lighttpd",
    "connections": 256,
-   "rate": 2207,
-   "spread": 1,
-   "p99_ms": 125.55,
-   "cpu_us": 407.1,
-   "memory_mb": 9.5
+   "rate": 2198,
+   "spread": 5,
+   "p99_ms": 125.7,
+   "cpu_us": 411.4,
+   "memory_mb": 9.9
   },
   {
    "load": "events",
    "server": "Traefik",
    "connections": 256,
-   "rate": 2049,
-   "spread": 5,
-   "p99_ms": 152.08,
-   "cpu_us": 483.4,
-   "memory_mb": 169.2
-  },
-  {
-   "load": "mix",
-   "server": "bloodgate",
-   "connections": 512,
-   "rate": 11183,
+   "rate": 1983,
    "spread": 6,
-   "p99_ms": 138.22,
-   "cpu_us": 86.5,
-   "memory_mb": 6.3
+   "p99_ms": 165.89,
+   "cpu_us": 496.9,
+   "memory_mb": 167.1
   },
   {
    "load": "mix",
-   "server": "nginx",
-   "connections": 512,
-   "rate": 9875,
-   "spread": 1,
-   "p99_ms": 133.28,
-   "cpu_us": 98.8,
-   "memory_mb": 18.2
-  },
-  {
-   "load": "mix",
-   "server": "lighttpd",
-   "connections": 512,
-   "rate": 7687,
-   "spread": 4,
-   "p99_ms": 150.07,
-   "cpu_us": 126.9,
-   "memory_mb": 14.2
-  },
-  {
-   "load": "API over HTTPS",
    "server": "bloodgate",
-   "connections": 64,
-   "rate": 30828,
-   "spread": 12,
-   "p99_ms": 3.45,
-   "cpu_us": 32.5,
+   "connections": 512,
+   "rate": 10502,
+   "spread": 3,
+   "p99_ms": 139.99,
+   "cpu_us": 92.9,
    "memory_mb": 7.2
   },
   {
+   "load": "mix",
+   "server": "nginx",
+   "connections": 512,
+   "rate": 9700,
+   "spread": 6,
+   "p99_ms": 135.08,
+   "cpu_us": 99.7,
+   "memory_mb": 18.2
+  },
+  {
+   "load": "mix",
+   "server": "lighttpd",
+   "connections": 512,
+   "rate": 7294,
+   "spread": 6,
+   "p99_ms": 151.2,
+   "cpu_us": 130.2,
+   "memory_mb": 14.4
+  },
+  {
+   "load": "API over HTTPS",
+   "server": "bloodgate",
+   "connections": 64,
+   "rate": 28552,
+   "spread": 9,
+   "p99_ms": 3.62,
+   "cpu_us": 35.0,
+   "memory_mb": 8.0
+  },
+  {
    "load": "API over HTTPS",
    "server": "nginx",
    "connections": 64,
-   "rate": 17893,
-   "spread": 10,
-   "p99_ms": 4.67,
-   "cpu_us": 55.2,
-   "memory_mb": 18.2
+   "rate": 17661,
+   "spread": 12,
+   "p99_ms": 4.83,
+   "cpu_us": 56.6,
+   "memory_mb": 17.5
   },
   {
    "load": "API over HTTPS",
    "server": "Traefik",
    "connections": 64,
-   "rate": 5603,
-   "spread": 6,
-   "p99_ms": 24.0,
-   "cpu_us": 178.0,
-   "memory_mb": 163.0
+   "rate": 5607,
+   "spread": 2,
+   "p99_ms": 24.18,
+   "cpu_us": 177.1,
+   "memory_mb": 158.7
   }
  ]
 }
