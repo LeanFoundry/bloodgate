@@ -28,6 +28,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* A name that ends with a zero. `into` holds 4096 bytes. */
@@ -996,4 +997,64 @@ int64_t bloodgate_noted(int32_t slot, uint8_t *into, uint64_t room) {
     memcpy(into, s->text, length);
     loose(&s->lock);
     return (int64_t)length;
+}
+
+/* What is counted. Each worker writes only in the part of its seat, so nobody waits for anybody, and whoever has the seat next goes on with
+ * the same numbers. Cell 0 takes what there is no room for, and cell 1 says how many are in use. */
+#define CELLS 32768
+#define NAMED 32
+static uint64_t (*ledger)[CELLS];
+
+int32_t bloodgate_ledger(void) {
+    if (ledger)
+        return 0;
+    void *all = mmap(0, SEATS * sizeof *ledger, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (all == MAP_FAILED)
+        return -1;
+    ledger = all;
+    return 0;
+}
+
+/* The first of so many cells that belong to a key, in the part of this process. 0 if there is no room. Before them are the key and how many
+ * they are. */
+uint32_t bloodgate_cells(uint64_t key, uint32_t count) {
+    if (!ledger)
+        return 0;
+    uint64_t *own = ledger[own_seat], used = own[1] < NAMED ? NAMED : own[1];
+    for (uint64_t at = NAMED; at < used; at += 2 + own[at + 1])
+        if (own[at] == key)
+            return (uint32_t)at + 2;
+    if (!count || count > CELLS || used + 2 + count > CELLS)
+        return 0;
+    own[used] = key;
+    own[used + 1] = count;
+    /* Whoever reads sees the key before it sees that there is one more. */
+    __atomic_store_n(&own[1], used + 2 + count, __ATOMIC_RELEASE);
+    return (uint32_t)used + 2;
+}
+
+int32_t bloodgate_add(uint32_t cell, int64_t more) {
+    if (ledger && cell && cell < CELLS)
+        __atomic_store_n(&ledger[own_seat][cell], ledger[own_seat][cell] + (uint64_t)more, __ATOMIC_RELAXED);
+    return 0;
+}
+
+uint64_t bloodgate_cell(int32_t seat, uint32_t cell) {
+    return ledger && seat >= 0 && seat < SEATS && cell < CELLS ? __atomic_load_n(&ledger[seat][cell], __ATOMIC_ACQUIRE) : 0;
+}
+
+/* Only for a part whose worker is gone, and for the own one. */
+int32_t bloodgate_set_cell(int32_t seat, uint32_t cell, uint64_t to) {
+    if (ledger && seat >= 0 && seat < SEATS && cell > 1 && cell < CELLS)
+        __atomic_store_n(&ledger[seat][cell], to, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int32_t bloodgate_seat(void) { return own_seat; }
+
+/* Billionths of a second since some time in the past. */
+uint64_t bloodgate_clock(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }

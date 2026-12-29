@@ -247,3 +247,37 @@ test "whoever came first is next, unless it waits for somebody else" {
         assert !rings(bell)
     }
 }
+
+test "each worker counts for itself, and what it has counted stays" {
+    provide { Linux } {
+        let _ = Linux.ledger()?
+        let _ = Linux.ledger()?
+        let _ = Linux.sit(3)
+        let first = Linux.cells(7, 2)
+        let other = Linux.cells(8, 1)
+        assert first == NAMED + 2 && other == first + 4
+        assert Linux.cells(7, 2) == first && Linux.cells(9, 0) == 0
+        let child = Linux.fork()?
+        if child == 0 {
+            let _ = Linux.sit(4)
+            let _ = Linux.add(Linux.cells(8, 1), 5)
+            let _ = Linux.add(Linux.cells(8, 1), -2)
+            let _ = Linux.leave(0)
+        }
+        let status: i32 = 1
+        while Linux.ended(mut status)? != child {}
+        assert status == 0
+        let _ = Linux.add(first + 1, 2)
+        // Nothing is counted without a cell.
+        let _ = Linux.add(0, 1)
+        assert Linux.cell(3, first + 1) == 2 && Linux.cell(3, other) == 0 && Linux.cell(3, 0) == 0
+        assert Linux.cell(4, NAMED) == 8 && Linux.cell(4, NAMED + 1) == 1 && Linux.cell(4, NAMED + 2) == 3
+        let _ = Linux.set_cell(4, NAMED + 2, 0)
+        assert Linux.cell(4, NAMED + 2) == 0 && Linux.cell(-1, 5) == 0 && Linux.cell(3, 1_000_000) == 0
+        assert Linux.seat() == 3
+        // Whoever comes too late gets no cell, and those before keep theirs.
+        assert Linux.cells(10, 40_000) == 0 && Linux.cells(7, 2) == first
+        let before = Linux.clock()
+        assert before > 0 && Linux.clock() >= before
+    }
+}

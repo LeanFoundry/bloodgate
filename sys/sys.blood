@@ -87,6 +87,13 @@ pub extern service Linux {
     fn next_please(line: i32, member: i32) -> i32 = "bloodgate_next_please"
     fn note(slot: i32, text: [u8]) -> i32 = "bloodgate_note"
     fn noted(slot: i32, mut into: [u8]) -> i64 = "bloodgate_noted"
+    fn ledger() -> i32 fails { std.os.Errno } = "bloodgate_ledger"
+    fn cells(key: u64, count: u32) -> u32 = "bloodgate_cells"
+    fn add(cell: u32, more: i64) -> i32 = "bloodgate_add"
+    fn cell(seat: i32, cell: u32) -> u64 = "bloodgate_cell"
+    fn set_cell(seat: i32, cell: u32, to: u64) -> i32 = "bloodgate_set_cell"
+    fn seat() -> i32 = "bloodgate_seat"
+    fn clock() -> u64 = "bloodgate_clock"
 }
 
 /// Numbers of signals.
@@ -101,6 +108,11 @@ pub const CHLD: i32 = 17
 
 /// What [[Linux.ahead]] says if somebody in front takes any application.
 pub const TAKES_ANY: u64 = 0x8000_0000_0000_0000
+
+/// So many workers can there be, with those that leave. The keeper has the last seat.
+pub const SEATS: i32 = 256
+/// Where the cells begin in [[Linux.cell]] that have a key.
+pub const NAMED: u32 = 32
 
 /// Where a name begins that no folder is given for.
 pub const HERE: i32 = -1
