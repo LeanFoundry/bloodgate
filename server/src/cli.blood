@@ -15,12 +15,22 @@ bloodgate COMMAND
   values [NAME]                   Shows what can stand in braces in a configuration, like {host}.
   reload [PATH]                   Has the running server take over its changed configuration. If something is wrong with it, the server
                                   goes on as before.
+  apps [PATH] [--json]            Shows the applications behind the server: which of them are well, and what they work on. Ends with 1 if a group
+                                  has none that can answer.
+  pause ADDRESS [PATH] [--wait [TIME]] [--end] [--force]
+                                  Sends no new requests to an application, for example before it gets a new version. The others in its group
+                                  answer instead, and what it works on already goes on. --wait comes back once nothing is under way there
+                                  any more, or after this time with 1. --end closes what is still under way there, after the time of --wait.
+                                  The last one that can answer is only paused with --force. It stays paused, also after a new start.
+  resume ADDRESS [PATH] [--wait [TIME]]
+                                  Sends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough
+                                  for an ADDRESS if no other application has it.
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   version                         Shows the version of this program.
   help                            Shows this list.
 
-If several servers run, reload, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
+If several servers run, reload, apps, pause, resume, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
 "
 
 /// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
@@ -48,24 +58,42 @@ fn served(args: [str], folder: str) -> Option<str> {
 }
 
 /// Does what the words after the name of the program say. The folder is where the program was started.
-fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } {
+fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
     let options = config.Options {}
     if args.is_empty() { return Answered { code: 2, err: HELP } }
     let command = args[0].clone()
     let is_json = false
     let is_all = false
+    let (is_forced, ends) = (false, false)
+    // Whether to wait, and for how long at most.
+    let wait: Option<Option<u64>> = .None
+    let is_wait_open = false
     let names: Vec<str> = []
     for arg in args[1..args.len()] {
+        if is_wait_open {
+            is_wait_open = false
+            if number_in(arg).is_some() { return misused("A time needs its unit: --wait ${arg}s. The process of a server stands before --wait.") }
+            if config.time(arg) is .Some(time) {
+                wait = .Some(.Some(milliseconds(time)))
+                continue
+            }
+        }
         match arg {
-            "--json" if command == "check" => { is_json = true }
+            "--wait" if command == "pause" || command == "resume" => {
+                wait = .Some(.None)
+                is_wait_open = true
+            }
+            "--force" if command == "pause" => { is_forced = true }
+            "--end" if command == "pause" => { ends = true }
+            "--json" if command == "check" || command == "apps" => { is_json = true }
             "--all" if command == "check" => { is_all = true }
             _ if arg.starts_with("-") => { return misused("\"$command\" has no option $arg.") }
             _ => { names.push(arg.clone()) }
         }
     }
     let most: u64 = match command {
-        "check" | "words" | "values" | "reload" | "quit" | "stop" => 1
-        "explain" => 2
+        "check" | "words" | "values" | "reload" | "apps" | "quit" | "stop" => 1
+        "explain" | "pause" | "resume" => 2
         "help" | "-h" | "--help" | "version" | "--version" => 0
         _ => { return misused("There is no command \"$command\".") }
     }
@@ -97,6 +125,12 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } 
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
         "reload" | "quit" | "stop" => order(command, name, folder)
+        "apps" => order(if is_json { "apps json" } else { "apps" }, name, folder)
+        "pause" | "resume" => {
+            let .Some(address) = name else { return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080.") }
+            if ends && wait is .Some(.None) { return misused("Say how long to wait before the rest is ended. For example: bloodgate pause $address --wait 30s --end.") }
+            manage_app(command, address, if names.len() > 1 { .Some(names[1].clone()) } else { .None }, folder, wait, is_forced, ends)
+        }
         _ => Answered { out: HELP }
     }
 }

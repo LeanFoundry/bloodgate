@@ -564,6 +564,12 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
                 return
             }
             .Nobody => {
+                if w.jobs[j].tries == 0 && w.ups_of.parties[party].is_paused() {
+                    let names: Vec<str> = []
+                    for member in w.ups_of.parties[party].members { if member.health.is(PAUSED) { names.push(member.name.clone()) } }
+                    let all = if names.len() == 1 { "it is" } else { "all of them are" }
+                    w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all paused, so nobody answers. To send requests again: bloodgate resume ${names[0]}")
+                }
                 w.settle(j, .Refuse(503), mut s)
                 return
             }
@@ -989,7 +995,8 @@ fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) ne
         let name = w.ups_of.parties[party].members[member].name.clone()
         w.desk.said.say(w.setup, w.jobs[j].visit, "$name: $why")
     }
-    w.ups_of.has_failed(party, member, if why == "" { "it has answered with $status" } else { why }, w.now.steady)
+    // One that somebody has taken away has done nothing wrong.
+    if !w.ups_of.parties[party].members[member].health.is(ENDED) { w.ups_of.has_failed(party, member, if why == "" { "it has answered with $status" } else { why }, w.now.steady) }
     if member < 64 { w.jobs[j].tried |= 1u64 << member.to_u32() }
     if w.may_go_on(j, status, was_sent) {
         w.ask(j, mut s)
@@ -1191,7 +1198,7 @@ fn connected(raw: i32) -> i32 needs { std.sys.Net } {
 }
 
 /// A connection that nobody uses has said something or has ended.
-priv fn Worker.forget_idle(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine } {
+fn Worker.forget_idle(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine } {
     let (party, member) = (w.ups[u].party, w.ups[u].member)
     w.ups_of.parties[party].members[member].idle.retain({ other => other != u })
     w.drop_up(u)
@@ -1556,7 +1563,7 @@ priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Ne
     let is_sent = w.ups[u].tx.len() == w.ups[u].gone && w.jobs[j].file_at == w.jobs[j].filed && (w.jobs[j].is_in || w.jobs[j].visit.gets)
     let (party, member) = (w.ups[u].party, w.ups[u].member)
     let is_at_end = w.ups[u].line >= 0 && tls.Engine.is_over(w.ups[u].line) != 0
-    if w.jobs[j].is_call || has_more || is_at_end || !is_sent || !w.jobs[j].can_stay || w.is_leaving || w.ups_of.parties[party].keep == 0 {
+    if w.jobs[j].is_call || has_more || is_at_end || !is_sent || !w.jobs[j].can_stay || w.is_leaving || w.ups_of.parties[party].keep == 0 || w.ups_of.parties[party].members[member].health.is(PAUSED) {
         w.drop_up(u)
         return
     }
@@ -1613,7 +1620,7 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
 fn Worker.cut(mut w: Worker, j: u64, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let i = w.jobs[j].client
     w.jobs[j].visit.now = w.now
-    w.desk.said.say(w.setup, w.jobs[j].visit, "${w.ups_of.parties[w.jobs[j].party].members[w.jobs[j].member].name}: $why")
+    if why != "" { w.desk.said.say(w.setup, w.jobs[j].visit, "${w.ups_of.parties[w.jobs[j].party].members[w.jobs[j].member].name}: $why") }
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
     w.uncount(j)
     w.drop_up(w.jobs[j].up)
@@ -1642,7 +1649,7 @@ priv fn Worker.end_tunnel_side(mut w: Worker, i: u64) -> bool needs { std.sys.Ne
     true
 }
 
-priv fn Worker.end_tunnel(mut w: Worker, j: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.end_tunnel(mut w: Worker, j: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     w.jobs[j].is_over = true
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
     w.close(w.jobs[j].client)

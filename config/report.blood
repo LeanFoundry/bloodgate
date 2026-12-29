@@ -117,7 +117,7 @@ priv fn cannot_read(at: At, path: str, why: str) -> Problem needs { std.sys.Fs }
 priv fn count(number: u64, one: str) -> str { if number == 1 { "1 $one" } else { "$number ${one}s" } }
 
 /// A text as JSON has it.
-fn quoted(text: str) -> str {
+pub fn quoted(text: str) -> str {
     let digits = "0123456789abcdef"
     let out = "\""
     let done: u64 = 0

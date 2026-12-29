@@ -82,6 +82,8 @@ bloodgate words                                        # lists every line of the
   session resumption, X25519MLKEM768.
 - Access: address lists, htpasswd logins, signed links, questions to a login
   service, limits for requests and connections.
+- Groups of applications: health checks, limits per application, and `bloodgate apps`,
+  `pause` and `resume` to take one out while visitors go on with the others.
 - Operation: own access log formats, reload without dropping running requests,
   graceful stop.
 
@@ -89,7 +91,7 @@ bloodgate words                                        # lists every line of the
 
 - HTTP/3 and automatic certificates.
 - `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
-- Health checks, and a Kubernetes ingress or gateway controller.
+- A Kubernetes ingress or gateway controller.
 - A reload closes idle kept connections. A request sent at that moment is lost.
 - Limits and logins are tested by the package tests, but nobody has audited the code.
 

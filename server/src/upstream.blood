@@ -230,9 +230,14 @@ priv fn Member.is_wanted(m: Member) -> bool needs { sys.Linux } { !m.is_down && 
 /// Whether it may get one more request. All workers share the limit.
 priv fn Member.has_room(m: Member) -> bool needs { sys.Linux } { m.limit == 0 || m.health.fact(UNDER_WAY) < m.limit.to_u64() }
 
-/// Counts one more request, unless it has as many as it may.
+/// Counts one more request, unless it has as many as it may, or was paused just now.
 priv fn Member.takes_one(mut m: Member) -> bool needs { sys.Linux } {
     if sys.Linux.begin(m.health.slot, m.limit) == 0 { return false }
+    // Whoever pauses it counts what is under way after that, so it is counted first.
+    if m.health.is(PAUSED) {
+        let _ = sys.Linux.finish(m.health.slot)
+        return false
+    }
     m.busy += 1
     true
 }

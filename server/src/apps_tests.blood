@@ -1,0 +1,155 @@
+/// Somebody takes applications out for a while, while visitors use them.
+namespace bloodgate
+
+test "times are said in words" {
+    for (seconds, said) in [(0u64, "0 seconds"), (1, "1 second"), (125, "2 minutes"), (3600, "1 hour"), (7260, "2 hours and 1 minute"), (90_000, "1 day and 1 hour"), (172_800, "2 days")] {
+        assert how_long(seconds) == said
+    }
+    assert in_seconds(200) == "0.2" && in_seconds(3000) == "3" && in_seconds(1005) == "1.005"
+}
+
+test "who is paused is written down and read again" {
+    let all = [Resting { address: "10.0.0.1:80", since: 5, is_ended: true }, Resting { address: "unix:/a b", since: 7 }]
+    let text = written_paused(all.to_vec())
+    assert text == "10.0.0.1:80 5\nunix:/a b 7\n10.0.0.1:80 ended\n"
+    let read = read_paused(text, 9)
+    assert read.len() == 2 && read[0].is_ended && read[0].since == 5 && read[1].address == "unix:/a b" && !read[1].is_ended
+    assert read_paused("a:1 ended\nodd\nb:1 never\n", 9)[0].since == 9
+    assert read_paused("b:1 never\n", 9)[0].since == 9
+    assert paused_file("/s", "/etc/a b.conf") == "/s/paused/%2fetc%2fa%20b.conf"
+}
+
+/// Does what a command says. ME stands for the server.
+priv fn run(words: str, me: str) -> Answered needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+    let args: Vec<str> = []
+    for word in words.split(" ") { args.push(if word == "ME" { me.clone() } else { word.clone() }) }
+    answer(args, "/")
+}
+
+/// An application that says its name. `/hold` gets the start of an answer, and `/wait` none from the first of them, until the connection closes.
+priv fn play_app(place: str, name: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let path = "$place/$name"
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { .. } => { return } }
+    while true {
+        let connection = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => { break } }
+        let child = sys.Linux.fork() ?? -1
+        if child != 0 {
+            std.sys.Net.close_quiet(move connection)
+            continue
+        }
+        let is_open = true
+        while is_open {
+            let request = std.bytes.Bytes.new()
+            while !std.text.from_utf8_lossy(request.view_of().to_vec()).contains("\r\n\r\n") {
+                if (std.sys.Net.recv_upto(connection, mut request, 65536) ?? 0) == 0 {
+                    is_open = false
+                    break
+                }
+            }
+            if !is_open { break }
+            let text = std.text.from_utf8_lossy(request.into_vec())
+            if name == "a" && text.starts_with("GET /wait") {
+                std.sys.write_text("$path.waits", "") ?? ()
+                continue
+            }
+            let answer = if text.starts_with("GET /hold") { "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nHI\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n$name" }
+            std.sys.Net.send(connection, std.bytes.of_str(answer)) ?? ()
+        }
+        std.sys.Net.close_quiet(move connection)
+        let _ = sys.Linux.leave(0)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+test "an application is paused, waited for, ended and resumed" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-apps"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, said) = ("$place/door", "$place/said")
+        std.sys.write_text(said, "")?
+        let config = "workers 2\ngroup shop {\n unix:$place/a\n unix:$place/b\n}\nhttp://a.test {\n listen unix:$door\n app shop\n}\n"
+        std.sys.write_text("$place/a.conf", config)?
+        let first = sys.Linux.fork()?
+        if first == 0 {
+            play_app(place, "a")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(first, sys.KILL) ?? 0 }
+        let second = sys.Linux.fork()?
+        if second == 0 {
+            play_app(place, "b")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(second, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 {
+            let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str(said), sys.TO_ADD)?, 2)?
+            let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODGATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
+        }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(until_said(said, "listening on "), "it starts")?
+        for name in ["a", "b"] { for _ in 0..500 { if std.sys.Fs.exists("$place/$name") ?? false { break } else { rest_a_little() } } }
+        let me = "$keeper"
+        let (a, b) = ("unix:$place/a", "unix:$place/b")
+        let both = who(door, 8)
+        expect(both == "ab", "both answer: $both")?
+
+        // One answer has begun at each of them, and one that waits at the first.
+        expect(run("pause $b ME", me).code == 0, "the second is paused")?
+        let waiting = std.sys.Unix.connect(door)?
+        defer { std.sys.Net.close_quiet(move waiting) }
+        std.sys.Net.send(waiting, std.bytes.of_str("GET /wait HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"))?
+        let held = std.sys.Unix.connect(door)?
+        defer { std.sys.Net.close_quiet(move held) }
+        std.sys.Net.send(held, std.bytes.of_str("GET /hold HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"))?
+        let came = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(came.view_of().to_vec()).contains("HI") { if std.sys.Net.recv_upto(held, mut came, 65536)? == 0 { break } }
+        for _ in 0..500 { if std.sys.Fs.exists("$place/a.waits") ?? false { break } else { rest_a_little() } }
+
+        let refused = run("pause $a ME", me)
+        expect(refused.code == 1 && refused.err == "Nobody else in the group shop can answer now, so visitors would get an error. If that is right: bloodgate pause $a --force\n", "the last one: ${refused.err}")?
+        let back = run("resume $b ME --wait 5s", me)
+        expect(back.code == 0 && back.out == "It is well.\n", "the second is back: ${back.err}")?
+        let paused = run("pause $a ME", me)
+        expect(paused.out.starts_with("$a gets no new requests. It still works on 2 requests.\nWait until"), "the first is paused: ${paused.out}")?
+        let one = who(door, 6)
+        expect(one == "b", "only the second answers: $one")?
+        let late = run("pause $a ME --wait 200ms", me)
+        expect(late.code == 1 && late.err == "The 0.2 seconds are over. Still under way there: 2 requests.\n", "it waits: ${late.err}")?
+        let list = run("apps ME", me)
+        expect(list.code == 0 && list.out.contains("  $a  shop   paused           2  for "), "the list: ${list.out}")?
+        expect(run("apps ME --json", me).out.contains("\"address\":\"$b\",\"group\":\"shop\",\"state\":\"well\",\"since\":"), "the list for scripts")?
+
+        // A reload knows it too, also in a group that is new.
+        std.sys.write_text("$place/a.conf", "$config\ngroup other {\n unix:$place/a\n unix:$place/b\n}\n".replace("app shop", "app other"))?
+        expect(order("reload", .Some(me.clone()), "/").code == 0, "a reload")?
+        let still = who(door, 6)
+        expect(still == "b", "it is still paused: $still")?
+
+        // The one without an answer gets it from the other application, and the other one ends.
+        let ended = run("pause $a ME --end", me)
+        expect(ended.code == 0 && ended.out == "Nothing is under way there any more.\n", "it ends: ${ended.err}")?
+        let answer = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(waiting, mut answer, 65536)? > 0 {}
+        expect(std.text.from_utf8_lossy(answer.into_vec()).ends_with("\r\n\r\nb"), "an answer from the other one")?
+        while (std.sys.Net.recv_upto(held, mut came, 65536) ?? 0) > 0 {}
+        expect(until_said(said, "$a does not go on with what it had (2 requests)"), "the log says so")?
+
+        expect(run("pause $b ME --force", me).code == 0, "nobody is left")?
+        let nobody = talk(door, LAST_ONE)
+        expect(nobody.starts_with("HTTP/1.1 503 "), "an error: $nobody")?
+        expect(until_said(said, "all of them are paused, so nobody answers. To send requests again: bloodgate resume $a"), "the cure")?
+        let lost = run("apps ME", me)
+        expect(lost.code == 1 && lost.err == "" && lost.out.ends_with("Nobody can answer for shop, other, so visitors get an error there.\n"), "the end of the list: ${lost.out}")?
+
+        // It is forgotten once it is gone from the configuration.
+        std.sys.write_text("$place/a.conf", config.replace(" unix:$place/a\n", ""))?
+        let gone = order("reload", .Some(me.clone()), "/")
+        expect(gone.out.contains("$a was paused. It is no longer in the configuration, so that is forgotten.\n"), "forgotten: ${gone.out}")?
+        expect(run("resume $b ME", me).code == 0, "the second again")?
+        expect(run("resume nobody ME", me).err.starts_with("No application here has the address nobody. These are there:\n  $b\n"), "somebody unknown")?
+        expect(std.sys.Fs.list("$place/state/paused")?.is_empty(), "nothing is left to remember")?
+    }
+}

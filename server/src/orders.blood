@@ -86,8 +86,11 @@ priv fn servers() -> Vec<(str, str)> needs { std.sys.Fs, sys.Linux } {
     found
 }
 
-/// Has a server do something. It is meant by its configuration or the number of its process, or it is the only one.
-fn order(word: str, name: Option<str>, folder: str) -> Answered needs { std.sys.Fs, sys.Linux } {
+/// Why no server is found.
+struct NotThere { why: str }
+
+/// The process of a server that is meant by its configuration or its number, or is the only one.
+fn find_server(name: Option<str>, folder: str) -> str needs { std.sys.Fs, sys.Linux } fails { NotThere } {
     let all = servers()
     let meant: Vec<(str, str)> = []
     for one in all {
@@ -96,14 +99,25 @@ fn order(word: str, name: Option<str>, folder: str) -> Answered needs { std.sys.
     }
     if meant.is_empty() {
         let which = if name is .Some(name) { " with $name" } else { "" }
-        return Answered { code: 1, err: "No server$which runs here that you may command. If it belongs to another user, say it as that user or with sudo.\n" }
+        fail NotThere { why: "No server$which runs here that you may command. If it belongs to another user, say it as that user or with sudo.\n" }
     }
     if meant.len() > 1 {
         let text = "Several servers run. Say which one is meant, by its configuration or its process:\n"
         for one in meant { text = "$text  ${one.1} (process ${one.0})\n" }
-        return Answered { code: 1, err: text }
+        fail NotThere { why: text }
     }
-    let heard: Option<(bool, str)> = try say_to(meant[0].0, word, 0)
+    meant[0].0.clone()
+}
+
+/// Has a server do something.
+fn order(word: str, name: Option<str>, folder: str) -> Answered needs { std.sys.Fs, sys.Linux } {
+    let process = find_server(name, folder) catch { NotThere { why } => { return Answered { code: 1, err: why.clone() } } }
+    say_order(process, word)
+}
+
+fn say_order(process: str, word: str) -> Answered needs { std.sys.Fs, sys.Linux } {
+    let heard: Option<(bool, str)> = try say_to(process, word, 0)
     let .Some(said) = heard else { return Answered { code: 1, err: "The server has not answered.\n" } }
-    if said.0 { Answered { out: said.1.clone() } } else { Answered { code: 1, err: said.1.clone() } }
+    // A list is the result, also if something is wrong with it.
+    if said.0 { Answered { out: said.1.clone() } } else if word == "apps" { Answered { code: 1, out: said.1.clone() } } else { Answered { code: 1, err: said.1.clone() } }
 }

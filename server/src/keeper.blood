@@ -48,6 +48,8 @@ struct Keeper {
     /// Where commands come in, or -1, and those that wait until the server has ended.
     office: i32 = -1
     callers: Vec<i32> = []
+    /// Applications that get no requests because somebody has said so.
+    paused: Vec<Resting> = []
 }
 
 /// Why the server does not start, or does not change.
@@ -56,7 +58,7 @@ struct Unfit { why: str }
 /// Writes a line for the people who run the server.
 fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$line\n").view_of()) }
 
-priv fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// The folder that the names in a configuration begin in.
 fn folder_for(path: str) -> str needs { std.sys.Fs } {
@@ -197,7 +199,7 @@ priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.
     }
 }
 
-priv fn Keeper.tell(k: Keeper, word: u64, with: i32) needs { sys.Linux } {
+fn Keeper.tell(k: Keeper, word: u64, with: i32) needs { sys.Linux } {
     for mate in k.mates { let _ = sys.Linux.tell(mate.line, word, with) ?? 0 }
 }
 
@@ -238,6 +240,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     setup.count_by(k.counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
+    said.push(k.keep_paused(setup.config))
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
@@ -404,7 +407,9 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
         announce("commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
-    Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office }
+    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office }
+    k.remember_paused()
+    k
 }
 
 /// Waits for signals until the server has ended.
@@ -466,7 +471,10 @@ priv fn Keeper.follow(mut k: Keeper, line: i32, word: str) needs { std.sys.Net, 
             reply(line, true, "The server has ended.")
             return
         }
-        _ => { reply(line, false, "This server does not know \"$word\".") }
+        _ => {
+            let done = k.manage(word) ?? (false, "This server does not know \"$word\".")
+            reply(line, done.0, done.1)
+        }
     }
     let _ = k.callers.pop() ?? line
     let _ = sys.Linux.close(line)
