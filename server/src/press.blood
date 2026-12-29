@@ -53,17 +53,21 @@ fn Encoders.press(mut e: Encoders, coding: compress.Coding, text: [u8]) -> bool 
     e.out.len() < text.len()
 }
 
-/// Gives the memory back that nobody has needed for a while.
-fn Encoders.tidy(mut e: Encoders, now: u64) {
+/// Forgets the encoders that nobody has needed for a while. True if there were some.
+fn Encoders.tidy(mut e: Encoders, now: u64) -> bool {
     if e.is_used || e.free.len() < e.all.len() {
         e.is_used = false
         e.used = now
-    } else if !e.all.is_empty() && now >= e.used + SPARE_ENCODERS {
+        return false
+    }
+    if !e.all.is_empty() && now >= e.used + SPARE_ENCODERS {
         e.all = []
         e.free = []
         e.out = []
         e.text = []
+        return true
     }
+    false
 }
 
 /// Whether the types of the texts in a block have this one.

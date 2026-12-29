@@ -39,10 +39,9 @@ test "encoders are used again, and go after a while" {
     for number in numbers { e.end(number) }
     assert e.begin(.Brotli, .None) != NONE && e.all.len() == 64
     e.end(63)
-    e.tidy(1000)
-    e.tidy(5999)
+    assert !e.tidy(1000) && !e.tidy(5999)
     assert e.all.len() == 64
-    e.tidy(6000)
+    assert e.tidy(6000)
     assert e.all.is_empty() && e.free.is_empty()
 }
 

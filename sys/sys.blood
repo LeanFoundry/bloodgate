@@ -46,6 +46,8 @@ pub extern service Linux {
     fn addresses(name: [u8], mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_addresses"
     fn leave(with: i32) -> i32 = "bloodgate_leave"
     fn unnamed(folder: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_unnamed"
+    /// Gives memory back that nobody uses. 1 if there was some.
+    fn trim() -> i32 = "bloodgate_trim"
     /// A file that lies in memory, and is gone with its descriptor.
     fn memory() -> i32 fails { std.os.Errno } = "bloodgate_memory"
     fn write_at(to: i32, bytes: [u8], at: u64) -> i64 fails { std.os.Errno } = "bloodgate_write_at"

@@ -8,6 +8,9 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <netdb.h>
 #include <sys/mman.h>
@@ -300,6 +303,15 @@ int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into,
 
 /* Another descriptor of the same file. */
 int32_t bloodgate_again(int32_t what) { return fcntl(what, F_DUPFD_CLOEXEC, 0); }
+
+/* Gives memory back to the system that nobody uses. */
+int32_t bloodgate_trim(void) {
+#ifdef __GLIBC__
+    return malloc_trim(0);
+#else
+    return 0;
+#endif
+}
 
 /* A new file in memory. */
 int32_t bloodgate_memory(void) { return memfd_create("bloodgate", MFD_CLOEXEC); }

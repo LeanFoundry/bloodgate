@@ -175,6 +175,16 @@ test "bad ends count, and a place is held until the end is known" {
     }
 }
 
+test "free memory goes back" {
+    provide { Linux } {
+        let many: Vec<Vec<u8>> = []
+        for _ in 0..200 { many.push(Vec.filled(20_000, 1u8)) }
+        let last = [1u8].to_vec()
+        many = []
+        assert Linux.trim() == 1 && last.len() == 1
+    }
+}
+
 test "a file in memory is written and read" {
     provide { Linux } {
         let file = Linux.memory()?

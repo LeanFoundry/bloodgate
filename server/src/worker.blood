@@ -168,6 +168,9 @@ struct Worker {
     written: u64 = 0
     /// The files have been looked through at this time.
     tidied: u64 = 0
+    /// How many requests there were then, and whether nobody has come since.
+    seen: u64 = 0
+    is_trimmed: bool = false
     is_leaving: bool = false
     /// Room for what comes encrypted and goes out so, once there is something.
     plain: Vec<u8> = []
@@ -848,7 +851,11 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         if w.now.steady >= w.tidied + 1000 {
             w.tidied = w.now.steady
             w.desk.files.tidy(w.now.steady)
-            w.desk.encoders.tidy(w.now.steady)
+            // Much of what a wave of visitors needed is free now, but the system does not have it yet.
+            let is_quiet = w.requests == w.seen
+            if w.desk.encoders.tidy(w.now.steady) || is_quiet && !w.is_trimmed { let _ = sys.Linux.trim() }
+            w.is_trimmed = is_quiet
+            w.seen = w.requests
         }
         if w.now.steady >= w.written + WRITTEN { w.write_logs() }
         if !w.desk.said.waiting.is_empty() {
