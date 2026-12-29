@@ -51,3 +51,11 @@ test "finds the word that was meant" {
     assert distance(scalars("abc"), scalars("acb")) == 2
     assert distance(scalars(""), scalars("ab")) == 2
 }
+
+test "a file with many blocks is read in one go" {
+    let text = ""
+    for n in 0..30_000 { text.push("h$n.test {\n    respond 200\n}\n") }
+    let sources = Sources {}
+    let file = sources.add("many.conf", move text)
+    assert parse(sources, file)?.len() == 30_000
+}

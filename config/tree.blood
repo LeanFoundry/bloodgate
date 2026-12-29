@@ -221,7 +221,7 @@ priv struct Opened {
 
 /// Reads our own language.
 pub fn parse(sources: Sources, file: u64) -> Vec<Line> fails { Broken } {
-    let reader = Reader { text: sources.files[file].text.clone(), at: 0, line: 1, line_start: 0, file, token_at: At {} }
+    let reader = Reader { text: sources.files[file].text.clone(), at: 0, line: 1, line_start: 0, starts: [0], file, token_at: At {} }
     // The lines of each open block, and the line that opened it.
     let open: Vec<Opened> = []
     let lines: Vec<Line> = []
@@ -266,7 +266,7 @@ pub fn parse(sources: Sources, file: u64) -> Vec<Line> fails { Broken } {
             .Close => {
                 if !line.words.is_empty() { lines.push(std.mem.take(mut line)) }
                 let .Some(opened) = (try open.pop()).ok() else { fail Broken { problem: too_many(ends, at) } }
-                close_block(mut ends, sources, opened.opener.at(), at)
+                close_block(mut ends, reader, opened.opener.at(), at)
                 let Opened { outer, opener } = opened
                 let head = opener
                 head.block = .Some(std.mem.replace(mut lines, outer))
@@ -303,8 +303,15 @@ priv struct Reader {
     at: u64
     line: u64
     line_start: u64
+    /// Where each line begins.
+    starts: Vec<u64>
     file: u64
     token_at: At
+}
+
+priv fn Reader.starts_line(mut reader: Reader, at: u64) {
+    reader.line_start = at
+    reader.starts.push(at)
 }
 
 /// The byte at a place, or 0 behind the end. A file with zeros in it has them as parts of words.
@@ -332,7 +339,7 @@ priv fn next_token(mut reader: Reader) -> Token fails { Broken } {
             if goes_on(reader.text, start) is .Some(next) {
                 reader.at = next
                 reader.line += 1
-                reader.line_start = next
+                reader.starts_line(next)
                 continue
             }
             return .Text(word(mut reader)?)
@@ -359,7 +366,7 @@ priv fn next_token(mut reader: Reader) -> Token fails { Broken } {
         reader.token_at = place_from(reader, start)
         if b == '\n' {
             reader.line += 1
-            reader.line_start = reader.at
+            reader.starts_line(reader.at)
         }
         return token
     }
@@ -406,7 +413,7 @@ priv fn quotation(mut reader: Reader, quote: u8) -> Word fails { Broken } {
         if b == '\n' {
             text.push("\n")
             reader.line += 1
-            reader.line_start = reader.at
+            reader.starts_line(reader.at)
             continue
         }
         let next = byte_at(reader.text, reader.at)
@@ -596,14 +603,17 @@ priv struct Span {
     end: At
 }
 
-priv fn indent_of(sources: Sources, at: At) -> u64 {
-    let line = line_at(sources, at) ?? ""
+/// How far a line that has been read is moved in. It is asked for each block, so it must not search from the start of the file.
+priv fn indent_of(reader: Reader, at: At) -> u64 {
+    let start = reader.starts[at.line - 1]
+    let end = std.text.find_byte_from(reader.text, start, { b => b == '\n' }) ?? reader.text.len()
+    let line = reader.text[start..end].clone()
     line.len() - line.trim_start().len()
 }
 
-priv fn close_block(mut ends: Ends, sources: Sources, head: At, end: At) {
+priv fn close_block(mut ends: Ends, reader: Reader, head: At, end: At) {
     ends.last = .Some(Span { head, end })
-    if ends.odd.is_none() && head.line != end.line && indent_of(sources, end) < indent_of(sources, head) {
+    if ends.odd.is_none() && head.line != end.line && indent_of(reader, end) < indent_of(reader, head) {
         ends.odd = .Some(Span { head, end })
     }
 }
