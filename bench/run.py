@@ -6,7 +6,7 @@ usage: sudo bench/run.py --bloodgate PATH [--only NAME,...] [--loads NAME,...] [
 Needs Linux with 8 cores, Python 3.9, a C compiler, openssl, wrk, and the servers. Everything runs in a network of its own,
 and what the servers write stays in memory. The servers get core 2, the applications 4 and 5, and wrk 6 and 7.
 """
-import argparse, contextlib, gzip, http.client, json, os, random, re, resource, signal, socket, subprocess, sys, threading, time
+import argparse, contextlib, gzip, http.client, json, os, random, re, resource, signal, socket, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 args = argparse.ArgumentParser()
@@ -17,7 +17,7 @@ args.add_argument("--traefik", default="traefik")
 args.add_argument("--wrk", default="wrk")
 args.add_argument("--only", default="bloodgate,nginx,lighttpd,Traefik")
 args.add_argument("--loads", default="")
-args.add_argument("--rounds", type=int, default=3)
+args.add_argument("--rounds", type=int, default=5)
 args.add_argument("--seconds", type=int, default=2)
 args.add_argument("--out")
 o = args.parse_args()
@@ -378,9 +378,10 @@ def main():
                 runs[n].append(load(n, pids[n], connections, sizes[n], share))
         print(f"\n{title:30}{'requests/s':>12}{'spread':>8}{'99% within':>13}{'CPU/request':>13}{'memory':>11}")
         for n, r in runs.items():
-            best = max(x["rate"] for x in r)
-            row = {"load": title, "server": n, "connections": connections, "rate": round(best), "spread": round(100 * (1 - min(x["rate"] for x in r) / best)),
-                   "p99_ms": round(min(x["p99_ms"] for x in r), 2), "cpu_us": round(min(x["cpu_us"] for x in r), 1), "memory_mb": round(max(x["memory_mb"] for x in r), 1)}
+            middle = {k: statistics.median(x[k] for x in r) for k in ("rate", "p99_ms", "cpu_us")}
+            rates = [x["rate"] for x in r]
+            row = {"load": title, "server": n, "connections": connections, "rate": round(middle["rate"]), "spread": round(100 * (max(rates) - min(rates)) / middle["rate"]),
+                   "p99_ms": round(middle["p99_ms"], 2), "cpu_us": round(middle["cpu_us"], 1), "memory_mb": round(max(x["memory_mb"] for x in r), 1)}
             rows.append(row)
             print(f"{n:30}{row['rate']:12,}{row['spread']:7}%{row['p99_ms']:10.2f} ms{row['cpu_us']:10.1f} us{row['memory_mb']:8.1f} MB", flush=True)
     if o.out:
