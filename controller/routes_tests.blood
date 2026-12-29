@@ -121,6 +121,16 @@ test "nobody writes a line of the configuration with a host or a path" {
     }
 }
 
+test "a Secret with a long name has files whose names fit into a folder" {
+    let cluster = shop()
+    let long = ""
+    for _ in 0..250 { long.push("a") }
+    cluster.secrets.insert("shop/$long", std.json.decode<Secret>("{\"metadata\":{\"name\":\"$long\",\"namespace\":\"shop\"},\"data\":{\"tls.crt\":\"Y2hhaW4=\",\"tls.key\":\"a2V5\"}}") ?? Secret {})
+    add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"bloodgate\",\"rules\":[${rule("a.test", [("/", "Prefix", "web")])}],\"tls\":[{\"hosts\":[\"a.test\"],\"secretName\":\"$long\"}]}")
+    let made = routes(cluster, Options { folder: "/run/x" })
+    assert made.files.len() == 1 && made.files[0].name.len() < 200
+}
+
 test "a certificate belongs to the hosts that its Ingress names, and the default one to all others" {
     let cluster = shop()
     let pair = "\"data\":{\"tls.crt\":\"Y2hhaW4=\",\"tls.key\":\"a2V5\"}"

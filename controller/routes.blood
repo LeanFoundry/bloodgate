@@ -210,7 +210,9 @@ priv fn Maker.pair(mut m: Maker, cluster: Cluster, key: str) -> str fails { NoPa
     let .Some((chain, private)) = secret.pair() else { fail NoPair { why: missing } }
     let all = chain.clone()
     all.push_bytes(private)
-    let name = "${secret.metadata.space}.${secret.metadata.name}."
+    // The end tells them apart. The rest is for people, and names of files have a limit.
+    let readable = "${secret.metadata.space}.${secret.metadata.name}"
+    let name = "${readable[0..std.num.min(readable.len(), 150)]}."
     for byte in std.crypto.sha256(all)[0..8] {
         name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte >> 4).to_u64()).to_u32()))
         name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte & 15).to_u64()).to_u32()))
