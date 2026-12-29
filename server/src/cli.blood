@@ -17,6 +17,7 @@ bloodgate COMMAND
                                   goes on as before.
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
+  version                         Shows the version of this program.
   help                            Shows this list.
 
 If several servers run, reload, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
@@ -65,7 +66,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } 
     let most: u64 = match command {
         "check" | "words" | "values" | "reload" | "quit" | "stop" => 1
         "explain" => 2
-        "help" | "-h" | "--help" => 0
+        "help" | "-h" | "--help" | "version" | "--version" => 0
         _ => { return misused("There is no command \"$command\".") }
     }
     if names.len() > most { return misused("\"$command\" has no use for \"${names[most]}\".") }
@@ -92,6 +93,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, sys.Linux } 
             } }
             Answered { out: text }
         }
+        "version" | "--version" => Answered { out: "${options.product} $VERSION\n" }
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
         "reload" | "quit" | "stop" => order(command, name, folder)

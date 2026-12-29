@@ -43,6 +43,7 @@ test "words and values are shown" {
         assert !answer(["words"], "/").out.contains("jetgate")
         assert answer(["values", "host"], "/").out == "The name that the visitor asked for, in small letters.\n    {host}\n\n"
         assert answer(["help"], "/").out == HELP
+        for word in ["version", "--version"] { assert answer([word.clone()], "/").out == "bloodgate $VERSION\n" }
     }
 }
 
