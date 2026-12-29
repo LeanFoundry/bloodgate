@@ -447,8 +447,8 @@ priv fn unsupported(route: HttpRoute) -> str {
         }
         for filter in rule.filters ?? [] {
             if filter.kind == "RequestHeaderModifier" && filter.headers is .Some(change) {
-                for one in change.set ?? [] { if !is_header(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be set" } }
-                for one in change.add ?? [] { if !is_header(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be added" } }
+                for one in change.set ?? [] { if !is_header(one.name) || is_framing(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be set" } }
+                for one in change.add ?? [] { if !is_header(one.name) || is_framing(one.name) || !is_plain(one.value) { return "the header ${std.json.encode(one.name)} cannot be added" } }
                 for one in change.remove ?? [] { if !is_header(one) { return "the header ${std.json.encode(one)} cannot be removed" } }
             } else if filter.kind == "RequestRedirect" && filter.redirect is .Some(redirect) {
                 if is_there(redirect.path) { return "a redirect to another path is not supported" }
@@ -471,6 +471,12 @@ priv fn is_word(text: str) -> bool {
 
 /// A header that is changed. In the configuration, a sign before the name and two words mean something else.
 priv fn is_header(text: str) -> bool { is_word(text) && !text.starts_with("-") && text != "none" && text != "default" }
+
+/// These say where a request ends. A wrong one would mix it up with those of other routes, which share the connection to the application.
+priv fn is_framing(name: str) -> bool {
+    let small = name.ascii_lower_str()
+    small == "connection" || small == "content-length" || small == "transfer-encoding" || small == "upgrade"
+}
 
 priv fn is_plain(text: str) -> bool {
     for c in std.bytes.of_str(text) { if c < ' ' || c == 127 { return false } }
