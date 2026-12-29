@@ -91,6 +91,11 @@ struct NotThere { why: str }
 
 /// The process of a server that is meant by its configuration or its number, or is the only one.
 fn find_server(name: Option<str>, folder: str) -> str needs { std.sys.Fs, sys.Linux } fails { NotThere } {
+    // Whoever knows the number does not have to wait for what others say.
+    if name is .Some(name) && number_in(name).is_some() {
+        let heard: Option<(bool, str)> = try say_to(name, WHO, FOR_A_NAME)
+        if heard is .Some(heard) && heard.0 { return name.clone() }
+    }
     let all = servers()
     let meant: Vec<(str, str)> = []
     for one in all {

@@ -1,0 +1,43 @@
+// Translated from jetgate (Apache-2.0).
+/// How the server is, for whoever asks with a command.
+namespace bloodgate
+
+/// Cells that each worker has in [[sys.Linux.cell]]. The keeper clears those that say how it is now when a worker is gone.
+const OPEN: u32 = 2
+const CAME: u32 = 3
+
+/// Visitors that are connected to these workers.
+fn Keeper.visitors_now(k: Keeper) -> u64 needs { sys.Linux } {
+    let all: u64 = 0
+    for mate in k.mates { all += sys.Linux.cell(mate.seat, OPEN) }
+    all
+}
+
+fn Keeper.status(k: Keeper) -> str needs { std.sys.Clock, sys.Linux } {
+    let .Some(setup) = k.setup else { return "" }
+    let now = steady()
+    let out = "${config.Options {}.product} $VERSION runs as process ${sys.Linux.process()}, for ${how_long((now - k.began) / 1000)} now.\n\n"
+    let doors: Vec<str> = []
+    for door in k.doors { doors.push(door.name.clone()) }
+    let user = if k.rights is .Some(rights) { ", as the user ${rights.name}" } else { "" }
+    let rows: [(str, str); 5] = [
+        ("Configuration  ", "${k.path}, read ${how_long((now - k.read) / 1000)} ago"),
+        ("Sites          ", "${setup.config.sites.len()}"),
+        ("Listening on   ", std.text.join(doors, "\n                 ")),
+        ("Workers        ", "${k.workers}$user, with epoll"),
+        ("Connections    ", "${k.visitors_now()}"),
+    ]
+    for row in rows { out.push("  ${row.0}${row.1}\n") }
+    let before: Vec<u64> = []
+    for mate in k.mates {
+        if mate.place.is_none() && mate.round != k.round && sys.Linux.cell(mate.seat, OPEN) > 0 && !before.contains(mate.round) { before.push(mate.round) }
+    }
+    if !before.is_empty() { out.push("\nSome visitors still get answers that began with ${count(before.len(), "configuration", "configurations")} before this one.\n") }
+    if k.is_refused { out.push("\nThe configuration was changed since then, but not taken over. See why with: bloodgate check ${k.path}\n") }
+    for one in k.paused { out.push("\n${one.address} is paused. Send requests there again with: bloodgate resume ${one.address}\n") }
+    if k.is_ending {
+        let time = if k.due is .Some(due) { ", for ${how_long((due.saturating_sub(now) + 999) / 1000)} at most" } else { "" }
+        out.push("\nIt ends as soon as everybody has the whole answer$time.\n")
+    }
+    std.text.trim_end(out)
+}

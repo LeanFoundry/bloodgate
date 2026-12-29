@@ -42,6 +42,8 @@ const LEAVE: u64 = 1
 const STOP: u64 = 2
 /// Somebody has paused an application.
 const PAUSES: u64 = 3
+/// All lines of the logs until now have to be written.
+const WRITTEN_DOWN: u64 = 4
 const REOPEN: u64 = 0x1_0000
 
 @derive(Copy, Eq)
@@ -297,6 +299,7 @@ fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
         let _ = tls.Engine.close(w.clients[i].line)
     }
     if w.clients[i].stream != 0 { w.carriers.drop_member(i, w.clients[i]) }
+    if w.clients[i].fd >= 0 && w.clients[i].stream == 0 { let _ = sys.Linux.add(OPEN, -1) }
     hang_up(w.clients[i].fd)
     w.clients[i] = Client {}
     w.freed.push(i)
@@ -808,6 +811,8 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
             came.to_port = port
         }
         w.clients[i].fd = raw
+        let _ = sys.Linux.add(OPEN, 1)
+        let _ = sys.Linux.add(CAME, 1)
         w.clients[i].came = came
         let any = w.setup.config.listeners[listener].hosts.any()
         if any is .Some(target) {
@@ -917,6 +922,10 @@ priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, st
             let _ = sys.Linux.tell(w.line, LEAVE, -1) ?? 0
         }
         if word == PAUSES { w.has_paused = true }
+        if word == WRITTEN_DOWN {
+            w.write_logs()
+            let _ = sys.Linux.tell(w.line, WRITTEN_DOWN, -1) ?? 0
+        }
         if word >= REOPEN && with >= 0 {
             let number = word - REOPEN
             if number < w.logs.len() {

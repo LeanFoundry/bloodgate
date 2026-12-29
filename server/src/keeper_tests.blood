@@ -176,6 +176,7 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         std.sys.write_text("$place/a.conf", "nonsense")?
         let refused = order("reload", .Some("a.conf"), place)
         expect(refused.code == 1 && refused.err.contains("a.conf") && refused.err.ends_with("The server goes on as before.\n"), "a refused reload")?
+        expect(order("status", me, "/").out.contains("\nThe configuration was changed since then, but not taken over. See why with: bloodgate check $place/a.conf\n"), "what was refused")?
         expect(order("dance", me, "/").err.contains("does not know \"dance\""), "an unknown word")?
         expect(order("reload", .Some("$place/b.conf"), "/").err.starts_with("No server with "), "a server that does not run")?
         std.sys.write_text("$place/a.conf", write(door, "two"))?
@@ -184,16 +185,34 @@ test "a server answers, takes over a new configuration, replaces a worker that f
 
         let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
         for child in std.text.trim(children).split(" ") { let _ = sys.Linux.kill(std.num.parse_i32(child)?, sys.KILL)? }
+        // Whoever moves a log away finds nothing new in it once the command is back, and all that was there before.
+        let _ = std.sys.Fs.rename("$place/requests", "$place/requests.1")?
+        expect(talk(door, LAST_ONE).ends_with("two"), "a line for the old log")?
+        expect(order("reopen", me, "/").out == "1 log was opened again.\n", "logs that are opened again")?
+        let old = std.sys.Fs.read_text("$place/requests.1")?
+        expect(talk(door, "GET /new HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n").ends_with("two"), "a line for the new log")?
         // The new one has the same configuration, and still no number that another request had.
         let next = number_of(comes(door, LAST_ONE, "two"))
         expect(first.len() == 32 && next.len() == 32 && first != next, "another number")?
 
+        expect(order("reload", me, "/").code == 0, "the last reload")?
+        let held = std.sys.Unix.connect(door)?
+        std.sys.Net.send(held, b"GET /held HTTP/1.1\r\n") ?? ()
+        wait_a_moment()
+        let how = order("status", me, "/").out
+        std.sys.Net.close_quiet(move held)
+        for part in ["bloodgate $VERSION runs as process $keeper, for ", "\n  Configuration  $place/a.conf, read ", "\n  Sites          1\n", "\n  Listening on   unix:$door\n", "\n  Workers        1", ", with epoll\n", "\n  Connections    1\n"] {
+            expect(how.contains(part), "$part in $how")?
+        }
+        expect(!how.contains("not taken over"), "nothing is refused any more")?
         expect(order("stop", me, "/").out == "The server has ended.\n", "a stop")?
         let status: i32 = 1
         while sys.Linux.ended(mut status)? != keeper { wait_a_moment() }
         expect(status == 0, "the end")?
+        expect((std.sys.Fs.read_text("$place/requests.1")?) == old, "nothing comes into the old log")?
+        expect((std.sys.Fs.read_text("$place/requests")?).starts_with("200 /new\n"), "the new log")?
         let told = ""
-        for line in (std.sys.Fs.read_text("$place/requests")?).lines() {
+        for line in old.lines() {
             let words = line.split(" ")
             told.push("${words[0]} ${words[1]}, ")
         }

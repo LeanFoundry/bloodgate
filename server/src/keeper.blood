@@ -21,6 +21,8 @@ struct Mate {
     since: u64
     /// Where [[sys.Linux]] counts what it works on.
     seat: i32
+    /// Which configuration it began with.
+    round: u64
 }
 
 struct Keeper {
@@ -52,6 +54,13 @@ struct Keeper {
     callers: Vec<i32> = []
     /// Applications that get no requests because somebody has said so.
     paused: Vec<Resting> = []
+    /// When the server has started, and when it has read its configuration.
+    began: u64
+    read: u64
+    /// How many configurations there were before this one.
+    round: u64 = 0
+    /// Whether the configuration has changed since then, but something is wrong with it.
+    is_refused: bool = false
 }
 
 /// Why the server does not start, or does not change.
@@ -156,7 +165,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     } }
     if process > 0 {
         let _ = sys.Linux.close(other)
-        k.mates.push(Mate { process, line: own, place: .Some(place), since: steady(), seat })
+        k.mates.push(Mate { process, line: own, place: .Some(place), since: steady(), seat, round: k.round })
         return
     }
     let code: i32 = 1
@@ -213,19 +222,32 @@ fn Keeper.tell(k: Keeper, word: u64, with: i32) needs { sys.Linux } {
     for mate in k.mates { let _ = sys.Linux.tell(mate.line, word, with) ?? 0 }
 }
 
-/// Opens the logs again under their names, because something like logrotate has moved the files away.
-priv fn Keeper.reopen(k: Keeper) needs { sys.Linux } {
+/// Opens the logs again under their names, because something like logrotate has moved the files away. Says how that went.
+priv fn Keeper.reopen(k: Keeper) -> (bool, str) needs { std.sys.Clock, sys.Linux } {
+    let wrong = ""
     for number in 0..k.logs.len() {
         let path = k.logs[number].path.clone()
         match (try sys.Linux.open(sys.HERE, std.bytes.of_str(path).view_of(), sys.TO_ADD)) {
             .Ok(new) => {
                 let _ = sys.Linux.instead(new, k.logs[number].descriptor) ?? 0
-                for mate in k.mates { if mate.place.is_some() { let _ = sys.Linux.tell(mate.line, REOPEN + number, new) ?? 0 } }
                 let _ = sys.Linux.close(new)
             }
-            .Err(e) => { announce("${trouble(path, e.code)}. It goes on in the file that is open") }
+            .Err(e) => { wrong = "$wrong${trouble(path, e.code)}. Until then, it goes on in the old file.\n" }
         }
     }
+    let lines: Vec<i32> = []
+    // Those from before the last change still write too, into the logs that they know.
+    for mate in k.mates {
+        for number in 0..k.logs.len() { if mate.place.is_some() { let _ = sys.Linux.tell(mate.line, REOPEN + number, k.logs[number].descriptor) ?? 0 } }
+        let _ = sys.Linux.tell(mate.line, WRITTEN_DOWN, -1) ?? 0
+        lines.push(mate.line)
+    }
+    wait_for(lines, WRITTEN_DOWN)
+    if wrong != "" {
+        k.say(.Error, wrong)
+        return (false, wrong)
+    }
+    (true, "${if k.logs.len() == 1 { "1 log was" } else { "${k.logs.len()} logs were" }} opened again.")
 }
 
 priv fn Keeper.about(k: Keeper) -> str {
@@ -256,6 +278,8 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
     k.setup = .Some(move setup)
+    k.round += 1
+    k.read = steady()
     let before = std.mem.replace(mut k.doors, move doors)
     // Those from before let nobody in any more once there are others, and end with their last answers.
     let old = k.mates.len()
@@ -270,7 +294,8 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
         let _ = sys.Linux.tell(k.mates[i].line, LEAVE, -1) ?? 0
         leaving.push(k.mates[i].line)
     }
-    wait_for(leaving.view_of())
+    wait_for(leaving, LEAVE)
+    said = "$said${k.path} is in use as it is now: ${k.about()}.\n"
     for door in k.doors { if !has_door(before, door.wanted) { said = "${said}listening on ${door.name}\n" } }
     for door in before {
         if !has_door(k.doors, door.wanted) {
@@ -279,11 +304,11 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
         }
     }
     k.write_number() ?? ()
-    "$said${k.path} is in use as it is now: ${k.about()}."
+    std.text.trim_end(said)
 }
 
-/// Waits until these workers let nobody in any more, so that whoever comes next gets the new configuration.
-priv fn wait_for(lines: [i32]) needs { std.sys.Clock, sys.Linux } {
+/// Waits until these workers have done what a word says: with LEAVE, whoever comes next gets the new configuration.
+priv fn wait_for(lines: [i32], wanted: u64) needs { std.sys.Clock, sys.Linux } {
     let until = steady() + LAST
     for line in lines {
         while steady() < until {
@@ -291,7 +316,8 @@ priv fn wait_for(lines: [i32]) needs { std.sys.Clock, sys.Linux } {
             let with: i32 = -1
             let heard = sys.Linux.hear(line, mut word, mut with) catch { std.os.Errno { code } => { if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 } } }
             // It has said so, or it is gone.
-            if heard >= 0 { break }
+            if heard == 0 || heard > 0 && word == wanted { break }
+            if heard > 0 { continue }
             std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
         }
     }
@@ -328,11 +354,20 @@ priv fn Keeper.end(mut k: Keeper, limit: Option<u64>, is_soon: bool, because: st
     if k.is_ending { return }
     k.is_ending = true
     k.empty.clear()
-    let time = if limit is .Some(ms) { ", for ${said(std.time.Duration { ns: ms.to_i64() * 1_000_000 })} at most" } else { "" }
-    announce("ending, because $because. Visitors may still get their answers$time")
+    k.say(.Info, "ending, because $because")
     for door in k.doors { door.close() }
     k.doors.clear()
-    k.tell(LEAVE, -1)
+    let lines: Vec<i32> = []
+    for mate in k.mates {
+        let _ = sys.Linux.tell(mate.line, LEAVE, -1) ?? 0
+        if mate.place.is_some() { lines.push(mate.line) }
+    }
+    // After that, only those are here who still get something.
+    wait_for(lines, LEAVE)
+    let left = k.visitors_now()
+    if left == 0 { return }
+    let time = if limit is .Some(ms) { ", for ${if ms % 1000 == 0 { how_long(ms / 1000) } else { said(std.time.Duration { ns: ms.to_i64() * 1_000_000 }) }} at most" } else { "" }
+    k.say(.Info, "${count(left, "visitor", "visitors")} may still get their answers$time")
 }
 
 /// Sees who has ended, and starts others in their places.
@@ -347,6 +382,7 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
             let place = k.mates[i].place
             let since = k.mates[i].since
             let _ = sys.Linux.vacate(k.mates[i].seat)
+            let _ = sys.Linux.set_cell(k.mates[i].seat, OPEN, 0)
             let _ = k.mates.swap_remove(i) ?? break
             if status != 0 {
                 let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "status ${status >> 8}" }
@@ -392,6 +428,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
         fail Unfit { why: "the folder $folder cannot be entered: ${said_by_system(code)}" }
     } }
     let _ = sys.Linux.room() ?? 0
+    let _ = sys.Linux.ledger() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for what is counted: ${said_by_system(code)}" } } }
     let signals = sys.Linux.signals() catch { std.os.Errno { code } => {
         fail Unfit { why: "the system does not hand over signals: ${said_by_system(code)}" }
     } }
@@ -420,7 +457,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
         report(setup.config.messages_json, .Warning, "commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
-    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office, visitors }
+    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office, visitors, began: steady(), read: steady() }
     k.remember_paused()
     k
 }
@@ -479,6 +516,11 @@ priv fn Keeper.follow(mut k: Keeper, line: i32, word: str) needs { std.sys.Net, 
             let done = k.take_over()
             reply(line, done.0, done.1)
         }
+        "reopen" => {
+            let done = k.reopen()
+            reply(line, done.0, std.text.trim_end(done.1))
+        }
+        "status" => { reply(line, true, k.status()) }
         "quit" | "stop" => {
             if word == "quit" { k.quit("somebody has said \"quit\"") } else { k.end(.Some(SOON), true, "somebody has said \"stop\"") }
             reply(line, true, "The server has ended.")
@@ -500,7 +542,8 @@ priv fn Keeper.take_over(mut k: Keeper) -> (bool, str) needs { std.sys.Net, std.
         .Ok(said) => (true, said.clone())
         .Err(refused) => (false, "${refused.why}\nThe server goes on as before.")
     }
-    announce(done.1)
+    k.is_refused = !done.0
+    k.say(if done.0 { .Info } else { .Error }, done.1)
     let _ = std.mem.trim_heap()
     done
 }
@@ -517,7 +560,9 @@ priv fn Keeper.obey(mut k: Keeper, signal: i32) needs { std.sys.Net, std.sys.Uni
         sys.HUP => {
             let _ = k.take_over()
         }
-        sys.USR1 => { k.reopen() }
+        sys.USR1 => {
+            let _ = k.reopen()
+        }
         sys.QUIT => { k.quit("SIGQUIT has come") }
         sys.TERM => { k.end(.Some(SOON), true, "SIGTERM has come") }
         sys.INT => { k.end(.Some(SOON), true, "SIGINT has come") }

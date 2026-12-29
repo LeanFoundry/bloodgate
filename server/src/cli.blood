@@ -25,12 +25,14 @@ bloodgate COMMAND
   resume ADDRESS [PATH] [--wait [TIME]]
                                   Sends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough
                                   for an ADDRESS if no other application has it.
+  status [PATH]                   Shows how the running server is: what it listens on, since when, and who is connected.
+  reopen [PATH]                   Opens the logs again under their names, after somebody has moved the files away.
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   version                         Shows the version of this program.
   help                            Shows this list.
 
-If several servers run, reload, apps, pause, resume, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
+If several servers run, reload, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate.
 "
 
 /// What a command says, and what it leaves behind: 0 for yes, 1 for a wrong configuration, 2 for a wrong command.
@@ -92,7 +94,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
         }
     }
     let most: u64 = match command {
-        "check" | "words" | "values" | "reload" | "apps" | "quit" | "stop" => 1
+        "check" | "words" | "values" | "reload" | "apps" | "status" | "reopen" | "quit" | "stop" => 1
         "explain" | "pause" | "resume" => 2
         "help" | "-h" | "--help" | "version" | "--version" => 0
         _ => { return misused("There is no command \"$command\".") }
@@ -124,7 +126,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
         "version" | "--version" => Answered { out: "${options.product} $VERSION\n" }
         "words" => Answered { out: config.words(name, options) }
         "values" => Answered { out: config.values(name, options) }
-        "reload" | "quit" | "stop" => order(command, name, folder)
+        "reload" | "status" | "reopen" | "quit" | "stop" => order(command, name, folder)
         "apps" => order(if is_json { "apps json" } else { "apps" }, name, folder)
         "pause" | "resume" => {
             let .Some(address) = name else { return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080.") }

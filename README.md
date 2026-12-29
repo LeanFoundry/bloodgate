@@ -68,6 +68,7 @@ bloodgate check site.conf                              # finds mistakes, and say
 bloodgate explain http://example.com/api/users site.conf  # says what answers an address
 bloodgate site.conf                                    # serves it
 bloodgate reload site.conf                             # takes over a changed configuration
+bloodgate status site.conf                             # says how the running server is
 bloodgate words                                        # lists every line of the language, with examples
 ```
 
