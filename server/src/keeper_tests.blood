@@ -43,12 +43,12 @@ priv fn doors_of(text: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs
 
 test "names of this machine do without IPv6, and an address that somebody asked for does not" {
     provide { sys.Linux, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live } {
-        let has_v6 = (try open_one(std.sys.SocketAddr.from_ip(config.LOOPBACK_6, 38991), false))
+        let has_v6 = (try open_one(std.sys.SocketAddr.from_ip(config.LOOPBACK_6, 28991), false))
         let is_there = has_v6 is .Ok(_)
         if has_v6 is .Ok(socket) { hang_up(socket) }
-        assert doors_of("localhost:38991 { respond 200 }")? == (if is_there { " 127.0.0.1:38991 [::1]:38991" } else { " 127.0.0.1:38991" })
-        let chosen = doors_of("localhost { listen [::1]:38991; respond 200 }")?
-        assert if is_there { chosen == " [::1]:38991" } else { chosen.starts_with("cannot listen on [::1]:38991") }
+        assert doors_of("localhost:28991 { respond 200 }")? == (if is_there { " 127.0.0.1:28991 [::1]:28991" } else { " 127.0.0.1:28991" })
+        let chosen = doors_of("localhost { listen [::1]:28991; respond 200 }")?
+        assert if is_there { chosen == " [::1]:28991" } else { chosen.starts_with("cannot listen on [::1]:28991") }
     }
 }
 
@@ -342,7 +342,7 @@ test "nobody else gets in while the last answers are under way" {
         let app = std.sys.Unix.listen_with_mode("$place/app", 64, 0o666)?
         defer { std.sys.Net.close_quiet(move app) }
         let write: fn(str, str) -> str = { place, more => "workers 3\nhttp://a.test {\n listen unix:$place/door\n$more app unix:$place/app\n}\n" }
-        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:38995\n listen 127.0.0.1:38996\n"))?
+        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:28995\n listen 127.0.0.1:28996\n"))?
         let keeper = sys.Linux.fork()?
         if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
@@ -351,17 +351,17 @@ test "nobody else gets in while the last answers are under way" {
         defer { std.sys.Net.close_quiet(move held) }
         std.sys.Net.send(held, std.bytes.of_str(LAST_ONE))?
         wait_a_moment()
-        expect(gets_in(38995) && gets_in(38996), "both doors are open")?
-        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:38996\n"))?
+        expect(gets_in(28995) && gets_in(28996), "both doors are open")?
+        std.sys.write_text("$place/a.conf", write(place, " listen 127.0.0.1:28996\n"))?
         expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
-        expect(!gets_in(38995) && gets_in(38996), "one door is closed")?
+        expect(!gets_in(28995) && gets_in(28996), "one door is closed")?
         let how = order("status", .Some("$keeper"), "/").out
         expect(how.contains("\nSome visitors still get answers that began with 1 configuration before this one.\n"), "who is still there: $how")?
         let _ = sys.Linux.kill(keeper, sys.QUIT)?
         wait_a_moment()
         let ending = order("status", .Some("$keeper"), "/").out
         expect(ending.contains("\nIt ends as soon as everybody has the whole answer.\n") && ending.contains("  Connections    1\n"), "it ends: $ending")?
-        expect(!gets_in(38996), "the other door is closed")?
+        expect(!gets_in(28996), "the other door is closed")?
         expect(order("reload", .Some("$keeper"), "/").err == "The server ends right now, so nothing new is taken over.\n", "nothing is taken over")?
     }
 }

@@ -99,7 +99,7 @@ priv fn tell_change(place: str, name: str, kind: str, object: str) needs { std.s
 }
 
 priv fn pods(version: str, addresses: str) -> str {
-    "{\"metadata\":{\"name\":\"s-1\",\"namespace\":\"n\",\"resourceVersion\":\"$version\",\"labels\":{\"kubernetes.io/service-name\":\"s\"}},\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[$addresses],\"conditions\":{\"ready\":true}}],\"ports\":[{\"name\":\"\",\"port\":38987}]}"
+    "{\"metadata\":{\"name\":\"s-1\",\"namespace\":\"n\",\"resourceVersion\":\"$version\",\"labels\":{\"kubernetes.io/service-name\":\"s\"}},\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[$addresses],\"conditions\":{\"ready\":true}}],\"ports\":[{\"name\":\"\",\"port\":28987}]}"
 }
 
 test "what changes in a cluster arrives at the server beside it" {
@@ -110,20 +110,20 @@ test "what changes in a cluster arrives at the server beside it" {
         defer { std.sys.Fs.remove_tree(place) ?? () }
         let cluster = sys.Linux.fork()?
         if cluster == 0 {
-            play_cluster(place, 38986, false) ?? ()
+            play_cluster(place, 28986, false) ?? ()
             let _ = sys.Linux.leave(0)
         }
         defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
         // The first configuration is there before the server.
         let first = sys.Linux.fork()?
-        let args: Vec<str> = ["--folder", "$place/run", "--api", "http://127.0.0.1:38986", "--address", "10.9.9.9", "--server", "$place/a.conf", "--http-port", "38988"]
+        let args: Vec<str> = ["--folder", "$place/run", "--api", "http://127.0.0.1:28986", "--address", "10.9.9.9", "--server", "$place/a.conf", "--http-port", "28988"]
         if first == 0 {
             args.push("--once")
             let _ = sys.Linux.leave(follow(args).to_i32())
         }
         expect(ends_well(first), "the first configuration")?
         expect((std.sys.Fs.read_text("$place/run/routes.conf")?).contains("/* respond 503"), "nobody answers for the service yet")?
-        let text = "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 \"b\"\n}\nhttp://*:38987 {\n respond 200 \"from the pod\"\n}\ninclude run/routes.conf\n"
+        let text = "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 \"b\"\n}\nhttp://*:28987 {\n respond 200 \"from the pod\"\n}\ninclude run/routes.conf\n"
         std.sys.write_text("$place/a.conf", text)?
         let keeper = sys.Linux.fork()?
         if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
@@ -156,21 +156,21 @@ test "a Gateway gets a service, its routes are served, and it is told so" {
         defer { std.sys.Fs.remove_tree(place) ?? () }
         let cluster = sys.Linux.fork()?
         if cluster == 0 {
-            play_cluster(place, 38976, true) ?? ()
+            play_cluster(place, 28976, true) ?? ()
             let _ = sys.Linux.leave(0)
         }
         defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
         std.sys.write_text("$place/run/routes.conf", "")?
-        std.sys.write_text("$place/a.conf", "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 b\n}\nhttp://*:38977 {\n respond 200 \"v={header.x-v}\"\n}\ninclude run/routes.conf\n")?
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 b\n}\nhttp://*:28977 {\n respond 200 \"v={header.x-v}\"\n}\ninclude run/routes.conf\n")?
         let keeper = sys.Linux.fork()?
         if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
         let _ = talk("$place/door", "GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
         let follower = sys.Linux.fork()?
-        if follower == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:38976", "--publish-service", "gate/way", "--server", "$place/a.conf", "--http-port", "38978"]).to_i32()) }
+        if follower == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:28976", "--publish-service", "gate/way", "--server", "$place/a.conf", "--http-port", "28978"]).to_i32()) }
         defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
         tell_change(place, "services", "ADDED", "{\"metadata\":{\"name\":\"way\",\"namespace\":\"gate\"},\"spec\":{\"type\":\"ClusterIP\",\"selector\":{\"app\":\"g\"}}}")
-        tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\"").replace("38987", "38977"))
+        tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\"").replace("28987", "28977"))
         // Two that can never be written do not keep the others waiting.
         std.sys.write_text("$place/broken", "/gatewayclasses/a /gatewayclasses/b")?
         for name in ["a", "b"] {
@@ -205,7 +205,7 @@ test "a Gateway gets a service, its routes are served, and it is told so" {
         tell_change(place, "gateways", "MODIFIED", gateway("4"))
         expect(is_written("$place/patched-gateways", "\"value\":\"10.8.0.1\"") && is_written("$place/patched-gateways", "\"type\":\"Programmed\",\"status\":\"True\""), "the Gateway is ready")?
         // Ingresses go on beside it.
-        expect(asks_at(38978, "GET / HTTP/1.1\r\nHost: a.test", "v="), "an Ingress")?
+        expect(asks_at(28978, "GET / HTTP/1.1\r\nHost: a.test", "v="), "an Ingress")?
         let _ = sys.Linux.kill(follower, sys.TERM)?
         expect(ends_well(follower), "it ends when it is asked to")?
     }
@@ -220,12 +220,12 @@ test "Ingresses do not wait for ever for a part of the Gateway API that does not
         std.sys.write_text("$place/broken", "-/httproutes")?
         let cluster = sys.Linux.fork()?
         if cluster == 0 {
-            play_cluster(place, 38966, true) ?? ()
+            play_cluster(place, 28966, true) ?? ()
             let _ = sys.Linux.leave(0)
         }
         defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
         let first = sys.Linux.fork()?
-        if first == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:38966", "--http-port", "38968", "--once"]).to_i32()) }
+        if first == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:28966", "--http-port", "28968", "--once"]).to_i32()) }
         for _ in 0..15 {
             if is_written("$place/run/routes.conf", "a.test") { break }
         }
@@ -243,7 +243,7 @@ priv fn is_taken(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     false
 }
 
-priv fn asks_ingress(host: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } { asks_at(38988, "GET / HTTP/1.1\r\nHost: $host", part) }
+priv fn asks_ingress(host: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } { asks_at(28988, "GET / HTTP/1.1\r\nHost: $host", part) }
 
 /// Asks until an answer has this in it.
 priv fn asks_at(port: u16, request: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } {
