@@ -125,7 +125,7 @@ test "a visitor stays with the one that has answered first, also when it is paus
             for _ in 0..500 { if std.sys.Fs.exists("$place/held") ?? false { break } else { rest_a_little() } }
             let own = starts_asking(door, "/", cookie)?
             if waits {
-                std.sys.Clock.sleep(std.time.Duration { ns: 60_000_000 })
+                rest(60)
                 for _ in 0..3 { expect(visits(door, "/", "")?.0 == "two ", "others go on")? }
                 std.sys.write_text("$place/go", "")?
             }

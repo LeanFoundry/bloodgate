@@ -561,7 +561,6 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
             return
         }
     }
-    let party = w.jobs[j].party
     if !w.jobs[j].is_again {
         let choice = w.choose_for(j, false)
         // Whoever ends between this look and the last one has called nobody. That is why it looks again once it can be called.

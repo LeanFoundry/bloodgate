@@ -466,6 +466,7 @@ test "no input is a problem" {
     let state: u64 = 88172645463325252
     let clean = visitor()
     let good = mixed(mut clean)
+    let looks: u64 = 0
     for round in 0u64..3000 {
         let v = visitor()
         let input = good.clone()
@@ -493,6 +494,8 @@ test "no input is a problem" {
             let held: i64 = 0
             for stream in v.server.streams { held += WINDOW - stream.credit - stream.free }
             check(v.credit() + held == WINDOW, "room is lost in round $round")?
+            looks += 1
         }
     }
+    check(looks > 3000, "too few looks: $looks")?
 }

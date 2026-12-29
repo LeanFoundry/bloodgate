@@ -1,6 +1,9 @@
 /// The server and visitors who come with TLS, whom the test plays.
 namespace bloodgate
 
+/// Time for other processes, which no clock of a test can move.
+priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
 priv fn rest_a_little() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
 
 /// What a log says, as soon as `word` is in it, or after ten seconds. The server writes it about once a second.
@@ -242,14 +245,14 @@ test "visitors come with TLS" {
         // A mistake changes nothing. The session goes on with the next configuration, and with another certificate.
         std.sys.write_text("$place/a.conf", four_sites(place, all, "two").replace("$all/site.key", "$all/deep.key"))?
         let _ = sys.Linux.kill(keeper, sys.HUP)?
-        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        rest(200)
         expect(body_after(ask_with_tls(door, stranger, "site.test", page_from("/facts", "site.test"))).starts_with("one "), "a key of another certificate")?
         std.sys.write_text("$place/a.conf", four_sites(place, all, "two").replace("$all/site.", "$all/self."))?
         let _ = sys.Linux.kill(keeper, sys.HUP)?
         for _ in 0..200 {
             said = body_after(ask_with_tls(door, stranger, "site.test", page_from("/facts", "site.test")))
             if said.starts_with("two ") { break }
-            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+            rest(10)
         }
         stays.says("GET /facts HTTP/1.1\r\nHost: site.test\r\n\r\n")
         let (one_more, how) = stays.hears(0xffff_ffff)

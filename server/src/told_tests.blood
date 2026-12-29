@@ -113,21 +113,21 @@ test "a server in front says who comes" {
         let first = std.bytes.of_str(FIRST_KIND)
         for piece in [(0u64, 3u64), (3, 40), (40, FIRST_KIND.len())] {
             let _ = sys.Linux.write(socket, first[piece.0..piece.1])?
-            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+            rest(20)
         }
         let side = tls.Engine.side(0, tls.ANY, b"", b"", b"")
         let line = tls.Engine.open(side, socket, b"safe.test", b"")
         for _ in 0..2000 {
             let wanted = tls.Engine.shake(line)
             if wanted != tls.WANTS_READ && wanted != tls.WANTS_WRITE { break }
-            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+            rest(1)
         }
         let _ = tls.Engine.write(line, b"GET / HTTP/1.1\r\nHost: safe.test\r\nConnection: close\r\n\r\n", b"")
         let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
         let got = std.bytes.Bytes.new()
         for _ in 0..5000 {
             let n = tls.Engine.read(line, mut room)
-            if n > 0 { got.push_bytes(room.view_of()[0..n.to_u64()]) } else if n == tls.BLOCKED { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) } else { break }
+            if n > 0 { got.push_bytes(room.view_of()[0..n.to_u64()]) } else if n == tls.BLOCKED { rest(1) } else { break }
         }
         let _ = tls.Engine.close(line)
         let _ = sys.Linux.close(socket)

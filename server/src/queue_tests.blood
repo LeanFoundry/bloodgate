@@ -113,7 +113,7 @@ test "whoever came first is next, and the others get 503" {
         let children = std.text.trim(std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?).split(" ")
         let before: u64 = 0
         for child in children { before += work_of(child) }
-        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        rest(500)
         let after: u64 = 0
         for child in children { after += work_of(child) }
         expect(after < before + 20, "nobody works for nothing: ${after - before} hundredths of a second")?

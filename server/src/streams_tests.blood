@@ -272,7 +272,7 @@ test "visitors come with HTTP/2" {
         let narrow = b.heard[slow].stream
         for at in 0u64..9 { b.frame(DATA_FRAME, if at == 8 { 1 } else { 0 }, narrow, std.bytes.of_str(upload)[at * 10_000..(at + 1) * 10_000]) }
         let first = b.waits_for(slow, 65535).len()
-        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        rest(100)
         b.reads = true
         b.allows(0, 1 << 20)
         b.allows(narrow, 1 << 20)

@@ -2,7 +2,7 @@
 /// Texts in answers that others take the place of.
 namespace bloodgate
 
-priv fn changes_of(pairs: Vec<(str, str, bool)>) -> Changes {
+priv fn changes_of(pairs: [(str, str, bool)]) -> Changes {
     let all: Vec<Pair> = []
     for one in pairs { all.push(Pair { from: std.bytes.of_str(one.0), to: std.bytes.of_str(one.1), is_once: one.2 }) }
     Changes { pairs: all }
@@ -39,7 +39,7 @@ test "new texts come in the place of others, wherever a part ends" {
         let bytes = std.bytes.of_str(text)
         for first in 0..bytes.len() + 1 {
             for second in first..bytes.len() + 1 {
-                let changes = changes_of(pairs.clone())
+                let changes = changes_of(pairs)
                 let new = changed(mut changes, [bytes[0..first], bytes[first..second], bytes[second..]], true)
                 assert new == wanted
                 // One more for each of the many places would only take time.
