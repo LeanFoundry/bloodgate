@@ -301,6 +301,9 @@ int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into,
 /* Another descriptor of the same file. */
 int32_t bloodgate_again(int32_t what) { return fcntl(what, F_DUPFD_CLOEXEC, 0); }
 
+/* A new file in memory. */
+int32_t bloodgate_memory(void) { return memfd_create("bloodgate", MFD_CLOEXEC); }
+
 /* A new file in this folder that has no name, so it is gone with its descriptor. */
 int32_t bloodgate_unnamed(const uint8_t *folder, uint64_t length) {
     char text[4096 + 16];

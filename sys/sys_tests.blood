@@ -174,3 +174,13 @@ test "bad ends count, and a place is held until the end is known" {
         assert Linux.attempt(21, 1000, 2, 0, 5000) == 1
     }
 }
+
+test "a file in memory is written and read" {
+    provide { Linux } {
+        let file = Linux.memory()?
+        assert Linux.write_at(file, b"hello", 0)? == 5
+        let got: [u8; 5] = [0; 5]
+        assert Linux.read_at(file, mut got, 0)? == 5 && got.eq(b"hello")
+        let _ = Linux.close(file)
+    }
+}
