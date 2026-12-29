@@ -3,6 +3,17 @@ namespace bloodgate
 
 priv fn rest_a_little() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
 
+/// What a log says, as soon as `word` is in it, or after ten seconds. The server writes it about once a second.
+fn told_with(path: str, word: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let told = ""
+    for _ in 0..1000 {
+        told = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+        if told.contains(word) { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    told
+}
+
 /// A visitor on one encrypted connection.
 priv struct Guest {
     line: i32

@@ -309,7 +309,7 @@ test "visitors come with HTTP/2" {
         let _ = sys.Linux.kill(keeper, sys.TERM)?
         expect(b.answer(held) != "" && b.heard[held].reset == -1 && b.sees_the_end() == 0, "the last answer: ${b.heard[held].head} ${b.left}")?
         b.goes()
-        let log = std.text.from_utf8_lossy(std.sys.Fs.read("$place/requests")?)
+        let log = told_with("$place/requests", "499 ")
         expect(log.contains("200 GET /facts HTTP/2.0\n") && log.contains("499 GET /app/late HTTP/2.0\n"), "the log: $log")?
     }
 }

@@ -172,12 +172,7 @@ test "calls with gRPC share a connection" {
 
         let old = talk("$place/plain", "POST /talk HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         expect(old.starts_with("HTTP/1.1 505 ") && old.ends_with("Calls with gRPC need HTTP/2.\n"), "HTTP/1.1: $old")?
-        let log = ""
-        for _ in 0..3000 {
-            log = std.text.from_utf8_lossy(std.sys.Fs.read("$place/log") ?? [])
-            if log.contains(" 505 ") { break }
-            rest_a_little()
-        }
+        let log = told_with("$place/log", " 505 ")
         for line in ["/silent HTTP/2.0\" 504 ", "/away HTTP/2.0\" 502 ", "/talk HTTP/2.0\" 413 "] { expect(log.contains(line), "the log has the real status: $line in $log")? }
     }
 }
