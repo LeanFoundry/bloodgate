@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Loads bloodgate, nginx, lighttpd and Traefik with the same requests, one worker on one core each.
 
-usage: sudo bench/run.py --bloodgate PATH [--only NAME,...] [--loads NAME,...] [--rounds N] [--seconds N] [--out FILE]
+usage: sudo bench/run.py --bloodgate PATH [--only NAME,...] [--loads "NAME;..."] [--rounds N] [--seconds N] [--out FILE]
+       sudo bench/run.py --http2 --bloodgate PATH ...    HTTP/2 and gRPC, encrypted. Needs h2load and Go too, and no wrk or lighttpd.
 
 Needs Linux with 8 cores, Python 3.9, a C compiler, openssl, wrk, and the servers. Everything runs in a network of its own,
 and what the servers write stays in memory. The servers get core 2, the applications 4 and 5, and wrk 6 and 7.
@@ -15,6 +16,9 @@ args.add_argument("--nginx", default="nginx")
 args.add_argument("--lighttpd", default="lighttpd")
 args.add_argument("--traefik", default="traefik")
 args.add_argument("--wrk", default="wrk")
+args.add_argument("--h2load", default="h2load")
+args.add_argument("--go", default="go")
+args.add_argument("--http2", action="store_true")
 args.add_argument("--only", default="bloodgate,nginx,lighttpd,Traefik")
 args.add_argument("--loads", default="")
 args.add_argument("--rounds", type=int, default=5)
@@ -33,7 +37,7 @@ WWW = F / "www"
 (WWW / "assets").mkdir(parents=True)
 
 PORTS = {"bloodgate": 38301, "nginx": 38302, "lighttpd": 38303, "Traefik": 38304}
-APPS, SECURE = (38311, 38312), 38321
+APPS, SECURE, RPC = (38311, 38312), 38321, 38331
 ORIGIN = "https://app.example.com"
 METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 HEADERS = "Authorization, Content-Type, Accept, X-Requested-With"
@@ -233,7 +237,7 @@ LOADS = {
 # Traefik serves no files. lighttpd cannot check the certificate of an application.
 MISSING = {"Traefik": {"page", "css", "plain", "data"}, "lighttpd": {"secure"}}
 if o.loads:
-    LOADS = {k: LOADS[k] for k in o.loads.split(",")}
+    LOADS = {k: LOADS[k] for k in o.loads.split(";")}
 
 
 def script(share):
@@ -359,6 +363,8 @@ def main():
     start("4,5", secure_app())
     for port in (*APPS, SECURE):
         ready(port)
+    if o.http2:
+        return main_http2()
     pids, rest, sizes, rows = {}, {}, {}, []
     for name in o.only.split(","):
         (F / name).mkdir()
@@ -390,6 +396,87 @@ def main():
         versions = {n: text(say(p, w)) for n, p, w in (("bloodgate", o.bloodgate, "version"), ("nginx", o.nginx, "-v"), ("lighttpd", o.lighttpd, "-v"), ("Traefik", o.traefik, "version")) if n in pids}
         result = {"date": time.strftime("%Y-%m-%d"), "versions": versions, "rounds": o.rounds, "seconds": o.seconds, "rest_mb": rest, "rows": rows}
         Path(o.out).write_text(json.dumps(result, indent=1) + "\n")
+
+
+def http2_servers():
+    """The same three routes for everyone, without an access log."""
+    cert, key = F / "app.pem", F / "app.key"
+    (F / "bloodgate.conf").write_text(f"""workers 1
+group app {{ 127.0.0.1:{APPS[0]}; 127.0.0.1:{APPS[1]} }}
+https://127.0.0.1:{PORTS["bloodgate"]} {{
+    certificate {cert} {key}
+    /assets/* {{ files {WWW}/assets; ready-made on }}
+    /v1/* app app
+    /rpc.Test/* app grpc://127.0.0.1:{RPC}
+}}
+""")
+    temporary = " ".join(f"{n}_temp_path {F}/{n};" for n in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+    (F / "nginx.conf").write_text(f"""user root; worker_processes 1; worker_rlimit_nofile 65536; daemon off; pid {F}/pid; error_log {F}/error.log crit; events {{ worker_connections 16384; }}
+http {{
+    {temporary}
+    access_log off; types {{ text/css css; }} sendfile on; tcp_nopush on; open_file_cache max=1000 inactive=60s; keepalive_requests 100000000;
+    upstream app {{ server 127.0.0.1:{APPS[0]}; server 127.0.0.1:{APPS[1]}; keepalive 1024; keepalive_requests 1000000; }}
+    upstream rpc {{ server 127.0.0.1:{RPC}; keepalive 1024; keepalive_requests 1000000; }}
+    server {{
+        listen 127.0.0.1:{PORTS["nginx"]} ssl; http2 on; ssl_certificate {cert}; ssl_certificate_key {key}; root {WWW};
+        location /assets/ {{ gzip_static on; }}
+        location /v1/ {{ proxy_http_version 1.1; proxy_set_header Connection ""; proxy_pass http://app; }}
+        location /rpc.Test/ {{ grpc_pass grpc://rpc; }}
+    }}
+}}
+""")
+    route = lambda rule, service: {"rule": rule, "service": service, "tls": {}}
+    (F / "routes.yaml").write_text(json.dumps({"http": {
+        "routers": {"app": route("PathPrefix(`/v1/`)", "app"), "rpc": route("PathPrefix(`/rpc.Test/`)", "rpc")},
+        "services": {"app": {"loadBalancer": {"serversTransport": "app", "servers": [{"url": f"http://127.0.0.1:{p}"} for p in APPS]}},
+                     "rpc": {"loadBalancer": {"servers": [{"url": f"h2c://127.0.0.1:{RPC}"}]}}},
+        "serversTransports": {"app": {"maxIdleConnsPerHost": 1024}}}, "tls": {"certificates": [{"certFile": str(cert), "keyFile": str(key)}]}}))
+    say = {"entrypoints.web.address": f"127.0.0.1:{PORTS['Traefik']}", "entrypoints.web.transport.respondingtimeouts.readtimeout": "0", "providers.file.filename": F / "routes.yaml",
+           "experimental.fastproxy": "true", "global.checknewversion": "false", "global.sendanonymoususage": "false", "log.level": "ERROR"}
+    return {"bloodgate": [o.bloodgate, F / "bloodgate.conf"], "nginx": [o.nginx, "-e", "stderr", "-c", F / "nginx.conf"], "Traefik": [o.traefik, *(f"--{k}={v}" for k, v in say.items())]}
+
+
+def load_http2(name, pids, path, more, size):
+    said = subprocess.run(["taskset", "-c", "6,7", o.h2load, "-t2", "-c64", "-m10", f"-D{o.seconds}", "--warm-up-time=1", *more, f"https://127.0.0.1:{PORTS[name]}{path}"], capture_output=True, text=True).stdout
+    good, failed = map(int, re.search(r"(\d+) succeeded, (\d+) failed", said).groups())
+    others = sum(map(int, re.findall(r"(\d+) [345]xx", said)))
+    # Only the total leaves out the warm-up. It includes the headers and frames.
+    each = int(re.search(r"\((\d+)\) total", said)[1]) / max(good, 1)
+    if failed or others or not 0.95 * size < each < 1.1 * size + 400 or "Application protocol: h2" not in said:
+        sys.exit(f"{name}: failed or wrong answers\n{said}")
+    return {"rate": float(re.search(r"([\d.]+) req/s", said)[1]), "memory_mb": memory(pids)}
+
+
+def main_http2():
+    subprocess.run([o.go, "build", "-o", F / "rpc", Path(__file__).resolve().with_name("rpc.go")], check=True, env={**os.environ, "GOCACHE": str(F / "go"), "GOFLAGS": "-p=4"})
+    start("4,5", [F / "rpc", RPC])
+    ready(RPC)
+    (F / "call").write_bytes(bytes([0, 0, 0, 0, 50]) + b"x" * 50)
+    servers, pids, rows = http2_servers(), {}, []
+    for name in o.only.split(","):
+        if name in servers:
+            pid = start("2", servers[name])
+            ready(PORTS[name])
+            time.sleep(1)
+            pids[name] = family(pid)
+    loads = {
+        "style sheet": ("/assets/app.css", ["-H", "accept-encoding: gzip"], (WWW / "assets/app.css.gz").stat().st_size),
+        "API": ("/v1/items", [], 1024),
+        "gRPC call": ("/rpc.Test/Ask", ["-d", F / "call", "-H", "content-type: application/grpc", "-H", "te: trailers"], 105),
+    }
+    for title, (path, more, size) in loads.items():
+        names = [n for n in pids if n != "Traefik" or title != "style sheet"]
+        runs = {n: [] for n in names}
+        for i in range(o.rounds):
+            for n in names[i % len(names):] + names[:i % len(names)]:
+                runs[n].append(load_http2(n, pids[n], path, more, size))
+        for n, r in runs.items():
+            rates = [x["rate"] for x in r]
+            middle = statistics.median(rates)
+            rows.append({"load": title, "server": n, "rate": round(middle), "spread": round(100 * (max(rates) - min(rates)) / middle), "memory_mb": round(max(x["memory_mb"] for x in r), 1)})
+            print(f"{title:14}{n:12}{round(middle):10,}/s, spread {rows[-1]['spread']}%, {rows[-1]['memory_mb']} MB", flush=True)
+    if o.out:
+        Path(o.out).write_text(json.dumps({"date": time.strftime("%Y-%m-%d"), "rounds": o.rounds, "seconds": o.seconds, "rows": rows}, indent=1) + "\n")
 
 
 try:

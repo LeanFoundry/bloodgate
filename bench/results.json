@@ -79,31 +79,34 @@
    "load": "style sheet, not compressed",
    "server": "bloodgate",
    "connections": 64,
-   "rate": 65291,
-   "spread": 10,
-   "p99_ms": 2.31,
-   "cpu_us": 15.3,
-   "memory_mb": 5.0
+   "rate": 62379,
+   "spread": 19,
+   "p99_ms": 3.42,
+   "cpu_us": 15.1,
+   "memory_mb": 5.2,
+   "rounds": 15
   },
   {
    "load": "style sheet, not compressed",
    "server": "nginx",
    "connections": 64,
-   "rate": 33351,
-   "spread": 89,
-   "p99_ms": 2.65,
-   "cpu_us": 29.8,
-   "memory_mb": 13.3
+   "rate": 41627,
+   "spread": 51,
+   "p99_ms": 4.42,
+   "cpu_us": 23.8,
+   "memory_mb": 13.0,
+   "rounds": 15
   },
   {
    "load": "style sheet, not compressed",
    "server": "lighttpd",
    "connections": 64,
-   "rate": 46220,
-   "spread": 58,
-   "p99_ms": 4.12,
-   "cpu_us": 21.6,
-   "memory_mb": 6.1
+   "rate": 53233,
+   "spread": 30,
+   "p99_ms": 4.16,
+   "cpu_us": 18.6,
+   "memory_mb": 6.1,
+   "rounds": 15
   },
   {
    "load": "API",

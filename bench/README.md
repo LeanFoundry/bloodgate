@@ -3,7 +3,7 @@
 `run.py` starts bloodgate, nginx, lighttpd and Traefik on one core each, with the
 same routes, headers, time limits and a JSON access log, and sends all of them
 the same requests. The numbers on the [website](https://leanfoundry.github.io/bloodgate/)
-come from `results.json`.
+come from `results.json` and `results-http2.json`.
 
 ```sh
 sudo bench/run.py --bloodgate build/bloodgate --out results.json
@@ -11,11 +11,20 @@ sudo bench/run.py --bloodgate build/bloodgate --out results.json
 
 It needs Linux with 8 cores, Python 3.9 or newer, a C compiler, openssl, wrk and
 the servers. `--nginx`, `--lighttpd`, `--traefik` and `--wrk` name programs that
-are not in `PATH`, and `--only nginx,bloodgate` leaves servers out. A full run
+are not in `PATH`, `--only nginx,bloodgate` leaves servers out, and
+`--loads "API;mix"` picks loads. A full run
 takes about 6 minutes. Nothing else should run on the machine.
 
+```sh
+sudo bench/run.py --http2 --bloodgate build/bloodgate --out results-http2.json
+```
+
+This measures HTTP/2 and gRPC with TLS 1.3, without an access log: 64 connections
+with 10 requests at a time each. It needs h2load and Go instead of wrk and
+lighttpd. `results-http2.json` holds a run with `--rounds 11`.
+
 - A server that answers with an error, too few bytes or without a wanted header, or that does not log a request, ends the run.
-- Each number is the median of 5 rounds of 2 seconds. `spread` is the distance between the slowest and the fastest round, in percent of it.
+- Each number is the median of 5 rounds of 2 seconds. The style sheet that is not compressed got 15, because its rounds differ the most. `spread` is the distance between the slowest and the fastest round, in percent of it.
 - Memory is the proportional set size of all processes of a server, at its highest.
 - lighttpd has no word for ready-made gzip files. It keeps what it has compressed in its cache instead.
 - Traefik serves no files, and lighttpd does not check the certificate of an application, so those numbers are missing.

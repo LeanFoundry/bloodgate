@@ -1,0 +1,63 @@
+{
+ "date": "2026-12-29",
+ "rounds": 11,
+ "seconds": 2,
+ "rows": [
+  {
+   "load": "style sheet",
+   "server": "bloodgate",
+   "rate": 113636,
+   "spread": 5,
+   "memory_mb": 10.3
+  },
+  {
+   "load": "style sheet",
+   "server": "nginx",
+   "rate": 91679,
+   "spread": 15,
+   "memory_mb": 15.3
+  },
+  {
+   "load": "API",
+   "server": "bloodgate",
+   "rate": 25583,
+   "spread": 28,
+   "memory_mb": 9.0
+  },
+  {
+   "load": "API",
+   "server": "nginx",
+   "rate": 24064,
+   "spread": 37,
+   "memory_mb": 21.3
+  },
+  {
+   "load": "API",
+   "server": "Traefik",
+   "rate": 7984,
+   "spread": 22,
+   "memory_mb": 193.2
+  },
+  {
+   "load": "gRPC call",
+   "server": "bloodgate",
+   "rate": 67550,
+   "spread": 16,
+   "memory_mb": 8.1
+  },
+  {
+   "load": "gRPC call",
+   "server": "nginx",
+   "rate": 24938,
+   "spread": 9,
+   "memory_mb": 63.7
+  },
+  {
+   "load": "gRPC call",
+   "server": "Traefik",
+   "rate": 9141,
+   "spread": 9,
+   "memory_mb": 245.8
+  }
+ ]
+}
