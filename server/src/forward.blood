@@ -40,6 +40,7 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         if field.ends || field.odd && !settings.underscores { continue }
         let name = visit.head.name(all, number)
         if ready.replaces(name) || http.same(name, "content-length") || field.odd && ready.replaces(usual_name(name).view_of()) { continue }
+        if visit.wants_whole && (http.same(name, "range") || http.same(name, "if-range")) { continue }
         // An application knows the names that it has given.
         if (name.len() == 8 && http.same(name, "if-match") || name.len() == 13 && http.same(name, "if-none-match")) {
             push_own_names(name, visit.head.value(all, number), mut out)
@@ -142,6 +143,12 @@ struct Told {
     cookie: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// Whether a line is only true for the very bytes of an answer.
+priv fn is_about_bytes(name: [u8]) -> bool {
+    for one in ["etag", "last-modified", "digest", "content-digest", "repr-digest", "content-md5", "content-range"] { if http.same(name, one) { return true } }
+    false
+}
+
 /// Writes the head of an answer as the visitor gets it, but for the lines about the connection.
 fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all: [u8], mut out: std.bytes.Bytes) needs { std.sys.Fs, sys.Linux } {
     let ready = setup.ready_for(visit.area)
@@ -159,14 +166,15 @@ fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all:
         push_start(status, mut out)
     }
     let has_date = false
-    let is_pressed = told.pressed.coding.is_some()
+    let is_changed = told.pressed.is_changed
+    let is_pressed = told.pressed.coding.is_some() || is_changed
     let tells_vary = if good { ready.tells_vary_if_good } else { ready.tells_vary }
     let moves = head.status == 201 || head.status >= 300 && head.status < 400
     for number in 0..head.fields.len() {
         let field = head.fields[number]
         if field.ends { continue }
         let name = head.name(all, number)
-        if ready.drops_line(name, head.value(all, number), good) { continue }
+        if ready.drops_line(name, head.value(all, number), good) || is_changed && is_about_bytes(name) { continue }
         match name.len() {
             4 if http.same(name, "date") => { has_date = true }
             4 if told.pressed.is_text && http.same(name, "vary") => {

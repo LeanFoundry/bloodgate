@@ -20,6 +20,8 @@ struct Encoders {
     /// What came out of the last one, and room for a text that comes in pieces.
     out: Vec<u8> = []
     text: Vec<u8> = []
+    /// A text in which something has changed.
+    changed: Vec<u8> = []
     /// Somebody has needed one since the last look, and when that was.
     is_used: bool = false
     used: u64 = 0
@@ -65,6 +67,7 @@ fn Encoders.tidy(mut e: Encoders, now: u64) -> bool {
         e.free = []
         e.out = []
         e.text = []
+        e.changed = []
         return true
     }
     false
@@ -86,8 +89,8 @@ priv fn coding_for(how: config.Compress, visit: Visit) -> Option<compress.Coding
 
 fn name_of_coding(coding: compress.Coding) -> str { match coding { .Brotli => "br", .Gzip => "gzip" } }
 
-/// Whether an answer of an application can get smaller, by what its head says.
-fn can_shrink(how: config.Compress, head: http.Head, all: [u8]) -> bool {
+/// Whether an answer of an application can get smaller, by what its head says. A digest is only for a text that has not changed.
+fn can_shrink(how: config.Compress, head: http.Head, all: [u8], is_changed: bool) -> bool {
     if how.gzip.is_none() && how.brotli.is_none() { return false }
     let status = head.status
     if status < 200 || status == 204 || status == 206 || status == 304 { return false }
@@ -96,8 +99,8 @@ fn can_shrink(how: config.Compress, head: http.Head, all: [u8]) -> bool {
     for number in 0..head.fields.len() {
         let name = head.name(all, number)
         match name.len() {
-            6 if http.same(name, "digest") => { return false }
-            11 if http.same(name, "repr-digest") || http.same(name, "content-md5") => { return false }
+            6 if !is_changed && http.same(name, "digest") => { return false }
+            11 if !is_changed && (http.same(name, "repr-digest") || http.same(name, "content-md5")) => { return false }
             12 if http.same(name, "content-type") => {
                 if is_text || !is_pressed(how, std.bytes.to_str(head.value(all, number)) ?? "") { return false }
                 is_text = true
@@ -108,7 +111,7 @@ fn can_shrink(how: config.Compress, head: http.Head, all: [u8]) -> bool {
                 let length: Option<u64> = try std.num.parse_u64(std.bytes.to_str(head.value(all, number)) ?? "")
                 if (length ?? how.least) < how.least { return false }
             }
-            14 if http.same(name, "content-digest") => { return false }
+            14 if !is_changed && http.same(name, "content-digest") => { return false }
             16 if http.same(name, "content-encoding") => { if !http.same(head.value(all, number), "identity") { return false } }
             _ => ()
         }
@@ -122,32 +125,59 @@ struct Pressed {
     /// It could be smaller, so the answer depends on what the visitor can read.
     is_text: bool = false
     coding: Option<compress.Coding> = .None
+    /// Others have taken the place of texts in it.
+    is_changed: bool = false
     /// The whole of it is in `Encoders.out`, and has this length.
     length: Option<u64> = .None
 }
 
-/// Finds out whether an answer gets smaller, and makes it so if all of it is here. Otherwise the job has an encoder for its parts.
-fn Worker.press(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> Pressed {
+/// What changes in an answer of an application, by what its head says.
+fn changes_for(setup: Setup, mut visit: Visit, head: http.Head, all: [u8]) -> Option<Changes> needs { std.sys.Fs, sys.Linux } {
+    let status = head.status
+    if setup.settings_of(visit.area).replace.is_empty() || status < 200 || status == 204 || status == 304 { return .None }
+    // The answer to HEAD has no body, but says how long the other one would be.
+    if head.find(all, "content-length", 0) is .Some(at) && head.value(all, at).eq(b"0") { return .None }
+    let .Some(kind) = head.find(all, "content-type", 0) else { return .None }
+    changes_in(setup, mut visit, std.bytes.to_str(head.value(all, kind)) ?? "")
+}
+
+/// What changes in the answer of a job. Nothing if it cannot be read.
+priv fn Worker.changes_of(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> Option<Changes> needs { std.sys.Fs, sys.Linux } {
+    let changes = changes_for(w.setup, mut w.jobs[j].visit, head, all)
+    if changes.is_none() { return .None }
+    // The part of a text that nobody can have as a whole.
+    if head.status == 206 { return .None }
+    if head.find(all, "content-encoding", 0) is .Some(at) && !http.same(head.value(all, at), "identity") {
+        let how = std.text.from_utf8_lossy(head.value(all, at).to_vec())
+        w.desk.said.say(w.setup, w.jobs[j].visit, "An application compresses its answers with $how although it is not asked to, and \"replace\" finds no text in them. Switch that off in the application: bloodgate compresses them for visitors")
+        return .None
+    }
+    changes
+}
+
+/// Finds out whether an answer changes or gets smaller, and makes it so if all of it is here. Otherwise the job has what its parts need.
+fn Worker.press(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> Pressed needs { std.sys.Fs, sys.Linux } {
+    let changes = w.changes_of(j, head, all)
+    let is_changed = changes.is_some()
     let how: view config.Compress = w.setup.settings_of(w.jobs[j].visit.area).compress
-    if !can_shrink(how, head, all) { return Pressed {} }
+    let is_text = can_shrink(how, head, all, is_changed)
     let least = how.least
-    let .Some(coding) = coding_for(how, w.jobs[j].visit) else { return Pressed { is_text: true } }
-    if w.jobs[j].visit.is_head() { return Pressed { is_text: true, coding: .Some(coding) } }
+    let coding: Option<compress.Coding> = if is_text { coding_for(how, w.jobs[j].visit) } else { .None }
+    if coding.is_none() && !is_changed || w.jobs[j].visit.is_head() { return Pressed { is_text, coding, is_changed } }
     let here = all[head.used..]
     let known: Option<u64> = .None
     let is_whole = false
-    let is_small = false
+    let text = std.mem.take(mut w.desk.encoders.text)
+    text.clear()
     match head.body {
         .Length(length) => {
-            known = .Some(length)
+            if !is_changed { known = .Some(length) }
             if here.len() >= length {
                 is_whole = true
-                is_small = w.desk.encoders.press(coding, here[0..length])
+                text.push_bytes(here[0..length])
             }
         }
         .Chunked => {
-            let text = std.mem.take(mut w.desk.encoders.text)
-            text.clear()
             let chunks = http.Chunks.new()
             let at: u64 = 0
             while at < here.len() && !chunks.is_done() && !chunks.is_bad() {
@@ -155,37 +185,63 @@ fn Worker.press(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> Pressed {
                 at = run.next
                 if run.to > run.from { text.push_bytes(here[run.from..run.to]) }
             }
-            if chunks.is_done() {
-                is_whole = true
-                is_small = text.len() >= least && w.desk.encoders.press(coding, text.view_of())
-            }
-            w.desk.encoders.text = text
+            is_whole = chunks.is_done()
         }
         .UntilClose => ()
     }
     if is_whole {
-        if !is_small { return Pressed { is_text: true } }
+        if changes is .Some(found) {
+            let all_of_it = found
+            let new: Vec<u8> = []
+            all_of_it.apply(text.view_of(), true, mut new)
+            text = new
+        }
+        let is_small = false
+        if coding is .Some(one) { is_small = text.len() >= least && w.desk.encoders.press(one, text.view_of()) }
+        if !is_small && is_changed {
+            w.desk.encoders.out.clear()
+            w.desk.encoders.out.push_bytes(text.view_of())
+        }
+        w.desk.encoders.text = text
+        if !is_small && !is_changed { return Pressed { is_text } }
         w.jobs[j].is_pressed = true
-        return Pressed { is_text: true, coding: .Some(coding), length: .Some(w.desk.encoders.out.len()) }
+        return Pressed { is_text, coding: if is_small { coding } else { .None }, is_changed, length: .Some(w.desk.encoders.out.len()) }
+    }
+    w.desk.encoders.text = text
+    if changes is .Some(found) {
+        w.jobs[j].changes = found
+        w.jobs[j].is_changing = true
     }
     // Without chunks nobody could tell a part from the whole.
-    if !w.jobs[j].visit.head.is_http11 { return Pressed { is_text: true } }
-    let number = w.desk.encoders.begin(coding, known)
-    if number == NONE { return Pressed { is_text: true } }
+    if !w.jobs[j].visit.head.is_http11 { return Pressed { is_text, is_changed } }
+    let .Some(one) = coding else { return Pressed { is_text, is_changed } }
+    let number = w.desk.encoders.begin(one, known)
+    if number == NONE { return Pressed { is_text, is_changed } }
     w.jobs[j].encoder = number
-    Pressed { is_text: true, coding: .Some(coding) }
+    Pressed { is_text, coding, is_changed }
 }
 
-/// Adds a part of an answer to what goes to the visitor, in chunks.
+/// Adds a part of an answer to what goes to the visitor, in chunks if there are some.
 fn Worker.press_part(mut w: Worker, j: u64, text: [u8], is_last: bool, mut out: std.bytes.Bytes) {
+    let new = std.mem.take(mut w.desk.encoders.changed)
+    new.clear()
+    let is_changed = w.jobs[j].is_changing
+    if is_changed { w.jobs[j].changes.apply(text, is_last, mut new) }
+    let part = if is_changed { new.view_of() } else { text }
+    let in_chunks = w.jobs[j].in_chunks
     let number = w.jobs[j].encoder
-    w.desk.encoders.out.clear()
-    // Nothing waits here for what comes later.
-    w.desk.encoders.add(number, text, if is_last { .Nothing } else { .Pause })
-    let made = w.desk.encoders.out.view_of()
-    if !made.is_empty() { push_run(made, true, mut out) }
+    if number == NONE {
+        if !part.is_empty() { push_run(part, in_chunks, mut out) }
+    } else {
+        w.desk.encoders.out.clear()
+        // Nothing waits here for what comes later.
+        w.desk.encoders.add(number, part, if is_last { .Nothing } else { .Pause })
+        let made = w.desk.encoders.out.view_of()
+        if !made.is_empty() { push_run(made, true, mut out) }
+    }
+    w.desk.encoders.changed = new
     if !is_last { return }
-    out.push_bytes(b"0\r\n\r\n")
+    if in_chunks { out.push_bytes(b"0\r\n\r\n") }
     w.drop_encoder(j)
 }
 

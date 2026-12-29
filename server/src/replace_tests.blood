@@ -1,0 +1,181 @@
+// Translated from jetgate (Apache-2.0).
+/// Texts in answers that others take the place of.
+namespace bloodgate
+
+priv fn changes_of(pairs: Vec<(str, str, bool)>) -> Changes {
+    let all: Vec<Pair> = []
+    for one in pairs { all.push(Pair { from: std.bytes.of_str(one.0), to: std.bytes.of_str(one.1), is_once: one.2 }) }
+    Changes { pairs: all }
+}
+
+/// What comes out for a text that comes in these parts.
+priv fn changed(mut changes: Changes, parts: Vec<[u8]>, ends: bool) -> str {
+    let out: Vec<u8> = []
+    for number in 0..parts.len() { changes.apply(parts[number], ends && number + 1 == parts.len(), mut out) }
+    std.text.from_utf8_lossy(out)
+}
+
+test "new texts come in the place of others, wherever a part ends" {
+    let long = "${"<a head>".repeat(40)}</HEAD>${"/head".repeat(30)}</head>"
+    let long_wanted = "${"<a head>".repeat(40)}<b></head>${"/head".repeat(30)}</head>"
+    let cases: Vec<(Vec<(str, str, bool)>, str, str)> = [
+        ([("</head>", "<b></head>", true)], "<Head></HEAD></head>", "<Head><b></head></head>"),
+        ([("</head>", "<b></head>", true)], long, long_wanted),
+        ([("a", "bb", false)], "aAba", "bbbbbbb"),
+        ([("aab", "x", false)], "aaab aaaab aa", "ax aax aa"),
+        // The new text is not looked at again.
+        ([("a", "b", false), ("b", "a", false)], "abab", "baba"),
+        // The first one in the text counts, and of those at the same place the first one in the list.
+        ([("abcdef", "1", false), ("cd", "2", false)], "abcdef abcd", "1 ab2"),
+        ([("ab", "1", false), ("abc", "2", false)], "abc", "1c"),
+        ([("abc", "2", false), ("ab", "1", false)], "abc abd", "2 1d"),
+        ([("bc", "1", false), ("abx", "2", false)], "abc abx", "a1 2"),
+        // One that is done lets the others go on.
+        ([("a", "1", true), ("b", "2", false)], "abab", "12a2"),
+        ([("ab", "", false)], "abcab", "c"),
+        ([("é", "e", false)], "café", "cafe"),
+    ]
+    for (pairs, text, wanted) in cases {
+        let bytes = std.bytes.of_str(text)
+        for first in 0..bytes.len() + 1 {
+            for second in first..bytes.len() + 1 {
+                let changes = changes_of(pairs.clone())
+                let new = changed(mut changes, [bytes[0..first], bytes[first..second], bytes[second..]], true)
+                assert new == wanted
+                // One more for each of the many places would only take time.
+                if bytes.len() > 100 { break }
+            }
+        }
+    }
+}
+
+test "no more is held back than must be" {
+    let changes = changes_of([("</head>", "x", true)])
+    for (part, wanted) in [("one <", "one "), ("b> two </he", "<b> two "), ("", ""), ("ad>three</head>", "xthree</head>"), ("</", "</")] {
+        assert changed(mut changes, [std.bytes.of_str(part)], false) == wanted
+    }
+    assert changes.held.is_empty()
+}
+
+/// A page of an application or a file, and what becomes of it.
+priv fn page_with(rows: u64, name: str, new: str) -> str {
+    let all = "<html><head><title>$name</title>$new<body>"
+    for number in 0..rows { all.push("<p>row $number of the $name, ${number * 7919 % 1000}</p>\n") }
+    all.push("</head></body></html>")
+    all
+}
+
+/// Plays an application. The path says how its page comes.
+priv fn play_pages(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    let page = page_with(700, "old name", "</HEAD>")
+    while true {
+        let .Ok(connection) = (try std.sys.Unix.accept(door)) else { break }
+        let all = std.bytes.Bytes.new()
+        while !is_all(std.text.from_utf8_lossy(all.view_of().to_vec())) {
+            if (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) == 0 { break }
+        }
+        let request = std.text.from_utf8_lossy(all.into_vec())
+        let asked = request.split(" ")[1].split("?")[0].replace("/app/", "/")
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nETag: \"one\"\r\nLast-Modified: Sat, 26 Dec 2026 08:00:00 GMT\r\n"
+        let parts: Vec<str> = match asked {
+            "/pieces" => {
+                let cut = (page.find("</HEAD>") ?? 0) + 3
+                let pieces: Vec<str> = ["${head}Transfer-Encoding: chunked\r\n\r\n"]
+                for (from, to) in [(0u64, cut), (cut, cut + 2), (cut + 2, page.len())] {
+                    let chunk = std.bytes.Bytes.new()
+                    push_run(std.bytes.of_str(page[from..to]), true, mut chunk)
+                    pieces.push(chunk.into_str_lossy())
+                }
+                pieces.push("0\r\n\r\n")
+                pieces
+            }
+            "/close" => ["$head\r\n${page[0..page.len() - 3]}", page[page.len() - 3..page.len()].clone()]
+            "/part" if request.contains("Range: ") => ["${head.replace("200 OK", "206 Partial Content")}Content-Range: bytes 0-99/${page.len()}\r\nContent-Length: 100\r\n\r\n${page[0..100]}"]
+            "/data" => ["HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"two\"\r\nContent-Length: 13\r\n\r\n{\"old name\":1}"]
+            "/pressed" => ["HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: 8\r\n\r\nold name"]
+            "/asked" => ["HTTP/1.1 200 OK\r\nContent-Length: ${request.len()}\r\n\r\n$request"]
+            _ => ["${head}Accept-Ranges: bytes\r\nDigest: sha-256=abc\r\nContent-Length: ${page.len()}\r\n\r\n$page"]
+        }
+        if request.starts_with("HEAD ") { parts = [parts[0][0..(parts[0].find("\r\n\r\n") ?? 0) + 4].clone()] }
+        for part in parts {
+            std.sys.Net.send(connection, std.bytes.of_str(part)) ?? ()
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Nothing that was true for the bytes of the old text may be said of the new one.
+priv fn says_old(head: str) -> bool {
+    for name in ["etag", "last-modified", "accept-ranges", "digest", "content-range"] { if head.contains("\r\n$name: ") { return true } }
+    false
+}
+
+test "files, texts and answers of applications change on their way" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-replace"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/www/a.html", page_with(60, "Old Name", "</HEAD>"))?
+        std.sys.write_text("$place/www/a.html.gz", "not to be used")?
+        std.sys.write_text("$place/www/long.html", page_with(9000, "Old Name", "</HEAD>"))?
+        std.sys.write_text("$place/www/a.css", "/* old name </head> */")?
+        std.sys.write_text("$place/www/none.html", "")?
+        std.sys.write_text("$place/www/404.html", "<head></head> old name")?
+        let door = "$place/door"
+        std.sys.write_text("$place/a.conf", "workers 1\nuser root\nhttp://a.test {\n listen unix:$door\n errors 404 /404.html\n replace </head> \"<script src=/{query.for}.js></script></head>\" once\n replace \"old NAME\" \"new one\"\n files $place/www\n /text {\n  default-type text/html\n  respond 200 \"an Old Name\"\n }\n /app/* {\n  app unix:$place/app\n }\n}\n")?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play_pages("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let _ = comes(door, "${asks("GET /a.html")}\r\n", "200 OK")
+        let _ = comes(door, "${asks("GET /app/whole")}\r\n", "200 OK")
+
+        for coding in ["", "Accept-Encoding: gzip\r\n"] {
+            for (path, rows) in [("/a.html", 60u64), ("/long.html", 9000), ("/app/whole", 700), ("/app/pieces", 700), ("/app/close", 700), ("/app/part", 700)] {
+                // Whoever wants only a part, or has it already, gets the whole new one.
+                for more in ["", "Range: bytes=0-99\r\n", "If-None-Match: \"x\"\r\n"] {
+                    let (head, body) = fetch(door, "GET $path?for=me", "$coding$more")
+                    expect(body == page_with(rows, "new one", "<script src=/me.js></script></head>"), "$path $coding $more: $head")?
+                    expect(head.starts_with("http/1.1 200 ") && !says_old(head) && head.contains("content-encoding: gzip") == (coding != ""), "the head of $path $coding $more: $head")?
+                }
+            }
+        }
+        for path in ["/a.html", "/app/whole"] {
+            let (head, body) = fetch(door, "HEAD $path", "")
+            expect(head.starts_with("http/1.1 200 ") && !says_old(head) && !head.contains("content-length") && !head.contains("chunked") && body == "", "only the head of $path: $head")?
+        }
+        // Without chunks the end of the connection is the end of the text.
+        for path in ["/app/pieces", "/app/close"] {
+            let old = talk(door, "GET $path?for=me HTTP/1.0\r\nHost: a.test\r\n\r\n")
+            expect(old.ends_with(page_with(700, "new one", "<script src=/me.js></script></head>")) && !old.contains("chunked"), "an old visitor of $path: ${old[0..200]}")?
+        }
+        // Other types stay as they are, with all that belongs to them.
+        let (css, text) = fetch(door, "GET /a.css", "")
+        expect(text == "/* old name </head> */" && css.contains("etag: ") && css.contains("last-modified: ") && css.contains("accept-ranges: "), "a style: $css")?
+        let (data, value) = fetch(door, "GET /app/data", "")
+        expect(value == "{\"old name\":1" && data.contains("etag: \"two\"") && data.contains("content-length: 13"), "data: $data")?
+        let (_, none) = fetch(door, "GET /none.html", "")
+        expect(none == "", "an empty file")?
+        let (missed, other) = fetch(door, "GET /nothing?for=all", "")
+        expect(missed.starts_with("http/1.1 404 ") && other == "<head><script src=/all.js></script></head> new one", "the page of an error: $missed$other")?
+        let (short, said) = fetch(door, "GET /text", "")
+        expect(short.contains("content-length: 10") && said == "an new one", "a short text: $short$said")?
+        // Nothing can be found in a text that is compressed. So the application is not asked for one.
+        let (_, asked) = fetch(door, "GET /app/asked", "Accept-Encoding: gzip\r\n")
+        expect(asked.contains("GET /app/asked ") && !asked.ascii_lower_str().contains("accept-encoding"), "what it hears: $asked")?
+        let pressed = talk(door, "${asks("GET /app/pressed")}\r\n")
+        expect(pressed.contains("Content-Encoding: gzip") && pressed.ends_with("old name"), "one that compresses all the same: $pressed")?
+    }
+}

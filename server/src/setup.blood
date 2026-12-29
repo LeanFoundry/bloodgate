@@ -166,6 +166,8 @@ priv fn Ready.new(config: config.Config, settings: config.Settings) -> Ready {
             }
         }
     }
+    // Nothing can be found in an answer that is compressed. It gets smaller here.
+    if !settings.replace.is_empty() { ready.replaced.push("accept-encoding") }
     for one in settings.types { ready.kinds.insert(one.0.clone(), one.1.clone()) }
     for line in ready.later {
         if has_value(config, line.text, 4, { value => value is .Answer(_) }) { ready.wants_answer = true }

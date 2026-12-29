@@ -14,7 +14,6 @@ fn missing(model: config.Config) -> Vec<str> {
         let settings: view config.Settings = model.settings[area.settings]
         let how = settings.compress
         if how.zstd.is_some() && how.gzip.is_none() && how.brotli.is_none() { add(mut all, "compress with zstd alone", area.title) }
-        if !settings.replace.is_empty() { add(mut all, "replace", area.title) }
     }
     all
 }

@@ -167,6 +167,8 @@ struct Visit {
     /// Whether the block that answers wants copies of it, and whether they are sent already.
     wants_copies: bool = false
     is_copied: bool = false
+    /// The application is not told which part of an answer the visitor wants.
+    wants_whole: bool = false
     /// The limits that it counts for until it is over.
     counted: Vec<Counted> = []
 }
@@ -236,6 +238,7 @@ fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
     visit.cookies.clear()
     visit.wants_copies = false
     visit.is_copied = false
+    visit.wants_whole = false
     visit.counted.clear()
 }
 

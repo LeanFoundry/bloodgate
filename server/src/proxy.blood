@@ -164,6 +164,9 @@ struct Job {
     /// The encoder that makes it smaller while it comes. Or all of it is smaller already, and waits in `Encoders.out`.
     encoder: u64 = NONE
     is_pressed: bool = false
+    /// What changes in its text while it comes.
+    changes: Changes = Changes { pairs: [] }
+    is_changing: bool = false
     /// The visitor wants nothing but the head, and the application was asked for more.
     is_mute: bool = false
     can_stay: bool = false
@@ -1479,6 +1482,16 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
             return false
         }
     }
+    if status == 206 && i != NONE && w.jobs[j].visit.method().eq(b"GET") && !w.jobs[j].is_call && !w.jobs[j].visit.wants_whole && w.jobs[j].can_repeat(w.setup.settings_of(w.jobs[j].area)) && changes_for(w.setup, mut w.jobs[j].visit, s.head, all).is_some() {
+        // Nobody can say which part of a changed text this is.
+        w.jobs[j].visit.wants_whole = true
+        w.jobs[j].request.clear()
+        w.drop_up(u)
+        w.jobs[j].is_again = true
+        w.jobs[j].dials = w.ups_of.addresses(party, member)
+        w.ask(j, mut s)
+        return false
+    }
     w.begin_answer(u, at, mut s)
     w.read_body(u, at + s.head.used, mut s)
 }
@@ -1518,7 +1531,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     if i == NONE && w.jobs[j].side is .No { return }
     let is_new = w.jobs[j].visit.head.is_http11
     let pressed = if i == NONE || w.jobs[j].is_call { Pressed {} } else { w.press(j, s.head, all) }
-    w.jobs[j].in_chunks = i != NONE && !w.jobs[j].is_pressed && (is_open && is_new && !is_tunnel || w.jobs[j].encoder != NONE)
+    w.jobs[j].in_chunks = i != NONE && !w.jobs[j].is_pressed && (is_open && is_new && !is_tunnel || w.jobs[j].encoder != NONE || is_new && w.jobs[j].is_changing)
     w.jobs[j].visit.starts_at = 0
     let cookie = std.bytes.Bytes.new()
     // What others may get as well says nothing about this visitor. Whose own one only has no room at the moment comes back to it.
@@ -1539,7 +1552,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     }
     w.jobs[j].visit.count_status(w.setup)
     if !w.jobs[j].is_in { w.clients[i].lingers = true }
-    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) || w.clients[i].lingers || is_open && !is_new && pressed.length.is_none()
+    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) || w.clients[i].lingers || !is_new && pressed.length.is_none() && (is_open || w.jobs[j].is_changing)
     if is_tunnel {
         w.clients[i].is_last = true
         w.clients[i].lingers = false
@@ -1591,6 +1604,7 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
     let is_done = false
     let is_bad = false
     let head = s.out.len()
+    let is_worked_on = w.jobs[j].encoder != NONE || w.jobs[j].is_changing
     match w.jobs[j].rest {
         .Left(left) => {
             used = if here.len() < left { here.len() } else { left }
@@ -1606,12 +1620,12 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
                 used = run.next
                 if run.to > run.from {
                     w.jobs[j].visit.reply.size += run.to - run.from
-                    if w.jobs[j].encoder == NONE { push_run(here[run.from..run.to], w.jobs[j].in_chunks, mut s.out) } else { s.text.push_bytes(here[run.from..run.to]) }
+                    if !is_worked_on { push_run(here[run.from..run.to], w.jobs[j].in_chunks, mut s.out) } else { s.text.push_bytes(here[run.from..run.to]) }
                 }
             }
             is_done = own.is_done()
             is_bad = own.is_bad()
-            if is_done && w.jobs[j].in_chunks && w.jobs[j].encoder == NONE {
+            if is_done && w.jobs[j].in_chunks && !is_worked_on {
                 s.out.push_bytes(b"0\r\n")
                 if w.jobs[j].is_call { s.out.push_bytes(w.links.all[w.ups[u].link].connection.trailers_of(w.ups[u].stream).view_of()) }
                 s.out.push_bytes(b"\r\n")
@@ -1619,14 +1633,14 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
             w.jobs[j].rest = .Chunks(own)
         }
         .UntilClose => {
-            if w.jobs[j].in_chunks && w.jobs[j].encoder == NONE { if !here.is_empty() { push_run(here, true, mut s.out) } } else { plain = here.len() }
+            if w.jobs[j].in_chunks && !is_worked_on { if !here.is_empty() { push_run(here, true, mut s.out) } } else { plain = here.len() }
             w.jobs[j].visit.reply.size += here.len() - plain
         }
         .Tunnel => { plain = here.len() }
         .Head => ()
     }
     w.jobs[j].visit.reply.size += plain
-    if w.jobs[j].encoder != NONE {
+    if is_worked_on {
         if plain > 0 { w.press_part(j, here[0..plain], is_done, mut s.out) } else if !s.text.is_empty() || is_done { w.press_part(j, s.text.view_of(), is_done, mut s.out) }
         s.text.clear()
         plain = 0
@@ -1732,9 +1746,9 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
             w.is_over_beside(j, "", mut s)
             return
         }
-        if w.jobs[j].in_chunks && !w.jobs[j].is_mute {
+        if (w.jobs[j].in_chunks || w.jobs[j].is_changing) && !w.jobs[j].is_mute {
             s.out.clear()
-            if w.jobs[j].encoder == NONE { s.out.push_bytes(b"0\r\n\r\n") } else { w.press_part(j, b"", true, mut s.out) }
+            if w.jobs[j].encoder == NONE && !w.jobs[j].is_changing { s.out.push_bytes(b"0\r\n\r\n") } else { w.press_part(j, b"", true, mut s.out) }
             w.jobs[j].visit.sent += s.out.len()
             if !w.pass(i, s.out.view_of(), b"") {
                 w.close(i)

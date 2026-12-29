@@ -115,6 +115,12 @@ fn refuse(setup: Setup, mut visit: Visit, mut out: std.bytes.Bytes) -> Given nee
 
 /// Answers with a text, or with nothing but a head.
 priv fn say_text(setup: Setup, mut visit: Visit, status: u16, to: Option<std.bytes.Bytes>, kind: str, move text: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } {
+    if !text.is_empty() && changes_in(setup, mut visit, kind_or(setup, visit.area, visit.path_now(), kind)) is .Some(found) {
+        let changes = found
+        let new: Vec<u8> = []
+        changes.apply(text.view_of(), true, mut new)
+        text = std.bytes.Bytes.from_vec(new)
+    }
     push_start(status, mut out)
     // These have no body, so nothing says how long it is.
     if status != 204 && status != 304 && status >= 200 { out.push_str("content-length: ${text.len()}\r\n") }
@@ -285,6 +291,12 @@ priv fn send_file(setup: Setup, mut desk: Desk, mut visit: Visit, place: u64, mu
         visit.extra.push_str("allow: GET, HEAD\r\n")
         fail Refused { status: 405 }
     }
+    if desk.files.all[number].length > 0 && !setup.settings_of(visit.area).replace.is_empty() {
+        if changes_in(setup, mut visit, kind_of(setup, visit.area, visit.path_now())) is .Some(changes) {
+            if desk.files.all[number].length <= LONGEST_FILE { return send_changed(setup, mut desk, mut visit, number, changes, mut out)? }
+            desk.said.say(setup, visit, "The file is longer than 8 MB, so it is sent as it is, and \"replace\" finds no text in it")
+        }
+    }
     let ready = setup.ready_for(visit.area)
     let coding: Option<Coding> = .None
     let has_forms = false
@@ -360,4 +372,48 @@ priv fn send_file(setup: Setup, mut desk: Desk, mut visit: Visit, place: u64, mu
     push_lines(setup, mut visit, status, true, mut out)
     if visit.is_head() || to == from { return .Text(std.bytes.Bytes.new()) }
     .Part { file: number, from, to }
+}
+
+/// Sends a file with the texts that take the place of others. It has no name and no parts, because each visitor may get another one.
+priv fn send_changed(setup: Setup, mut desk: Desk, mut visit: Visit, number: u64, move changes: Changes, mut out: std.bytes.Bytes) -> Given needs { std.sys.Fs, sys.Linux } fails { Refused } {
+    let ready = setup.ready_for(visit.area)
+    let status = visit.page_status ?? 200
+    let length = desk.files.all[number].length
+    let how: view config.Compress = setup.settings_of(visit.area).compress
+    let has_forms = is_pressed_file(how, kind_of(setup, visit.area, visit.path_now()), length)
+    let coding: Option<compress.Coding> = if has_forms { coding_for(how, visit) } else { .None }
+    let text: Vec<u8> = []
+    let is_small = false
+    if !visit.is_head() {
+        let .Some(old) = desk.text_of(number) else { fail Refused { status: 500 } }
+        let own = changes
+        own.apply(old.view_of(), true, mut text)
+        if coding is .Some(one) { is_small = desk.encoders.press(one, text.view_of()) }
+        if is_small {
+            text.clear()
+            text.push_bytes(desk.encoders.out.view_of())
+        }
+    }
+    push_start(status, mut out)
+    if is_free(ready, visit, "content-type") { push_kind(setup, visit.area, visit.path_now(), "", mut out) }
+    // Nobody knows the length before it is made.
+    if !visit.is_head() { out.push_str("content-length: ${text.len()}\r\n") }
+    if coding is .Some(one) && (is_small || visit.is_head()) { out.push_str("content-encoding: ${name_of_coding(one)}\r\n") }
+    if has_forms && !ready.tells_vary_if_good { out.push_str("vary: accept-encoding\r\n") }
+    push_lines(setup, mut visit, status, true, mut out)
+    .Text(std.bytes.Bytes.from_vec(text))
+}
+
+/// All of a file, unless it changes right now.
+priv fn Desk.text_of(desk: Desk, number: u64) -> Option<Vec<u8>> needs { sys.Linux } {
+    let file: view File = desk.files.all[number]
+    if file.is_held { return .Some(file.bytes.view_of().to_vec()) }
+    let text: Vec<u8> = Vec.with_capacity(file.length)
+    let part: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    while text.len() < file.length {
+        let read = sys.Linux.read_at(file.descriptor, mut part.view_of_mut(), text.len()) ?? 0
+        if read <= 0 { return .None }
+        text.push_bytes(part.view_of()[0..std.num.min(read.to_u64(), file.length - text.len())])
+    }
+    .Some(text)
 }

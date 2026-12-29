@@ -75,6 +75,7 @@ bloodgate words                                        # lists every line of the
 ## What it does
 
 - Files: ranges, conditional requests, folder listings, ready-made and live gzip and Brotli.
+- `replace` changes texts in files and in answers of applications. Files longer than 8 MB stay as they are.
 - Reverse proxy: several addresses per application, retries, time limits, kept
   connections, WebSocket, streamed answers, HTTPS to the application.
 - HTTP/2 for visitors, with priorities and WebSocket.
@@ -92,7 +93,7 @@ bloodgate words                                        # lists every line of the
 ## What is missing
 
 - HTTP/3 and automatic certificates.
-- `replace` and zstd. The server does not start with a line it cannot follow.
+- zstd for texts that are made smaller while they are sent. The server does not start with a line it cannot follow.
 - A Kubernetes ingress or gateway controller.
 - A reload cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
   request, which the old configuration answers. With HTTP/2 they end after their running requests.

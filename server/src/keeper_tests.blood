@@ -88,7 +88,7 @@ test "what this server cannot do yet is named" {
             return
         }
         let all = std.text.join(missing(model), "; ")
-        assert all == "dns; replace, in \"/c/*\"; compress with zstd alone, in \"/e/*\""
+        assert all == "dns; compress with zstd alone, in \"/e/*\""
     }
 }
 

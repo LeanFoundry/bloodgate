@@ -1,0 +1,111 @@
+// Translated from jetgate (Apache-2.0).
+/// Texts in answers that others take the place of.
+namespace bloodgate
+
+/// One text that is looked for.
+priv struct Pair {
+    /// In small letters. Empty once it is not looked for any more.
+    from: Vec<u8>
+    to: Vec<u8>
+    is_once: bool
+}
+
+/// What changes in one answer.
+struct Changes {
+    pairs: Vec<Pair>
+    /// The end of what has come so far, if one of the texts may begin there.
+    held: Vec<u8> = []
+}
+
+/// What changes for this visitor in answers of this type.
+fn changes_in(setup: Setup, mut visit: Visit, kind: str) -> Option<Changes> needs { std.sys.Fs, sys.Linux } {
+    let all: view Vec<config.Replace> = setup.settings_of(visit.area).replace
+    if all.is_empty() { return .None }
+    let bare = config.bare(kind).ascii_lower_str()
+    let pairs: Vec<Pair> = []
+    for one in all {
+        if !one.types.contains("*") && !one.types.contains(bare) { continue }
+        let from: Vec<u8> = []
+        for c in visit.filled(setup, one.from).view_of() { from.push(http.small(c)) }
+        if from.is_empty() { continue }
+        pairs.push(Pair { from, to: visit.filled(setup, one.to).into_vec(), is_once: one.is_once })
+    }
+    if pairs.is_empty() { .None } else { .Some(Changes { pairs }) }
+}
+
+/// Puts the new texts into the next part of an answer, and adds it to `out`. What may be the beginning of a text waits for the part
+/// after it.
+fn Changes.apply(mut changes: Changes, part: [u8], is_last: bool, mut out: Vec<u8>) {
+    if changes.held.is_empty() {
+        changes.change(part, is_last, mut out)
+        return
+    }
+    let joined = std.mem.take(mut changes.held)
+    joined.push_bytes(part)
+    changes.change(joined.view_of(), is_last, mut out)
+}
+
+priv fn Changes.change(mut changes: Changes, text: [u8], is_last: bool, mut out: Vec<u8>) {
+    let done: u64 = 0
+    let next: Vec<u64> = []
+    for pair in changes.pairs { next.push(find_small(text, 0, pair.from.view_of())) }
+    let keep = text.len()
+    while true {
+        // The first one in the text counts, and of those at the same place the first one in the configuration.
+        let (at, which) = (NONE, 0u64)
+        for number in 0..next.len() {
+            if next[number] < at {
+                at = next[number]
+                which = number
+            }
+        }
+        if !is_last {
+            let (begun, of) = changes.begun(text, done)
+            if begun < at || begun == at && begun != NONE && of < which {
+                keep = begun
+                break
+            }
+        }
+        if at == NONE { break }
+        out.push_bytes(text[done..at])
+        out.push_bytes(changes.pairs[which].to.view_of())
+        done = at + changes.pairs[which].from.len()
+        if changes.pairs[which].is_once { changes.pairs[which].from.clear() }
+        for number in 0..next.len() {
+            if next[number] != NONE && next[number] < done { next[number] = find_small(text, done, changes.pairs[number].from.view_of()) }
+        }
+    }
+    out.push_bytes(text[done..keep])
+    changes.held.push_bytes(text[keep..])
+}
+
+/// Where the end of a text, from this place on, may be the beginning of one that is looked for, and of which.
+priv fn Changes.begun(changes: Changes, text: [u8], done: u64) -> (u64, u64) {
+    let (first, which) = (NONE, 0u64)
+    for number in 0..changes.pairs.len() {
+        let from = changes.pairs[number].from.view_of()
+        let at = if text.len() + 1 > from.len() { text.len() + 1 - from.len() } else { 0 }
+        if at < done { at = done }
+        while at < text.len() && at < first {
+            if http.same_bytes(text[at..], from[0..text.len() - at]) {
+                first = at
+                which = number
+                break
+            }
+            at += 1
+        }
+    }
+    (first, which)
+}
+
+/// Where a text begins in another one from this place on, in small or capital letters, or [[NONE]]. It is given in small ones, and an
+/// empty one is nowhere.
+priv fn find_small(text: [u8], start: u64, wanted: [u8]) -> u64 {
+    if wanted.is_empty() || text.len() < start + wanted.len() { return NONE }
+    let end = wanted.len() - 1
+    let (first, last) = (wanted[0], wanted[end])
+    for at in start..text.len() - end {
+        if http.small(text[at]) == first && http.small(text[at + end]) == last && http.same_bytes(text[at..at + end + 1], wanted) { return at }
+    }
+    NONE
+}

@@ -716,10 +716,15 @@ fn has_charset(kind: str) -> bool {
     bare == "application/javascript" || bare == "application/rss+xml" || bare.starts_with("text/") && bare != "text/event-stream"
 }
 
+/// The type of what is sent. The other one is for what has no name that says it.
+fn kind_or(setup: Setup, area: u64, path: [u8], other: str) -> str {
+    let kind = kind_of(setup, area, path)
+    if !other.is_empty() && kind == "application/octet-stream" { other.clone() } else { kind }
+}
+
 /// Writes the type of what is sent, with its alphabet if it is a text. The other type is for what has no name that says it.
 fn push_kind(setup: Setup, area: u64, path: [u8], other: str, mut out: std.bytes.Bytes) {
-    let kind = kind_of(setup, area, path)
-    if !other.is_empty() && kind == "application/octet-stream" { kind = other.clone() }
+    let kind = kind_or(setup, area, path, other)
     out.push_str("content-type: ")
     out.push_str(kind)
     if setup.settings_of(area).charset is .Some(charset) && has_charset(kind) && !kind.contains("charset=") {
