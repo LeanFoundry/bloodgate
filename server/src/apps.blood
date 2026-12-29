@@ -277,8 +277,9 @@ priv fn Keeper.pause(mut k: Keeper, text: str, is_forced: bool) -> str needs { s
         }
         k.paused.push(Resting { address: address.clone(), since: seconds_now() })
     }
-    for one in mut k.paused { if one.address == address { one.is_ended = false } }
-    if k.setup is .Some(setup) { rest_there(setup.config, address, true, false) }
+    let is_ended = false
+    for one in k.paused { if one.address == address { is_ended = one.is_ended } }
+    if k.setup is .Some(setup) { rest_there(setup.config, address, true, is_ended) }
     k.tell(PAUSES, -1)
     k.say(.Info, "$address gets no requests any more, because somebody has said \"bloodgate pause\"")
     let busy = busy_at(rows, address)

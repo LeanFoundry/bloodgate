@@ -136,6 +136,11 @@ test "an application is paused, waited for, ended and resumed" {
         expect(std.text.from_utf8_lossy(answer.into_vec()).ends_with("\r\n\r\nb"), "an answer from the other one")?
         while (std.sys.Net.recv_upto(held, mut came, 65536) ?? 0) > 0 {}
         expect(until_said(said, "$a does not go on with what it had (2 requests)"), "the log says so")?
+        // Whoever pauses it once more does not take that back.
+        expect(run("pause $a ME", me).code == 0, "paused once more")?
+        let known = ""
+        for file in std.sys.Fs.list("$place/state/paused")? { known.push(std.sys.Fs.read_text("$place/state/paused/${file.name}")?) }
+        expect(known.contains("$a ended\n"), "it stays ended: $known")?
 
         expect(run("pause $b ME --force", me).code == 0, "nobody is left")?
         let nobody = talk(door, LAST_ONE)
