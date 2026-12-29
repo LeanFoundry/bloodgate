@@ -1,0 +1,498 @@
+/// Whole connections: a visitor that sends frames, and a server that reads and writes as on a socket.
+// The cases are translated from jetgate (Apache-2.0).
+namespace http2
+
+priv struct Odd { why: str }
+
+priv fn check(is_so: bool, why: str) fails { Odd } { if !is_so { fail Odd { why: why.clone() } } }
+
+priv fn text_of(b: [u8]) -> str { std.text.from_utf8_lossy(b.to_vec()) }
+
+priv fn frame_of(kind: u8, flags: u8, stream: u32, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, payload.len(), kind, flags, stream)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn number_frame(kind: u8, stream: u32, number: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_u32(mut out, number.to_u32())
+    frame_of(kind, 0, stream, out.view_of())
+}
+
+priv fn setting(name: u8, value: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_byte(name)
+    push_u32(mut out, value.to_u32())
+    frame_of(SETTINGS, 0, 0, out.view_of())
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { for c in part { out.push(c) } }
+    out
+}
+
+priv fn times(part: [u8], n: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_bytes(part) }
+    out.into_vec()
+}
+
+/// The other side, with a server that has seen its first SETTINGS.
+priv struct Visitor {
+    server: Connection = Connection.new(4096, 7)
+    encoder: Encoder = Encoder.new()
+    decoder: Decoder = Decoder.new()
+    /// So many requests has the server taken.
+    taken: u64 = 0
+}
+
+priv fn visitor() -> Visitor {
+    let v = Visitor {}
+    let _ = v.server.receive(PREFACE)
+    let _ = v.server.receive(frame_of(SETTINGS, 0, 0, b""))
+    v.server.output.clear()
+    v
+}
+
+priv fn Visitor.block(mut v: Visitor, fields: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    v.encoder.start(mut out)
+    for field in fields { v.encoder.field(std.bytes.of_str(field.0), std.bytes.of_str(field.1), mut out) }
+    out.into_vec()
+}
+
+/// The frame of a request. A GET has no body.
+priv fn Visitor.request(mut v: Visitor, stream: u32, method: str, more: Vec<(str, str)>) -> Vec<u8> {
+    let all: Vec<(str, str)> = [(":method", method.clone()), (":scheme", "https"), (":authority", "a.example"), (":path", "/")]
+    for field in more { all.push((field.0.clone(), field.1.clone())) }
+    let block = v.block(all)
+    frame_of(HEADERS, WHOLE | (if method == "GET" { LAST } else { 0 }), stream, block)
+}
+
+priv fn Visitor.open(mut v: Visitor, stream: u32, method: str, more: Vec<(str, str)>) -> bool {
+    let request = v.request(stream, method, more)
+    let is_fine = v.server.receive(request)
+    v.server.call_it(stream, stream.to_u64())
+    v.taken += v.server.fresh.len()
+    v.server.fresh.clear()
+    is_fine
+}
+
+/// What the server reads on a stream now.
+priv fn Visitor.heard(mut v: Visitor, stream: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    while v.server.read_stream(stream, mut out, 65536) > 0 { }
+    text_of(out.view_of())
+}
+
+priv fn Visitor.say(mut v: Visitor, stream: u32, text: str) -> i64 { v.server.write_stream(stream, std.bytes.of_str(text), b"") }
+
+/// What the visitor may send now or once it hears of it.
+priv fn Visitor.credit(v: Visitor) -> i64 { v.server.credit + v.server.free }
+
+/// Every frame as a line: its kind, stream and flags, and then the fields, the length of DATA, or numbers.
+priv fn Visitor.seen(mut v: Visitor) -> str {
+    let kinds = ["DATA", "HEADERS", "", "RESET", "SETTINGS", "", "PING", "LEAVE", "ROOM", "MORE"]
+    let output = std.mem.take(mut v.server.output)
+    let b = output.view_of()
+    let lines: Vec<str> = []
+    let block = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < b.len() {
+        let length = b[at].to_u64() << 16 | b[at + 1].to_u64() << 8 | b[at + 2].to_u64()
+        let (kind, flags) = (b[at + 3], b[at + 4])
+        let payload = b[at + HEAD..at + HEAD + length]
+        let line = "${kinds[kind.to_u64()]} ${u32_at(b, at + 5)} $flags"
+        if length > MOST_FRAME { line.push(" TOO LONG") }
+        if kind == DATA {
+            line.push(" $length")
+        } else if kind == HEADERS || kind == MORE {
+            block.push_bytes(payload)
+            if flags & WHOLE != 0 {
+                let fields = Fields {}
+                if v.decoder.read(block.view_of(), 100_000, mut fields) != .Good { line.push(" UNREADABLE") }
+                block.clear()
+                for i in 0..fields.len() { line.push(" ${text_of(fields.name(i))}=${text_of(fields.value(i))}") }
+            }
+        } else {
+            for i in 0..length / 4 { line.push(" ${u32_at(payload, i * 4)}") }
+        }
+        lines.push(line)
+        at += HEAD + length
+    }
+    std.text.join(lines, "\n")
+}
+
+priv const FINE: str = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+
+test "it starts with its settings, and wants those of the visitor" {
+    let c = Connection.new(4096, 1)
+    let v = Visitor { server: c }
+    let first = v.server.output.view_of().to_vec()
+    check(first.len() == 9 + 30 + 13 && first[3] == SETTINGS && first[14] == 128 && first[39 + 3] == ROOM, "the first frames")?
+    check(!v.server.receive(b"PRI * HTTP/1"), "another protocol")?
+    let other = Connection.new(4096, 1)
+    check(!other.receive(joined([PREFACE.to_vec(), frame_of(PING, 0, 0, b"12345678")])), "no settings")?
+}
+
+test "requests are read as HTTP/1.1 writes them" {
+    let v = visitor()
+    check(v.open(1, "GET", [("cookie", "a=1"), ("accept", "*/*"), ("cookie", "b=2"), ("te", "trailers")]), "open")?
+    let got = v.heard(1)
+    check(got == "GET / HTTP/1.1\r\nhost: a.example\r\nconnection: close\r\naccept: */*\r\ncookie: a=1; b=2\r\n\r\n", got)?
+    let _ = v.open(3, "POST", [("content-length", "5")])
+    let _ = v.server.receive(frame_of(DATA, LAST, 3, b"hello"))
+    got = v.heard(3)
+    check(got == "POST / HTTP/1.1\r\nhost: a.example\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello", got)?
+    // Without a length it comes in chunks, and what follows the body comes with it.
+    let _ = v.open(5, "POST", [])
+    let _ = v.heard(5)
+    check(!v.server.can_read(5), "nothing yet")?
+    let _ = v.server.receive(frame_of(DATA, 0, 5, b"0123456789abcdefg"))
+    let _ = v.server.receive(frame_of(HEADERS, WHOLE | LAST, 5, v.block([("sum", "1")])))
+    check(v.server.can_read(5), "a body")?
+    got = v.heard(5)
+    check(got == "11\r\n0123456789abcdefg\r\n0\r\nsum: 1\r\n\r\n" && !v.server.can_read(5), got)?
+    // A tunnel.
+    let connect = v.block([(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "a.example"), (":path", "/chat?a=1"), ("sec-websocket-version", "13")])
+    let _ = v.server.receive(frame_of(HEADERS, WHOLE, 7, connect))
+    got = v.heard(7)
+    check(got.starts_with("GET /chat?a=1 HTTP/1.1\r\nhost: a.example\r\nconnection: upgrade\r\nupgrade: websocket\r\nsec-websocket-key: ") && got.ends_with("==\r\nsec-websocket-version: 13\r\n\r\n"), got)?
+    let _ = v.seen()
+    let _ = v.say(7, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: x\r\nx: y\r\n\r\nhi")
+    let _ = v.server.receive(frame_of(DATA, LAST, 7, b"ho"))
+    check(v.heard(7) == "ho" && v.server.can_read(7) == false, "through the tunnel")?
+    v.server.end_stream(7)
+    got = v.seen()
+    check(got == "HEADERS 7 4 :status=200 x=y\nDATA 7 0 2\nDATA 7 1 0", got)?
+}
+
+test "answers become frames, however they are cut" {
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: 1\r\n\r\n5;a=b\r\nhello\r\n3\r\nyou\r\n0\r\nsum: 7\r\nconnection: x\r\n\r\n"
+    for size in [1u64, 2, 3, 7, 50, 1000] {
+        let v = visitor()
+        for id in [1u32, 3, 5, 7] { let _ = v.open(id, "GET", []) }
+        let _ = v.seen()
+        let content: u64 = 0
+        let b = std.bytes.of_str(chunked)
+        let at: u64 = 0
+        while at < b.len() {
+            let end = std.num.min(at + size, b.len())
+            check(v.server.write_stream(1, b[at..end], b"") == (end - at).to_i64(), "all of it is taken")?
+            at = end
+        }
+        let lines: Vec<str> = []
+        for line in v.seen().split("\n") {
+            if line.starts_with("DATA 1 0 ") { content += std.num.parse_u64(line.strip_prefix("DATA 1 0 ") ?? "") ?? 0 } else { lines.push(line.clone()) }
+        }
+        check(content == 8 && std.text.join(lines, "|") == "HEADERS 1 4 :status=200 x=1|HEADERS 1 5 sum=7", "cut by $size: $content ${std.text.join(lines, "|")}")?
+    }
+    let v = visitor()
+    for id in [1u32, 3, 5] { let _ = v.open(id, "GET", []) }
+    let _ = v.say(1, "HTTP/1.1 103 Early Hints\r\nlink: </a.css>\r\n\r\nHTTP/1.1 304 Not Modified\r\nKeep-Alive: 1\r\netag: \"a\"\r\n\r\n")
+    let _ = v.say(3, "HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n")
+    let _ = v.say(3, "a".repeat(20000))
+    let _ = v.say(5, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nx: ${"~".repeat(40000)}\r\n\r\n0\r\n\r\n")
+    let got = v.seen()
+    let wanted = "HEADERS 1 4 :status=103 link=</a.css>\nHEADERS 1 5 :status=304 etag=\"a\"\nHEADERS 3 4 :status=200 content-length=20000\nDATA 3 0 16384\nDATA 3 1 3616\nHEADERS 5 0\nMORE 5 0\nMORE 5 4 :status=200 x="
+    check(got.starts_with(wanted) && got.ends_with("~\nDATA 5 1 0"), "answers: ${got.len()}")?
+    for id in [1u32, 3, 5] { v.server.close_stream(id) }
+    check(v.server.len() == 0 && v.seen() == "" && !v.server.is_finished(), "all is over")?
+    // One that ends too early, and one that comes before all of the request.
+    let _ = v.open(7, "GET", [])
+    let _ = v.open(9, "POST", [])
+    let _ = v.say(7, "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc")
+    let _ = v.say(9, FINE)
+    v.server.close_stream(7)
+    v.server.close_stream(9)
+    let _ = v.server.receive(frame_of(DATA, LAST, 9, b"late"))
+    got = v.seen()
+    check(got == "HEADERS 7 4 :status=200 content-length=9\nDATA 7 0 3\nHEADERS 9 5 :status=200 content-length=0\nRESET 7 0 2\nRESET 9 0 0", got)?
+    check(v.server.write_stream(7, b"abc", b"") == FAILED && v.credit() == WINDOW, "it is gone")?
+}
+
+/// Frames of all kinds that are correct, and then one that is not.
+priv fn mixed(mut v: Visitor) -> Vec<u8> {
+    let block = v.request(1, "POST", [("content-length", "11")])[HEAD..].to_vec()
+    let start = joined([[3, 0, 0, 0, 0, 9], block[0..5].to_vec(), [0, 0, 0]])
+    let get = v.request(3, "GET", [("accept", "*/*")])
+    let put = v.request(5, "PUT", [])
+    let end = v.block([("sum", "1")])
+    joined([
+        frame_of(HEADERS, PADDED | PREFERRED, 1, start)
+        frame_of(MORE, 0, 1, block[5..6])
+        frame_of(MORE, WHOLE, 1, block[6..])
+        frame_of(DATA, PADDED, 1, [4, 'h', 'e', 'l', 'l', 'o', ' ', 0, 0, 0, 0])
+        get
+        frame_of(0xaa, 0xff, 9, b"unknown")
+        frame_of(PRIORITY, 0, 7, [0, 0, 0, 0, 0])
+        frame_of(PRIORITY_UPDATE, 0, 0, [0, 0, 0, 1, 'u', '=', '0'])
+        frame_of(PRIORITY_UPDATE, 0, 0, [0, 0, 0, 99])
+        put
+        frame_of(DATA, 0, 1, b"world")
+        frame_of(PING, 0, 0, [0, 0, 0, 1, 0, 0, 0, 2])
+        frame_of(HEADERS, WHOLE | LAST, 1, end)
+        frame_of(DATA, LAST | PADDED, 5, [2, 0, 0])
+        frame_of(RESET, 0, 3, [0, 0, 0, 0])
+        frame_of(SETTINGS, 0, 0, [0, 0, 5])
+    ])
+}
+
+test "it reads the same however the input is cut" {
+    for size in [1u64, 2, 3, 7, 100, 100_000] {
+        let v = visitor()
+        let input = mixed(mut v)
+        let at: u64 = 0
+        let is_fine = true
+        let last = std.bytes.Bytes.new()
+        while at < input.len() && is_fine {
+            // Before the mistake, that all is there.
+            if at + size >= input.len() - 12 && last.is_empty() && size < 100 {
+                while v.server.read_stream(1, mut last, 65536) > 0 { }
+                check(text_of(last.view_of()).ends_with("content-length: 11\r\n\r\nhello world"), "cut by $size: ${text_of(last.view_of())}")?
+            }
+            is_fine = v.server.receive(input[at..std.num.min(at + size, input.len())])
+            at += size
+        }
+        let got = v.seen()
+        check(v.server.gone.is_empty() && v.server.fresh.is_empty(), "the server has heard of none of them")?
+        check(!is_fine && got == "PING 0 1 1 2\nLEAVE 0 0 5 6" && v.server.is_finished(), "cut by $size: $got")?
+    }
+}
+
+test "it sends what the windows allow" {
+    let v = visitor()
+    let _ = v.server.receive(setting(4, 10))
+    for id in [1u32, 3, 5] {
+        let _ = v.open(id, "GET", [])
+        let _ = v.say(id, "HTTP/1.1 200 OK\r\ncontent-length: 70000\r\n\r\n")
+    }
+    let zeros = times([0], 70_000)
+    let more = v.server.write_stream(1, zeros[0..30], b"")
+    check(more == 10 && v.server.write_stream(1, zeros[0..20], b"") == BLOCKED && !v.server.can_write(1) && v.server.can_write(3), "ten of thirty: $more")?
+    let _ = v.server.receive(number_frame(ROOM, 1, 5))
+    check(v.server.can_write(1) && v.server.write_stream(1, zeros[0..20], b"") == 5, "five more")?
+    let _ = v.server.receive(setting(4, 0))
+    check(!v.server.can_write(3), "a window can become smaller")?
+    let _ = v.server.receive(setting(4, 1_000_000))
+    let _ = v.seen()
+    // The connection is the limit now.
+    check(v.server.write_stream(3, zeros, b"") == 65535 - 15 && v.server.write_stream(5, zeros, b"") == BLOCKED, "the window of all")?
+    let _ = v.seen()
+    let _ = v.server.receive(number_frame(ROOM, 0, 70_000))
+    check(v.server.write_stream(3, zeros[65520..], b"") == 70_000 - 65520, "the rest")?
+    let got = v.seen()
+    check(got == "DATA 3 1 4480", got)?
+    // What waits to leave is limited too.
+    let _ = v.server.receive(number_frame(ROOM, 0, 1_000_000))
+    check(v.server.write_stream(5, zeros, b"") == 65536 && v.server.write_stream(5, zeros, b"") == BLOCKED && !v.server.can_write(5), "no more than that ahead")?
+}
+
+test "what is needed first goes first" {
+    let v = visitor()
+    let _ = v.open(1, "GET", [("priority", "u=5")])
+    let _ = v.open(3, "GET", [("priority", "u=1")])
+    let _ = v.open(5, "GET", [("priority", "u=1")])
+    let _ = v.open(7, "GET", [("priority", "u=1, i")])
+    let _ = v.open(9, "GET", [("priority", "i, u=1")])
+    let s = v.server
+    check(s.is_sooner(3, 1) && s.is_sooner(3, 5) && s.is_sooner(5, 7) && !s.is_sooner(1, 3) && !s.is_sooner(7, 5), "the order")?
+    // Those that share take turns.
+    s.call(7)
+    check(s.is_sooner(9, 7), "turns")?
+    let _ = s.receive(frame_of(PRIORITY_UPDATE, 0, 0, [0, 0, 0, 1, 'u', '=', '0']))
+    check(s.is_sooner(1, 3), "it has changed its mind")?
+    let _ = s.write_stream(3, b"HTTP/1.1 200 OK\r\ncontent-length: 9000\r\n\r\n", b"")
+    let zeros = times([0], 9000)
+    check(s.write_stream(3, zeros, b"") == BLOCKED, "not its turn")?
+    s.call(3)
+    check(s.write_stream(3, zeros, b"") == 9000, "its turn")?
+}
+
+test "the windows open again" {
+    let v = visitor()
+    let _ = v.open(1, "POST", [])
+    let part = times(['x'], 16_000)
+    for _ in 0..40 { let _ = v.server.receive(frame_of(DATA, 0, 1, part)) }
+    check(v.seen() == "", "nothing was read")?
+    let _ = v.heard(1)
+    let got = v.seen()
+    check(got.contains("ROOM 1 0 ") && got.contains("ROOM 0 0 ") && v.credit() == WINDOW, got)?
+    // What the server still has when a stream ends, what comes after that, and padding are not lost.
+    let _ = v.server.receive(frame_of(DATA, PADDED, 1, times([200], 1000)))
+    check(v.credit() == WINDOW - 799, "padding")?
+    let cut = frame_of(DATA, 0, 1, part)
+    let _ = v.server.receive(cut[0..200])
+    v.server.close_stream(1)
+    check(v.credit() == WINDOW && v.server.receive(cut[200..]) && v.server.receive(cut) && v.server.receive(number_frame(ROOM, 1, 1)) && v.credit() == WINDOW, "after the end")?
+}
+
+test "it leaves without losing a request" {
+    let v = visitor()
+    let _ = v.open(1, "GET", [])
+    v.server.leave()
+    v.server.leave()
+    let got = v.seen()
+    check(got == "LEAVE 0 0 2147483647 0\nPING 0 0 1818583414 1768843041", got)?
+    let _ = v.open(3, "GET", [])
+    let _ = v.server.receive(frame_of(PING, LAST, 0, LEAVING))
+    let _ = v.open(5, "POST", [])
+    let _ = v.server.receive(frame_of(DATA, LAST, 5, b"abc"))
+    got = v.seen()
+    check(got == "LEAVE 0 0 3 0" && v.taken == 2 && v.credit() == WINDOW, got)?
+    v.server.close_stream(1)
+    check(!v.server.is_finished(), "one is left")?
+    v.server.close_stream(3)
+    check(v.server.is_finished(), "none is left")?
+}
+
+test "mistakes end the connection, with the right code" {
+    let zero8 = times([0], 8)
+    let (protocol, size, closed, window, compression) = (1u64, 6u64, 5u64, 3u64, 9u64)
+    let cases: Vec<(Vec<u8>, u64)> = [
+        (frame_of(DATA, 0, 0, b"a"), protocol), (frame_of(DATA, 0, 7, b"a"), protocol), (frame_of(DATA, 0, 3, b"a"), closed),
+        (frame_of(DATA, 0, 5, b"a"), protocol + 4), (frame_of(DATA, PADDED, 1, [1]), protocol), (frame_of(DATA, PADDED, 1, b""), size),
+        (frame_of(DATA, 0, 1, times([0], 16385)), size), (frame_of(HEADERS, 5, 0, [0x82]), protocol), (frame_of(HEADERS, 5, 2, [0x82]), protocol),
+        (frame_of(HEADERS, 5, 3, [0x82]), closed), (frame_of(HEADERS, 5, 5, [0x82]), closed), (frame_of(HEADERS, 5, 7, [0x80]), compression),
+        (frame_of(HEADERS, 13, 7, b""), size), (frame_of(HEADERS, 13, 7, [2, 0x82]), protocol), (frame_of(HEADERS, 37, 7, [0, 0, 0, 0]), size),
+        (frame_of(HEADERS, 37, 7, [0, 0, 0, 7, 0]), protocol), (joined([frame_of(HEADERS, 1, 7, [0x82]), frame_of(PING, 0, 0, zero8)]), protocol),
+        (joined([frame_of(HEADERS, 1, 7, [0x82]), frame_of(MORE, WHOLE, 9, b"")]), protocol), (frame_of(MORE, WHOLE, 1, b""), protocol),
+        (frame_of(PRIORITY, 0, 7, [0, 0, 0, 0]), size), (frame_of(PRIORITY, 0, 7, [0, 0, 0, 7, 0]), protocol),
+        (frame_of(PRIORITY_UPDATE, 0, 1, [0, 0, 0, 1]), protocol), (frame_of(PRIORITY_UPDATE, 0, 0, [0, 0, 0, 0, 'i']), protocol),
+        (frame_of(PRIORITY_UPDATE, 0, 0, [0, 0, 1]), size), (frame_of(RESET, 0, 1, [0, 0, 0]), size), (frame_of(RESET, 0, 7, [0, 0, 0, 0]), protocol),
+        (frame_of(SETTINGS, 0, 1, b""), protocol), (frame_of(SETTINGS, 0, 0, [0, 0, 0, 0, 0]), size), (frame_of(SETTINGS, 1, 0, [0, 0, 0, 0, 0, 0]), size),
+        (setting(2, 2), protocol), (setting(4, 0x8000_0000), window), (setting(5, 1u64 << 24), protocol), (frame_of(PUSH, 4, 1, [0, 0, 0, 0, 0]), protocol),
+        (frame_of(PING, 0, 0, b"1234567"), size), (frame_of(PING, 0, 1, zero8), protocol), (frame_of(LEAVE, 0, 0, b"1234567"), size),
+        (frame_of(ROOM, 0, 1, [0, 0, 0]), size), (number_frame(ROOM, 0, 0), protocol), (number_frame(ROOM, 7, 1), protocol),
+        (number_frame(ROOM, 0, 0x7fff_ffff), window), (joined([number_frame(ROOM, 1, 0x7fff_0000), setting(4, 65536)]), window),
+    ]
+    let number: u64 = 0
+    for one in cases {
+        let v = visitor()
+        let _ = v.open(1, "POST", [])
+        let _ = v.open(3, "GET", [])
+        let _ = v.open(5, "GET", [])
+        let _ = v.say(5, FINE)
+        v.server.close_stream(5)
+        let is_fine = v.server.receive(one.0)
+        let got = v.seen()
+        check(!is_fine && got.ends_with(" ${one.1}") && v.server.is_finished() && v.server.gone.len() == 2, "case $number: $got")?
+        check(!v.server.receive(one.0) && v.seen() == "", "case $number: nothing follows")?
+        number += 1
+    }
+}
+
+test "broken requests end alone" {
+    let v = visitor()
+    let blocks: Vec<Vec<(str, str)>> = [
+        [(":method", "GET")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "a")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/ x")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), (":other", "/")],
+        [(":method", "GET"), (":scheme", "https"), ("x", "y"), (":authority", "a"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("host", "b")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("connection", "close")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("te", "gzip")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("x", " a")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("x", "a\r\nb: c")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"), ("content-length", "3")],
+        [(":method", "CONNECT"), (":scheme", "https"), (":authority", "a"), (":path", "/")],
+    ]
+    let id: u32 = 1
+    for fields in blocks {
+        let _ = v.server.receive(frame_of(HEADERS, 5, id, v.block(fields)))
+        let got = v.seen()
+        check(got == "RESET $id 0 1" && v.server.fresh.is_empty() && v.server.gone.is_empty(), "request $id: $got")?
+        id += 2
+    }
+    // Large letters in a name are a mistake here, so they are written by hand.
+    let _ = v.server.receive(frame_of(HEADERS, 5, id, [0x82, 0x84, 0x87, 1, 1, 'a', 0, 1, 'X', 1, 'y']))
+    check(v.seen() == "RESET $id 0 1", "large letters")?
+    id += 2
+    // A body that is not as long as it says.
+    for rest in [frame_of(DATA, 0, id, b"abcd"), frame_of(DATA, LAST, id + 2, b"ab"), joined([frame_of(DATA, 0, id + 4, b"abc"), frame_of(HEADERS, WHOLE, id + 4, b"")])] {
+        let _ = v.open(id, "POST", [("content-length", "3")])
+        let _ = v.server.receive(rest)
+        let got = v.seen()
+        check(got == "RESET $id 0 1" && v.server.gone[v.server.gone.len() - 1] == id.to_u64() && v.credit() == WINDOW, "a body: $got")?
+        id += 2
+    }
+    // Too many headers, and too many requests.
+    let _ = v.open(id, "POST", [("x", "~".repeat(5000))])
+    let got = v.seen()
+    check(got == "HEADERS $id 5 :status=431\nRESET $id 0 0", got)?
+    v.taken = 0
+    for _ in 0..128 {
+        id += 2
+        let _ = v.open(id, "GET", [])
+    }
+    id += 2
+    let _ = v.open(id, "GET", [])
+    got = v.seen()
+    check(got == "RESET $id 0 7" && v.taken == 128, got)?
+}
+
+test "a flood ends the connection" {
+    let zero4 = [0u8, 0, 0, 0]
+    let frames: Vec<Vec<u8>> = [
+        frame_of(DATA, 0, 1, b""), frame_of(DATA, PADDED, 1, [0]), frame_of(PRIORITY, 0, 1, [0, 0, 0, 0, 0]), frame_of(RESET, 0, 3, zero4),
+        frame_of(SETTINGS, 0, 0, b""), frame_of(SETTINGS, 1, 0, b""), frame_of(PING, 0, 0, b"12345678"), frame_of(PING, 1, 0, b"12345678"),
+        frame_of(LEAVE, 0, 0, b"12345678"), number_frame(ROOM, 0, 1), number_frame(ROOM, 1, 1), frame_of(0xaa, 0, 0, b""),
+    ]
+    for one in frames {
+        let v = visitor()
+        let _ = v.open(1, "POST", [])
+        let _ = v.open(3, "GET", [])
+        let _ = v.say(3, FINE)
+        v.server.close_stream(3)
+        check(v.server.receive(times(one, 900)) && !v.server.receive(times(one, 200)) && v.seen().ends_with(" 11"), "a flood of the kind ${one[3]}")?
+    }
+    let v = visitor()
+    let _ = v.server.receive(frame_of(HEADERS, 1, 1, [0x82]))
+    check(!v.server.receive(times(frame_of(MORE, 0, 1, times([0x82], 1000)), 20)) && v.seen().ends_with(" 11"), "headers without end")?
+    // An answer allows one more stream that is given up.
+    let w = visitor()
+    let id: u32 = 1
+    while w.open(id, "GET", []) && w.server.receive(frame_of(RESET, 0, id, zero4)) && id < 2000 { id += 2 }
+    check(id == 1025, "given up: $id")?
+}
+
+test "no input is a problem" {
+    let state: u64 = 88172645463325252
+    let clean = visitor()
+    let good = mixed(mut clean)
+    for round in 0u64..3000 {
+        let v = visitor()
+        let input = good.clone()
+        for _ in 0u64..1 + round % 4 {
+            state = state ^ state << 13
+            state = state ^ state >> 7
+            state = state ^ state << 17
+            input[state % input.len()] = (state >> 32 & 0xff).to_u8()
+        }
+        let at: u64 = 0
+        let step = state % 60 + 1
+        while at < input.len() {
+            if !v.server.receive(input[at..std.num.min(at + step, input.len())]) { break }
+            at += step
+            for id in v.server.fresh { v.server.call_it(id, id.to_u64()) }
+            v.server.fresh.clear()
+            let id = (state >> 8 & 3).to_u32() * 2 + 1
+            match (state >> at % 40) & 3 {
+                0 => { let _ = v.say(id, "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel") }
+                1 => { let _ = v.heard(id) }
+                2 => { v.server.close_stream(id) }
+                _ => ()
+            }
+            // No room gets lost.
+            let held: i64 = 0
+            for stream in v.server.streams { held += WINDOW - stream.credit - stream.free }
+            check(v.credit() + held == WINDOW, "room is lost in round $round")?
+        }
+    }
+}

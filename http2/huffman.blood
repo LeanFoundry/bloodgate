@@ -1,0 +1,149 @@
+/// The Huffman code of compressed headers (RFC 7541, 5.2 and appendix B).
+// Translated from jetgate (Apache-2.0).
+namespace http2
+
+/// How many bits the code of each byte has, and at the end that of the end. Codes of one length follow each other in the order of the bytes,
+/// and after them come the longer ones, so the lengths say it all.
+priv const LENGTHS: [u8; 257] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+    30,
+]
+
+/// The end of a string. It is never sent, but its first bits fill up the last byte.
+priv const END: u16 = 256
+/// Codes up to this length are found in one step.
+priv const SHORT: u64 = 10
+priv const LONGEST: u64 = 30
+
+priv const CODES: [u32; 257] = all_codes()
+/// By the next bits: the length of the code and the byte, or 0 if the code is longer.
+priv const FIRST: [u16; 1024] = all_short()
+/// The bytes in the order of their codes.
+priv const SORTED: [u16; 257] = all_sorted()
+/// By length: the first code, and the place of its byte in `SORTED`.
+priv const STARTS: [u32; 32] = all_starts()
+priv const PLACES: [u32; 32] = all_places()
+
+priv fn all_starts() -> [u32; 32] {
+    let out: [u32; 32] = [0; 32]
+    let code: u32 = 0
+    for length in 1u64..31 {
+        out[length] = code
+        for symbol in 0u64..257 { if LENGTHS[symbol].to_u64() == length { code += 1 } }
+        code = code * 2
+    }
+    out
+}
+
+priv fn all_places() -> [u32; 32] {
+    let out: [u32; 32] = [0; 32]
+    let place: u32 = 0
+    for length in 1u64..31 {
+        out[length] = place
+        for symbol in 0u64..257 { if LENGTHS[symbol].to_u64() == length { place += 1 } }
+    }
+    out[31] = place
+    out
+}
+
+priv fn all_codes() -> [u32; 257] {
+    let next = all_starts()
+    let out: [u32; 257] = [0; 257]
+    for symbol in 0u64..257 {
+        let length = LENGTHS[symbol].to_u64()
+        out[symbol] = next[length]
+        next[length] += 1
+    }
+    out
+}
+
+priv fn all_sorted() -> [u16; 257] {
+    let next = all_places()
+    let out: [u16; 257] = [0; 257]
+    for symbol in 0u64..257 {
+        let length = LENGTHS[symbol].to_u64()
+        out[next[length].to_u64()] = symbol.to_u16()
+        next[length] += 1
+    }
+    out
+}
+
+priv fn all_short() -> [u16; 1024] {
+    let codes = all_codes()
+    let out: [u16; 1024] = [0; 1024]
+    for symbol in 0u64..256 {
+        let length = LENGTHS[symbol].to_u64()
+        if length <= SHORT {
+            let from = codes[symbol].to_u64() << (SHORT - length)
+            for at in from..from + (1u64 << (SHORT - length)) { out[at] = (length * 256 + symbol).to_u16() }
+        }
+    }
+    out
+}
+
+/// Adds the text that was written in this code. False if it is wrong.
+fn unpack(from: [u8], mut to: std.bytes.Bytes) -> bool {
+    let bits: u64 = 0
+    let held: u64 = 0
+    let at: u64 = 0
+    while true {
+        while held <= 56 && at < from.len() {
+            bits = bits | from[at].to_u64() << (56 - held)
+            held += 8
+            at += 1
+        }
+        // Less than a byte is left, and it has to be the start of the end.
+        if held < 8 && at == from.len() && (held == 0 || bits >> (64 - held) == (1u64 << held) - 1) { return true }
+        let short = FIRST[bits >> (64 - SHORT)].to_u64()
+        let length = short >> 8
+        let symbol = short & 0xff
+        if short == 0 {
+            length = SHORT + 1
+            while length <= LONGEST {
+                let code = (bits >> (64 - length)).to_u32()
+                let count = PLACES[length + 1] - PLACES[length]
+                if code >= STARTS[length] && code - STARTS[length] < count {
+                    symbol = SORTED[(PLACES[length] + code - STARTS[length]).to_u64()].to_u64()
+                    break
+                }
+                length += 1
+            }
+        }
+        if length > held || symbol == END.to_u64() { return false }
+        to.push_byte(symbol.to_u8())
+        bits = bits << length
+        held -= length
+    }
+    false
+}
+
+/// So many bytes a text has in this code.
+fn packed_length(from: [u8]) -> u64 {
+    let bits: u64 = 7
+    for c in from { bits += LENGTHS[c.to_u64()].to_u64() }
+    bits / 8
+}
+
+/// Adds a text in this code.
+fn pack(from: [u8], mut to: std.bytes.Bytes) {
+    // The last bits, `held` of which are not written yet.
+    let bits: u64 = 0
+    let held: u64 = 0
+    for c in from {
+        let length = LENGTHS[c.to_u64()].to_u64()
+        bits = (bits << length | CODES[c.to_u64()].to_u64()) & 0xff_ffff_ffff
+        held += length
+        while held >= 8 {
+            held -= 8
+            to.push_byte((bits >> held & 0xff).to_u8())
+        }
+    }
+    if held > 0 { to.push_byte(((bits << (8 - held) | 0xffu64 >> held) & 0xff).to_u8()) }
+}

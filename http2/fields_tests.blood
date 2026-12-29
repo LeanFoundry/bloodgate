@@ -1,0 +1,104 @@
+/// Compressed headers, with the examples of RFC 7541, appendix C.
+namespace http2
+
+priv struct Wrong { why: str }
+
+priv fn expect(is_so: bool, why: str) fails { Wrong } { if !is_so { fail Wrong { why: why.clone() } } }
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let high: Option<u8> = .None
+    for c in std.bytes.of_str(hex) {
+        if c == ' ' { continue }
+        let digit = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if high is .Some(first) {
+            out.push(first * 16 + digit)
+            high = .None
+        } else {
+            high = .Some(digit)
+        }
+    }
+    out
+}
+
+priv fn written(fields: Fields) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        out.push_bytes(fields.name(i))
+        out.push_byte('=')
+        out.push_bytes(fields.value(i))
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+test "the requests of the standard, plain and packed" {
+    let plain = ["828684410f7777772e6578616d706c652e636f6d", "828684be58086e6f2d6361636865", "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"]
+    let packed = ["828684418cf1e3c2e5f23a6ba0ab90f4ff", "828684be5886a8eb10649cbf", "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"]
+    let wanted = [
+        ":method=GET\n:scheme=http\n:path=/\n:authority=www.example.com\n",
+        ":method=GET\n:scheme=http\n:path=/\n:authority=www.example.com\ncache-control=no-cache\n",
+        ":method=GET\n:scheme=https\n:path=/index.html\n:authority=www.example.com\ncustom-key=custom-value\n",
+    ]
+    for blocks in [plain, packed] {
+        let decoder = Decoder.new()
+        let fields = Fields {}
+        for i in 0u64..3 {
+            expect(decoder.read(bytes_of(blocks[i]), 4096, mut fields) == .Good && written(fields) == wanted[i], "request $i: ${written(fields)}")?
+        }
+    }
+    // The same is written, except that `www.example.com` is known here only once it was sent.
+    let encoder = Encoder.new()
+    let out = std.bytes.Bytes.new()
+    encoder.field(b":Authority", b"www.example.com", mut out)
+    encoder.field(b"Cache-Control", b"no-cache", mut out)
+    encoder.field(b"custom-key", b"custom-value", mut out)
+    encoder.field(b"custom-key", b"custom-value", mut out)
+    expect(out.view_of().eq(bytes_of("418cf1e3c2e5f23a6ba0ab90f4ff 5886a8eb10649cbf 408825a849e95ba97d7f8925a849e95bb8e8b4bf be")), "what is written")?
+}
+
+test "what is written can be read, for every byte and every length" {
+    let encoder = Encoder.new()
+    let decoder = Decoder.new()
+    let all: Vec<u8> = []
+    for c in 0u64..256 { all.push(c.to_u8()) }
+    for round in 0u64..700 {
+        let out = std.bytes.Bytes.new()
+        if round % 90 == 80 { encoder.resize(round * 5) }
+        encoder.start(mut out)
+        encoder.status((200 + round % 300).to_u16(), mut out)
+        let value = all[round % 200..round % 200 + round % 57].to_vec()
+        let name = "x-name-${round % 13}"
+        encoder.field(std.bytes.of_str(name), value, mut out)
+        encoder.field(b"Set-Cookie", value, mut out)
+        encoder.field(b"Content-Length", b"12", mut out)
+        let fields = Fields {}
+        expect(decoder.read(out.view_of(), 65536, mut fields) == .Good && fields.len() == 4, "round $round")?
+        expect(fields.name(1).eq(std.bytes.of_str(name)) && fields.value(1).eq(value) && fields.value(2).eq(value), "the values of round $round")?
+        expect(fields.name(2).eq(b"set-cookie") && fields.value(0).eq(std.bytes.of_str("${200 + round % 300}")), "the names of round $round")?
+    }
+}
+
+test "broken blocks are refused, and large ones are read to their end" {
+    let fields = Fields {}
+    // No such entry; number 0; ends in a number, a name, a value; a wrong end of the code; its end inside; a size that is too large, or late.
+    for bad in ["be", "80", "ff", "40", "4003", "400161", "40016105", "418184", "4181ff", "4184ffffffff", "3fe21f", "8220", "7fffffffffffff7f"] {
+        let decoder = Decoder.new()
+        expect(decoder.read(bytes_of(bad), 4096, mut fields) == .Bad, bad)?
+    }
+    let decoder = Decoder.new()
+    let encoder = Encoder.new()
+    let out = std.bytes.Bytes.new()
+    encoder.field(b"one", b"1", mut out)
+    encoder.field(b"two", std.bytes.of_str("0123456789".repeat(50)), mut out)
+    expect(decoder.read(out.view_of(), 100, mut fields) == .TooMuch, "too much")?
+    out.clear()
+    encoder.field(b"one", b"1", mut out)
+    expect(decoder.read(out.view_of(), 100, mut fields) == .Good && written(fields) == "one=1\n", "the next one builds on it")?
+    // Every byte of this stands for 4 KB.
+    out.clear()
+    encoder.field(b"x", std.bytes.of_str("a".repeat(3000)), mut out)
+    for _ in 0..200 { out.push_byte(0xbe) }
+    let swollen = Decoder.new()
+    expect(swollen.read(out.view_of(), 4096, mut fields) == .Bad, "a block that swells")?
+}

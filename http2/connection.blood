@@ -1,0 +1,927 @@
+/// One connection of a visitor: its frames, streams and windows. For each stream the server reads a request as HTTP/1.1 writes it, and
+/// says its answer in the same way, as if it had a socket of its own.
+// The rules are translated from jetgate (Apache-2.0).
+namespace http2
+
+pub const PREFACE: [u8; 24] = [80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10, 13, 10, 83, 77, 13, 10, 13, 10]
+/// Every frame starts with its length, kind, flags and stream.
+priv const HEAD: u64 = 9
+/// The longest frame in both directions. Everybody takes this much, and we do not ask for more.
+priv const MOST_FRAME: u64 = 16384
+priv const MOST_WINDOW: i64 = 0x7fff_ffff
+/// What a window has until the other side says something else.
+priv const FIRST_WINDOW: i64 = 65535
+/// Requests at the same time.
+const STREAMS: u64 = 128
+/// So many streams may end without an answer before one has earned more of them.
+priv const RESETS: u64 = 512
+/// So much of a body may wait for the server, on one stream and on all together.
+priv const WINDOW: i64 = 1_048_576
+/// Once so much waits to leave, no answer adds more.
+pub const AHEAD: u64 = 65536
+/// More than this waits until it is known who else has something to send, if the visitor says what it needs first.
+priv const LITTLE: u64 = 4096
+
+priv const DATA: u8 = 0
+priv const HEADERS: u8 = 1
+priv const PRIORITY: u8 = 2
+priv const RESET: u8 = 3
+priv const SETTINGS: u8 = 4
+priv const PUSH: u8 = 5
+priv const PING: u8 = 6
+priv const LEAVE: u8 = 7
+priv const ROOM: u8 = 8
+priv const MORE: u8 = 9
+priv const PRIORITY_UPDATE: u8 = 16
+
+priv const LAST: u8 = 1
+priv const WHOLE: u8 = 4
+priv const PADDED: u8 = 8
+priv const PREFERRED: u8 = 0x20
+
+/// So many frames of no use a visitor may send before it has earned more of them. The most it can earn also limits how many answers to its
+/// PING frames can wait.
+priv const PATIENCE: u64 = 1000
+priv const MOST_PATIENCE: u64 = 50_000
+
+/// The PING that finds out when the visitor has seen that we leave.
+priv const LEAVING: [u8; 8] = [108, 101, 97, 118, 105, 110, 103, 33]
+
+/// Calls on a stream give a number of bytes, or one of these, as those on sockets do.
+pub const BLOCKED: i64 = -1
+pub const FAILED: i64 = -2
+
+/// Why a stream or a connection ends (RFC 9113, 7).
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Fine,
+    Protocol,
+    Internal,
+    Window,
+    Closed,
+    Size,
+    Refused,
+    Compression,
+    Calm,
+}
+
+priv fn Code.number(code: Code) -> u8 {
+    match code { .Fine => 0, .Protocol => 1, .Internal => 2, .Window => 3, .Closed => 5, .Size => 6, .Refused => 7, .Compression => 9, .Calm => 11 }
+}
+
+/// Where the answer of a stream is.
+@derive(Copy, Eq)
+priv enum At {
+    Head,
+    /// So much of the body is still to come.
+    Length(u64),
+    Chunks,
+    /// All that comes is body, until the server says that it is over.
+    Open,
+    Over,
+}
+
+priv struct Stream {
+    id: u32
+    /// What the server calls it.
+    own_name: u64
+    /// The request that nobody has read yet: its head, and its body as it came.
+    head: std.bytes.Bytes
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    trailers: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The server reads the body in chunks, because its length was not said.
+    is_chunked: bool
+    is_head: bool
+    is_tunnel: bool
+    /// What is missing of the body, if its length was said.
+    left: Option<u64>
+    has_ended: bool
+    /// The server knows that.
+    is_told: bool = false
+    /// What the visitor may send, and what of that was read since it was told so.
+    credit: i64 = WINDOW
+    free: i64 = 0
+    /// What we may send. Below zero if the visitor made its windows smaller.
+    window: i64
+    at: At = .Head
+    chunks: http.Chunks = http.Chunks.new()
+    /// The start of a head whose rest has not come yet, or what follows the last chunk.
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The smallest is next.
+    place: u32
+    /// When it was its turn last.
+    turn: u64 = 0
+}
+
+/// The rest of a DATA frame, which is taken as it comes.
+@derive(Copy)
+priv struct Piece {
+    stream: u32 = 0
+    left: u64 = 0
+    padding: u64 = 0
+    is_last: bool = false
+}
+
+pub struct Connection {
+    /// What has to go to the visitor.
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Streams with a new request, and those that the visitor has given up, by their names.
+    pub fresh: Vec<u32> = []
+    pub gone: Vec<u64> = []
+    priv decoder: Decoder = Decoder.new()
+    priv encoder: Encoder = Encoder.new()
+    priv fields: Fields = Fields {}
+    priv greeted: u64 = 0
+    priv has_settings: bool = false
+    /// The start of a frame whose rest has not come yet.
+    priv partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv piece: Piece = Piece {}
+    /// The stream whose headers go on in the next frame, or 0, whether they end the request, and what has come of them.
+    priv unfinished: u32 = 0
+    priv unfinished_ends: bool = false
+    priv block: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The open streams in the order of their numbers.
+    priv streams: Vec<Stream> = []
+    priv last: u32 = 0
+    /// Streams that we ended while the visitor was still sending. What it sends until it knows is dropped.
+    priv dropped: Vec<u32> = []
+    priv credit: i64 = WINDOW
+    priv free: i64 = 0
+    priv window: i64 = FIRST_WINDOW
+    priv first_window: i64 = FIRST_WINDOW
+    priv patience: u64 = PATIENCE
+    /// So many more streams may end because the visitor gave them up or broke the rules.
+    priv resets: u64 = RESETS
+    priv is_asked_to_leave: bool = false
+    /// Streams after the last one are dropped.
+    priv is_last: bool = false
+    /// The visitor is going to leave.
+    priv is_leaving: bool = false
+    priv failure: Option<Code> = .None
+    /// The visitor has said what it needs first. Before that nobody is preferred.
+    priv is_ordered: bool = false
+    priv turn: u64 = 0
+    /// Whose turn it is to send, or 0.
+    priv called: u32 = 0
+    /// The most that the headers of a request may have.
+    priv limit: u64
+    /// Makes the keys of tunnels differ.
+    priv number: u64
+}
+
+/// The server's side of a new connection.
+pub fn Connection.new(limit: u64, number: u64) -> Connection {
+    let c = Connection { limit, number }
+    let out = std.bytes.Bytes.new()
+    for one in [(3u8, STREAMS), (4u8, WINDOW.to_u64()), (6u8, limit), (9u8, 1u64), (8u8, 1u64)] {
+        out.push_byte(0)
+        out.push_byte(one.0)
+        push_u32(mut out, one.1.to_u32())
+    }
+    c.frame(SETTINGS, 0, 0, out.view_of())
+    c.give_room(0, WINDOW - FIRST_WINDOW)
+    c
+}
+
+priv fn push_u32(mut out: std.bytes.Bytes, n: u32) {
+    out.push_byte((n >> 24).to_u8())
+    out.push_byte((n >> 16 & 0xff).to_u8())
+    out.push_byte((n >> 8 & 0xff).to_u8())
+    out.push_byte((n & 0xff).to_u8())
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 { b[at].to_u32() << 24 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 8 | b[at + 3].to_u32() }
+
+priv fn push_head(mut out: std.bytes.Bytes, length: u64, kind: u8, flags: u8, stream: u32) {
+    out.push_byte((length >> 16).to_u8())
+    out.push_byte((length >> 8 & 0xff).to_u8())
+    out.push_byte((length & 0xff).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    push_u32(mut out, stream)
+}
+
+priv fn Connection.frame(mut c: Connection, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    push_head(mut c.output, payload.len(), kind, flags, stream)
+    c.output.push_bytes(payload)
+}
+
+priv fn Connection.give_room(mut c: Connection, stream: u32, more: i64) {
+    push_head(mut c.output, 4, ROOM, 0, stream)
+    push_u32(mut c.output, more.to_u32())
+}
+
+priv fn Connection.write_reset(mut c: Connection, stream: u32, code: Code) {
+    push_head(mut c.output, 4, RESET, 0, stream)
+    push_u32(mut c.output, code.number().to_u32())
+}
+
+priv fn Connection.write_leave(mut c: Connection, last: u32, code: Code) {
+    push_head(mut c.output, 8, LEAVE, 0, 0)
+    push_u32(mut c.output, last)
+    push_u32(mut c.output, code.number().to_u32())
+}
+
+/// Reads what came. False if the connection cannot go on: all streams are gone then, and the output says why.
+pub fn Connection.receive(mut c: Connection, b: [u8]) -> bool {
+    if c.failure.is_some() { return false }
+    c.earn(4)
+    let failure = c.read(b)
+    let before = c.output.len()
+    if failure is .Some(code) {
+        while !c.streams.is_empty() { c.give_up(c.streams.len() - 1) }
+        c.output.truncate(before)
+        c.write_leave(c.last, code)
+        c.failure = .Some(code)
+        return false
+    }
+    true
+}
+
+/// Splits the input into frames. All but DATA are handled in one piece.
+priv fn Connection.read(mut c: Connection, b: [u8]) -> Option<Code> {
+    let at: u64 = 0
+    while c.greeted < PREFACE.len() && at < b.len() {
+        if b[at] != PREFACE[c.greeted] { return .Some(.Protocol) }
+        c.greeted += 1
+        at += 1
+    }
+    while at < b.len() {
+        if c.piece.left + c.piece.padding > 0 {
+            at += c.take_piece(b[at..])
+            continue
+        }
+        if c.partial.is_empty() {
+            let needed = needed_for(b[at..]) ?? return .Some(.Size)
+            if b.len() - at < needed {
+                c.partial.push_bytes(b[at..])
+                return .None
+            }
+            if c.handle(b[at..at + needed]) is .Some(code) { return .Some(code) }
+            at += needed
+            continue
+        }
+        let needed = needed_for(c.partial.view_of()) ?? return .Some(.Size)
+        let more = std.num.min(needed - c.partial.len(), b.len() - at)
+        c.partial.push_bytes(b[at..at + more])
+        at += more
+        // With the head complete, more may be needed.
+        let all = needed_for(c.partial.view_of()) ?? return .Some(.Size)
+        if c.partial.len() < all { continue }
+        let whole = std.mem.take(mut c.partial)
+        if c.handle(whole.view_of()) is .Some(code) { return .Some(code) }
+    }
+    .None
+}
+
+/// So much of a frame has to be there before it can be handled: all of it, but of DATA only the start. Nothing if its length is wrong.
+priv fn needed_for(b: [u8]) -> Option<u64> {
+    if b.len() < HEAD { return .Some(HEAD) }
+    let length = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
+    let needed: u64 = if b[3] != DATA { length } else if b[4] & PADDED != 0 { 1 } else { 0 }
+    if length > MOST_FRAME || length < needed { .None } else { .Some(HEAD + needed) }
+}
+
+/// Takes what has come of a DATA frame, and says how much that is.
+priv fn Connection.take_piece(mut c: Connection, b: [u8]) -> u64 {
+    let length = std.num.min(c.piece.left, b.len())
+    c.piece.left -= length
+    // The stream may be gone since the frame began. Its room was given back then.
+    if length > 0 && c.find(c.piece.stream) is .Some(i) { c.streams[i].body.push_bytes(b[0..length]) }
+    let padding = std.num.min(c.piece.padding, b.len() - length)
+    c.piece.padding -= padding
+    length + padding
+}
+
+priv fn Connection.handle(mut c: Connection, b: [u8]) -> Option<Code> {
+    let (kind, flags, id) = (b[3], b[4], u32_at(b, 5) & 0x7fff_ffff)
+    let payload = b[HEAD..]
+    if !c.has_settings && (kind != SETTINGS || flags & LAST != 0) { return .Some(.Protocol) }
+    c.has_settings = true
+    if c.unfinished != 0 {
+        if kind != MORE || id != c.unfinished { return .Some(.Protocol) }
+        if c.tire() is .Some(code) { return .Some(code) }
+        return c.add_block(id, c.unfinished_ends, flags, payload)
+    }
+    match kind {
+        DATA => {
+            if id == 0 { return .Some(.Protocol) }
+            let length = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
+            c.start_data(id, flags, length, if payload.is_empty() { 0 } else { payload[0].to_u64() + 1 })
+        }
+        HEADERS => {
+            if id == 0 { return .Some(.Protocol) }
+            let (from, to) = (0u64, payload.len())
+            if flags & PADDED != 0 {
+                if payload.is_empty() { return .Some(.Size) }
+                from = 1
+                if payload[0].to_u64() > to - 1 { return .Some(.Protocol) }
+                to -= payload[0].to_u64()
+            }
+            if flags & PREFERRED != 0 {
+                if to - from < 5 { return .Some(.Size) }
+                // One that depends on itself shows a broken program.
+                if u32_at(payload, from) & 0x7fff_ffff == id { return .Some(.Protocol) }
+                from += 5
+            }
+            c.add_block(id, flags & LAST != 0, flags, payload[from..to])
+        }
+        PRIORITY => {
+            if id == 0 { return .Some(.Protocol) }
+            if payload.len() != 5 { return .Some(.Size) }
+            if u32_at(payload, 0) & 0x7fff_ffff == id { return .Some(.Protocol) }
+            c.tire()
+        }
+        RESET => {
+            if id == 0 { return .Some(.Protocol) }
+            if payload.len() != 4 { return .Some(.Size) }
+            let .Some(i) = c.find(id) else { return c.check_opened(id) }
+            c.give_up(i)
+            c.count_reset()
+        }
+        SETTINGS => {
+            if id != 0 { return .Some(.Protocol) }
+            if flags & LAST != 0 { return if payload.is_empty() { c.tire() } else { .Some(.Size) } }
+            c.read_settings(payload)
+        }
+        PING => {
+            if id != 0 { return .Some(.Protocol) }
+            if payload.len() != 8 { return .Some(.Size) }
+            if flags & LAST == 0 {
+                c.frame(PING, LAST, 0, payload)
+            } else if payload.eq(LEAVING) && c.is_asked_to_leave && !c.is_last {
+                c.is_last = true
+                c.write_leave(c.last, .Fine)
+            }
+            c.tire()
+        }
+        LEAVE => {
+            if id != 0 { return .Some(.Protocol) }
+            if payload.len() < 8 { return .Some(.Size) }
+            c.is_leaving = true
+            c.tire()
+        }
+        ROOM => {
+            if payload.len() != 4 { return .Some(.Size) }
+            c.widen(id, (u32_at(payload, 0) & 0x7fff_ffff).to_i64())
+        }
+        PUSH | MORE => .Some(.Protocol)
+        PRIORITY_UPDATE => {
+            if id != 0 { return .Some(.Protocol) }
+            if payload.len() < 4 { return .Some(.Size) }
+            let stream = u32_at(payload, 0) & 0x7fff_ffff
+            if stream == 0 { return .Some(.Protocol) }
+            // For a request that has not come yet it does not count.
+            if c.find(stream) is .Some(i) {
+                let priority = Priority {}
+                priority.read(payload[4..])
+                c.streams[i].place = c.place_for(stream, priority)
+            }
+            c.tire()
+        }
+        _ => c.tire()
+    }
+}
+
+/// The start of a DATA frame. `padding` has the byte with its length in it.
+priv fn Connection.start_data(mut c: Connection, id: u32, flags: u8, length: u64, padding: u64) -> Option<Code> {
+    let is_last = flags & LAST != 0
+    let wasted = if flags & PADDED != 0 { padding } else { 0 }
+    if wasted > length { return .Some(.Protocol) }
+    let left = length - wasted
+    let size = length.to_i64()
+    if size > c.credit { return .Some(.Window) }
+    c.credit -= size
+    if left == 0 && !is_last && c.tire() is .Some(code) { return .Some(code) }
+    c.piece = Piece { stream: id, left, padding: wasted.saturating_sub(1), is_last }
+    let .Some(i) = c.find(id) else {
+        if !c.is_dropped(id) {
+            if c.check_opened(id) is .Some(code) { return .Some(code) }
+            return .Some(.Closed)
+        }
+        c.give_back(size)
+        return .None
+    }
+    if c.streams[i].has_ended { return .Some(.Closed) }
+    let is_fitting = true
+    if c.streams[i].left is .Some(missing) {
+        is_fitting = left <= missing && (!is_last || left == missing)
+        c.streams[i].left = .Some(missing.saturating_sub(left))
+    }
+    if size > c.streams[i].credit || !is_fitting {
+        let code: Code = if size > c.streams[i].credit { .Window } else { .Protocol }
+        c.give_back(size)
+        c.give_up(i)
+        return c.refuse(id, is_last, code)
+    }
+    c.streams[i].credit -= size
+    c.streams[i].has_ended = is_last
+    c.was_read(i, wasted.to_i64())
+    .None
+}
+
+/// Headers, or a part of them.
+priv fn Connection.add_block(mut c: Connection, id: u32, is_last: bool, flags: u8, part: [u8]) -> Option<Code> {
+    if c.unfinished == 0 && flags & WHOLE != 0 { return c.read_fields(id, is_last, part) }
+    // What is over the limit is still read, as later ones build on it. But not without end.
+    if c.block.len() + part.len() > 4 * c.limit { return .Some(.Calm) }
+    c.block.push_bytes(part)
+    c.unfinished = id
+    c.unfinished_ends = is_last
+    if flags & WHOLE == 0 { return .None }
+    c.unfinished = 0
+    let whole = std.mem.take(mut c.block)
+    c.read_fields(id, is_last, whole.view_of())
+}
+
+/// The headers of a request, or those after its body.
+priv fn Connection.read_fields(mut c: Connection, id: u32, is_last: bool, block: [u8]) -> Option<Code> {
+    let open = c.find(id)
+    let is_dropped = open.is_none() && c.is_dropped(id)
+    if open is .Some(i) {
+        if c.streams[i].has_ended { return .Some(.Closed) }
+    } else if !is_dropped {
+        if id == c.last { return .Some(.Closed) }
+        if id < c.last || id % 2 == 0 { return .Some(.Protocol) }
+    }
+    // Also for a stream that nobody wants: later ones build on this one.
+    let read = c.decoder.read(block, c.limit, mut c.fields)
+    if read == .Bad { return .Some(.Compression) }
+    if is_dropped { return c.tire() }
+    if open is .Some(i) {
+        let is_complete = is_last && (c.streams[i].left ?? 0) == 0 && read == .Good
+        if is_complete && write_trailers(c.fields, mut c.streams[i].trailers) {
+            c.streams[i].has_ended = true
+            return .None
+        }
+        c.give_up(i)
+        return c.refuse(id, is_last, .Protocol)
+    }
+    c.last = id
+    if c.streams.len() >= STREAMS { return c.refuse(id, is_last, .Refused) }
+    if read == .TooMuch {
+        let from = c.output.len()
+        push_head(mut c.output, 0, HEADERS, 0, id)
+        c.encoder.start(mut c.output)
+        c.encoder.status(431, mut c.output)
+        c.end_block(from, id, true)
+        if !is_last { c.stop(id, false, .Fine) }
+        return c.tire()
+    }
+    let head = std.bytes.Bytes.with_capacity(c.fields.text.len() + 4 * c.fields.len() + 64)
+    c.number += 1
+    let .Some(asked) = written_down(c.fields, is_last, c.number, mut head) else { return c.refuse(id, is_last, .Protocol) }
+    c.earn(4)
+    let place = c.place_for(id, asked.priority)
+    c.streams.push(Stream {
+        id
+        own_name: 0
+        head
+        is_chunked: !is_last && asked.length.is_none() && !asked.is_tunnel
+        is_head: asked.is_head
+        is_tunnel: asked.is_tunnel
+        left: if asked.is_tunnel { .None } else { asked.length }
+        has_ended: is_last
+        window: c.first_window
+        place
+    })
+    c.fresh.push(id)
+    .None
+}
+
+/// The smallest is next. Those with the same place take turns, and the others go one after the other, as half a script is of no use.
+priv fn Connection.place_for(mut c: Connection, id: u32, priority: Priority) -> u32 {
+    if priority.is_said { c.is_ordered = true }
+    let shared: u32 = 0xfff_ffff
+    let own = if priority.is_shared || !c.is_ordered || id >= shared { shared } else { id }
+    priority.urgency << 28 | own
+}
+
+priv fn Connection.read_settings(mut c: Connection, payload: [u8]) -> Option<Code> {
+    if payload.len() % 6 != 0 { return .Some(.Size) }
+    let first = c.first_window
+    for i in 0..payload.len() / 6 {
+        let name = payload[i * 6].to_u32() << 8 | payload[i * 6 + 1].to_u32()
+        let value = u32_at(payload, i * 6 + 2).to_u64()
+        match name {
+            1 => { c.encoder.resize(value) }
+            2 | 9 => { if value > 1 { return .Some(.Protocol) } }
+            4 => {
+                if value > MOST_WINDOW.to_u64() { return .Some(.Window) }
+                first = value.to_i64()
+            }
+            5 => { if value < MOST_FRAME || value > 0xff_ffff { return .Some(.Protocol) } }
+            _ => ()
+        }
+    }
+    // Only the last value counts, or one frame could go through all streams thousands of times.
+    let change = first - c.first_window
+    c.first_window = first
+    for stream in mut c.streams {
+        stream.window += change
+        if stream.window > MOST_WINDOW { return .Some(.Window) }
+    }
+    c.frame(SETTINGS, LAST, 0, b"")
+    c.tire()
+}
+
+priv fn Connection.widen(mut c: Connection, id: u32, more: i64) -> Option<Code> {
+    if more == 0 {
+        if id != 0 && c.find(id) is .Some(i) {
+            let has_ended = c.streams[i].has_ended
+            c.give_up(i)
+            return c.refuse(id, has_ended, .Protocol)
+        }
+        return .Some(.Protocol)
+    }
+    if id == 0 {
+        c.window += more
+        if c.window > MOST_WINDOW { return .Some(.Window) }
+        return c.tire()
+    }
+    let .Some(i) = c.find(id) else { return c.check_opened(id) }
+    c.streams[i].window += more
+    if c.streams[i].window > MOST_WINDOW {
+        let has_ended = c.streams[i].has_ended
+        c.give_up(i)
+        return c.refuse(id, has_ended, .Window)
+    }
+    c.tire()
+}
+
+priv fn Connection.find(c: Connection, id: u32) -> Option<u64> {
+    let (from, to) = (0u64, c.streams.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if c.streams[middle].id == id { return .Some(middle) }
+        if c.streams[middle].id < id { from = middle + 1 } else { to = middle }
+    }
+    .None
+}
+
+/// Whether the visitor could not know yet that nobody reads this stream.
+priv fn Connection.is_dropped(c: Connection, id: u32) -> bool {
+    if c.is_last && id > c.last && id % 2 == 1 { return true }
+    for one in c.dropped { if one == id { return true } }
+    false
+}
+
+/// A frame about a stream that is gone has no use, but may have been on the way. One that never was is a mistake.
+priv fn Connection.check_opened(mut c: Connection, id: u32) -> Option<Code> {
+    if (id % 2 == 0 || id > c.last) && !c.is_dropped(id) { return .Some(.Protocol) }
+    c.tire()
+}
+
+/// Takes a frame that is of no use for a request or an answer. A flood of them ends the connection.
+priv fn Connection.tire(mut c: Connection) -> Option<Code> {
+    if c.patience == 0 { return .Some(.Calm) }
+    c.patience -= 1
+    .None
+}
+
+priv fn Connection.earn(mut c: Connection, more: u64) { c.patience = std.num.min(c.patience + more, MOST_PATIENCE) }
+
+/// Every stream that is given up may leave work behind, so there cannot be many more of them than answers.
+priv fn Connection.count_reset(mut c: Connection) -> Option<Code> {
+    if c.resets == 0 { return .Some(.Calm) }
+    c.resets -= 1
+    .None
+}
+
+/// Ends a stream that is not in the list, because of what the visitor did.
+priv fn Connection.refuse(mut c: Connection, id: u32, has_ended: bool, code: Code) -> Option<Code> {
+    c.stop(id, has_ended, code)
+    c.count_reset()
+}
+
+priv fn Connection.stop(mut c: Connection, id: u32, has_ended: bool, code: Code) {
+    c.write_reset(id, code)
+    if has_ended { return }
+    if c.dropped.len() >= 2 * STREAMS {
+        let stay = c.dropped[STREAMS..].to_vec()
+        c.dropped = stay
+    }
+    c.dropped.push(id)
+}
+
+/// Takes a stream away because of the visitor. The server hears of it.
+priv fn Connection.give_up(mut c: Connection, i: u64) {
+    let id = c.streams[i].id
+    let is_new = false
+    let stay: Vec<u32> = []
+    for one in c.fresh { if one == id { is_new = true } else { stay.push(one) } }
+    if is_new { c.fresh = stay } else { c.gone.push(c.streams[i].own_name) }
+    c.remove(i)
+}
+
+/// The room that its body took would be lost for the others.
+priv fn Connection.remove(mut c: Connection, i: u64) {
+    let held = WINDOW - c.streams[i].credit - c.streams[i].free
+    let _ = c.streams.remove(i) ?? return
+    c.give_back(held)
+}
+
+/// The visitor may send so much more on all streams together. It hears of it in large steps.
+priv fn Connection.give_back(mut c: Connection, bytes: i64) {
+    c.free += bytes
+    if c.free >= WINDOW / 2 {
+        c.give_room(0, c.free)
+        c.credit += c.free
+        c.free = 0
+    }
+}
+
+/// The server is done with so much of a body.
+priv fn Connection.was_read(mut c: Connection, i: u64, bytes: i64) {
+    if bytes == 0 { return }
+    c.streams[i].free += bytes
+    if !c.streams[i].has_ended && c.streams[i].free >= WINDOW / 2 {
+        let (id, more) = (c.streams[i].id, c.streams[i].free)
+        c.give_room(id, more)
+        c.streams[i].credit += more
+        c.streams[i].free = 0
+    }
+    c.give_back(bytes)
+}
+
+/// Gives a stream the name that `gone` and `next` call it by.
+pub fn Connection.call_it(mut c: Connection, id: u32, name: u64) { if c.find(id) is .Some(i) { c.streams[i].own_name = name } }
+
+/// So many requests are open.
+pub fn Connection.len(c: Connection) -> u64 { c.streams.len() }
+
+/// Whether something of the request is there that was not read yet, or its end.
+pub fn Connection.can_read(c: Connection, id: u32) -> bool {
+    let .Some(i) = c.find(id) else { return false }
+    !c.streams[i].head.is_empty() || !c.streams[i].body.is_empty() || c.has_news(i)
+}
+
+/// Whether the server has read all of a body and does not know yet that it was all.
+priv fn Connection.has_news(c: Connection, i: u64) -> bool {
+    c.streams[i].has_ended && !c.streams[i].is_told && c.streams[i].body.is_empty() && (c.piece.stream != c.streams[i].id || c.piece.left == 0) && (c.streams[i].is_chunked || c.streams[i].is_tunnel)
+}
+
+/// Whether some of an answer could leave.
+pub fn Connection.can_write(c: Connection, id: u32) -> bool {
+    let .Some(i) = c.find(id) else { return false }
+    c.output.len() < AHEAD && (c.streams[i].at == .Head || c.streams[i].at == .Over || c.window > 0 && c.streams[i].window > 0)
+}
+
+/// Whether the first one is wanted sooner than the second one.
+pub fn Connection.is_sooner(c: Connection, one: u32, other: u32) -> bool {
+    let .Some(a) = c.find(one) else { return false }
+    let .Some(b) = c.find(other) else { return true }
+    if c.streams[a].place != c.streams[b].place { return c.streams[a].place < c.streams[b].place }
+    c.streams[a].turn < c.streams[b].turn
+}
+
+/// It is the turn of this stream to send, or that of nobody if it is 0.
+pub fn Connection.call(mut c: Connection, id: u32) {
+    c.called = id
+    if id == 0 { return }
+    c.turn += 1
+    if c.find(id) is .Some(i) { c.streams[i].turn = c.turn }
+}
+
+/// Adds more of a request to `to`, as HTTP/1.1 writes it. 0 is the end of a tunnel.
+pub fn Connection.read_stream(mut c: Connection, id: u32, mut to: std.bytes.Bytes, most: u64) -> i64 {
+    let .Some(i) = c.find(id) else { return FAILED }
+    let before = to.len()
+    if !c.streams[i].head.is_empty() {
+        let head = std.mem.take(mut c.streams[i].head)
+        to.push_bytes(head.view_of())
+        // A tunnel starts only when the application agrees.
+        if c.streams[i].is_tunnel { return (to.len() - before).to_i64() }
+    }
+    let length = std.num.min(c.streams[i].body.len(), most)
+    if length > 0 {
+        if c.streams[i].is_chunked {
+            to.push_hex(length, 1, .Lower)
+            to.push_str("\r\n")
+        }
+        to.push_bytes(c.streams[i].body.view_of()[0..length])
+        if c.streams[i].is_chunked { to.push_str("\r\n") }
+        if length == c.streams[i].body.len() { c.streams[i].body = std.bytes.Bytes.new() } else { c.streams[i].body.consume(length) }
+        c.was_read(i, length.to_i64())
+    }
+    if c.has_news(i) {
+        if c.streams[i].is_chunked {
+            c.streams[i].is_told = true
+            to.push_str("0\r\n")
+            to.push_bytes(c.streams[i].trailers.view_of())
+            to.push_str("\r\n")
+        } else if to.len() == before {
+            c.streams[i].is_told = true
+            return 0
+        }
+    }
+    if to.len() == before { BLOCKED } else { (to.len() - before).to_i64() }
+}
+
+/// Takes more of an answer, as HTTP/1.1 writes it. Returns how much of it was taken.
+pub fn Connection.write_stream(mut c: Connection, id: u32, a: [u8], b: [u8]) -> i64 {
+    let taken: u64 = 0
+    for part in [a, b] {
+        let at: u64 = 0
+        while at < part.len() {
+            let .Some(i) = c.find(id) else { return FAILED }
+            let step = c.write_part(i, part[at..]) ?? return FAILED
+            if step == 0 { return if taken == 0 { BLOCKED } else { taken.to_i64() } }
+            at += step
+            taken += step
+        }
+    }
+    taken.to_i64()
+}
+
+/// Takes the start of this, and says how much. Nothing if it is no answer.
+priv fn Connection.write_part(mut c: Connection, i: u64, b: [u8]) -> Option<u64> {
+    let id = c.streams[i].id
+    match c.streams[i].at {
+        .Over => .Some(b.len())
+        .Head => {
+            if c.output.len() >= AHEAD { return .Some(0) }
+            c.write_head(i, b)
+        }
+        .Length(left) => {
+            let room = c.room(i, std.num.min(left, b.len()))
+            if room == 0 { return .Some(0) }
+            c.write_data(i, b[0..room], room == left)
+            c.streams[i].at = if room == left { .Over } else { .Length(left - room) }
+            .Some(room)
+        }
+        .Open => {
+            let room = c.room(i, b.len())
+            if room > 0 { c.write_data(i, b[0..room], false) }
+            .Some(room)
+        }
+        .Chunks => {
+            let at: u64 = 0
+            while at < b.len() {
+                if c.streams[i].chunks.has_content() {
+                    let trial = c.streams[i].chunks
+                    let run = trial.next(b, at)
+                    let room = c.room(i, run.to - run.from)
+                    if room == 0 { return .Some(at) }
+                    let end = run.from + room
+                    let _ = c.streams[i].chunks.next(b[0..end], at)
+                    c.write_data(i, b[run.from..end], false)
+                    at = end
+                    continue
+                }
+                if c.output.len() >= 2 * AHEAD { return .Some(at) }
+                let is_after = c.streams[i].chunks.is_after_all()
+                let _ = c.streams[i].chunks.next(b[0..at + 1], at)
+                if is_after { c.streams[i].partial.push_byte(b[at]) }
+                at += 1
+                if c.streams[i].chunks.is_bad() { return .None }
+                if c.streams[i].chunks.is_done() {
+                    c.end_with_trailers(i, id)
+                    return .Some(b.len())
+                }
+            }
+            .Some(at)
+        }
+    }
+}
+
+/// So much of `wanted` may leave now. A long body waits for its turn if somebody may want something sooner.
+priv fn Connection.room(c: Connection, i: u64, wanted: u64) -> u64 {
+    if c.output.len() >= AHEAD { return 0 }
+    if c.is_ordered && wanted > LITTLE && c.streams.len() > 1 && c.called != c.streams[i].id { return 0 }
+    let window = std.num.min(c.window, c.streams[i].window)
+    if window <= 0 { return 0 }
+    std.num.min(std.num.min(wanted, window.to_u64()), AHEAD)
+}
+
+priv fn Connection.write_data(mut c: Connection, i: u64, b: [u8], is_last: bool) {
+    let id = c.streams[i].id
+    let at: u64 = 0
+    while true {
+        let end = std.num.min(at + MOST_FRAME, b.len())
+        push_head(mut c.output, end - at, DATA, if is_last && end == b.len() { LAST } else { 0 }, id)
+        c.output.push_bytes(b[at..end])
+        at = end
+        if at == b.len() { break }
+    }
+    c.window -= b.len().to_i64()
+    c.streams[i].window -= b.len().to_i64()
+    // A visitor that opens its window byte by byte earns nothing by it.
+    c.earn(b.len() / 512 + (if is_last { 2 } else { 0 }))
+}
+
+/// Turns the head of an answer into headers, once all of it is there.
+priv fn Connection.write_head(mut c: Connection, i: u64, b: [u8]) -> Option<u64> {
+    let before = c.streams[i].partial.len()
+    let head = http.Head.new()
+    if before > 0 { c.streams[i].partial.push_bytes(b) }
+    let own = std.mem.take(mut c.streams[i].partial)
+    let all: [u8] = if before > 0 { own.view_of() } else { b }
+    head.read_answer(all, c.streams[i].is_head)
+    if head.state == .Bad { return .None }
+    if head.state == .Partial {
+        c.streams[i].partial.push_bytes(all)
+        return .Some(b.len())
+    }
+    let id = c.streams[i].id
+    let is_tunnel = c.streams[i].is_tunnel && head.status == 101
+    let is_early = head.status < 200 && !is_tunnel
+    let is_empty = !is_early && !is_tunnel && head.body == .Length(0)
+    let from = c.output.len()
+    push_head(mut c.output, 0, HEADERS, 0, id)
+    c.encoder.start(mut c.output)
+    c.encoder.status(if is_tunnel { 200 } else { head.status }, mut c.output)
+    for k in 0..head.fields.len() {
+        let name = head.name(all, k)
+        if is_old(name) || is_tunnel && http.same(name, "sec-websocket-accept") { continue }
+        c.encoder.field(name, head.value(all, k), mut c.output)
+    }
+    c.end_block(from, id, is_empty)
+    if is_tunnel {
+        c.streams[i].at = .Open
+    } else if is_empty {
+        c.earn(2)
+        c.streams[i].at = .Over
+    } else if !is_early {
+        c.streams[i].at = match head.body { .Length(length) => .Length(length), .Chunked => .Chunks, .UntilClose => .Open }
+    }
+    .Some(head.used - before)
+}
+
+/// The headers after the last chunk, or only the end.
+priv fn Connection.end_with_trailers(mut c: Connection, i: u64, id: u32) {
+    c.streams[i].at = .Over
+    let lines = std.mem.take(mut c.streams[i].partial)
+    let text = std.bytes.Bytes.new()
+    text.push_str("HTTP/1.1 200 OK\r\n")
+    text.push_bytes(lines.view_of())
+    let head = http.Head.new()
+    if lines.len() > 2 { head.read_answer(text.view_of(), false) }
+    if head.state != .Whole || head.fields.is_empty() {
+        c.write_data(i, b"", true)
+        return
+    }
+    let from = c.output.len()
+    push_head(mut c.output, 0, HEADERS, 0, id)
+    c.encoder.start(mut c.output)
+    for k in 0..head.fields.len() {
+        if !is_old(head.name(text.view_of(), k)) { c.encoder.field(head.name(text.view_of(), k), head.value(text.view_of(), k), mut c.output) }
+    }
+    c.end_block(from, id, true)
+    c.earn(2)
+}
+
+/// Says how long the headers are that were written behind a frame head at `from`, and splits them if they are too long for one frame.
+priv fn Connection.end_block(mut c: Connection, from: u64, id: u32, is_last: bool) {
+    let length = c.output.len() - from - HEAD
+    let flags: u8 = if is_last { LAST } else { 0 }
+    let start = from + HEAD
+    let rest = std.bytes.Bytes.new()
+    if length > MOST_FRAME {
+        rest.push_bytes(c.output.view_of()[start + MOST_FRAME..])
+        c.output.truncate(start + MOST_FRAME)
+        length = MOST_FRAME
+    } else {
+        flags = flags | WHOLE
+    }
+    let place = c.output.slice_mut(from, start)
+    place[0] = (length >> 16).to_u8()
+    place[1] = (length >> 8 & 0xff).to_u8()
+    place[2] = (length & 0xff).to_u8()
+    place[4] = flags
+    let at: u64 = 0
+    while at < rest.len() {
+        let end = std.num.min(at + MOST_FRAME, rest.len())
+        c.frame(MORE, if end == rest.len() { WHOLE } else { 0 }, id, rest.view_of()[at..end])
+        at = end
+    }
+}
+
+/// The server says nothing more on this stream, though a body without a length may be over by that.
+pub fn Connection.end_stream(mut c: Connection, id: u32) {
+    let .Some(i) = c.find(id) else { return }
+    if c.streams[i].at != .Open { return }
+    c.write_data(i, b"", true)
+    c.streams[i].at = .Over
+}
+
+/// The server is done with a stream. What is missing of its answer never comes.
+pub fn Connection.close_stream(mut c: Connection, id: u32) {
+    let .Some(i) = c.find(id) else { return }
+    let has_ended = c.streams[i].has_ended
+    let is_over = c.streams[i].at == .Over
+    c.remove(i)
+    if is_over { c.resets = std.num.min(c.resets + 1, RESETS) }
+    if !is_over { c.stop(id, has_ended, .Internal) } else if !has_ended { c.stop(id, false, .Fine) }
+}
+
+/// Asks the visitor to open no more streams. Those that are open or on their way go on.
+pub fn Connection.leave(mut c: Connection) {
+    if c.is_asked_to_leave || c.failure.is_some() { return }
+    c.is_asked_to_leave = true
+    c.write_leave(0x7fff_ffff, .Fine)
+    c.frame(PING, 0, 0, LEAVING)
+}
+
+/// Nothing more will come.
+pub fn Connection.is_finished(c: Connection) -> bool { c.streams.is_empty() && (c.is_leaving || c.is_last || c.failure.is_some()) }

@@ -45,6 +45,10 @@ pub fn Chunks.new() -> Chunks { Chunks {} }
 
 pub fn Chunks.is_done(chunks: Chunks) -> bool { chunks.at == .Done }
 pub fn Chunks.is_bad(chunks: Chunks) -> bool { chunks.at == .Bad }
+/// Whether the next byte belongs to the content.
+pub fn Chunks.has_content(chunks: Chunks) -> bool { chunks.at == .Content }
+/// Whether the last chunk is over, and only headers and the end follow it.
+pub fn Chunks.is_after_all(chunks: Chunks) -> bool { chunks.at == .Line || chunks.at == .Trailer || chunks.at == .TrailerEnd || chunks.at == .LastEnd }
 
 /// Reads on from `from` to the end of the next part of the content. The part is empty if there is none in these bytes, or if the body is
 /// over or breaks the rules.

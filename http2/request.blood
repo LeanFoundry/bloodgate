@@ -1,0 +1,199 @@
+/// Requests of HTTP/2, written as HTTP/1.1 says them, so that one server answers both.
+// Translated from jetgate (Apache-2.0).
+namespace http2
+
+/// How soon a visitor wants an answer (RFC 9218).
+@derive(Copy, Eq, Show)
+struct Priority {
+    /// From 0, for what is needed first, to 7.
+    urgency: u32 = 3
+    /// A part of the answer already helps, so it may take turns with others of its kind.
+    is_shared: bool = false
+    /// The visitor has said something about it.
+    is_said: bool = false
+}
+
+/// Takes over what a value says. The rest stays, also where the value is wrong.
+fn Priority.read(mut priority: Priority, value: [u8]) {
+    priority.is_said = true
+    let at: u64 = 0
+    while http.next_word(value, mut at, value.len()) is .Some((from, to)) {
+        // What follows a semicolon has no meaning yet.
+        let (start, end) = http.trimmed(value, from, std.bytes.find_byte(value, from, to, ';'))
+        let word = value[start..end]
+        if word.len() == 3 && word[0] == 'u' && word[1] == '=' && word[2] >= '0' && word[2] <= '7' {
+            priority.urgency = (word[2] - '0').to_u32()
+        } else if word.eq(b"i") || word.eq(b"i=?1") {
+            priority.is_shared = true
+        } else if word.eq(b"i=?0") {
+            priority.is_shared = false
+        }
+    }
+}
+
+/// What a request says about itself.
+@derive(Copy)
+struct Asked {
+    length: Option<u64> = .None
+    is_head: bool = false
+    /// It asks for a tunnel, as WebSocket does (RFC 8441).
+    is_tunnel: bool = false
+    priority: Priority = Priority {}
+}
+
+/// Whether a header only makes sense between two neighbours that speak HTTP/1.1.
+fn is_old(name: [u8]) -> bool {
+    http.same(name, "connection") || http.same(name, "upgrade") || http.same(name, "keep-alive") || http.same(name, "proxy-connection") || http.same(name, "transfer-encoding")
+}
+
+/// Whether the name may be one: a token without large letters.
+priv fn is_good_name(name: [u8]) -> bool {
+    for c in name { if !http.is_token(c) || c >= 'A' && c <= 'Z' { return false } }
+    !name.is_empty()
+}
+
+/// Whether the value may be one: no control character, and no space around it.
+priv fn is_good_value(value: [u8]) -> bool {
+    for c in value { if http.is_control(c) { return false } }
+    let n = value.len()
+    n == 0 || value[0] != ' ' && value[0] != '\t' && value[n - 1] != ' ' && value[n - 1] != '\t'
+}
+
+/// Whether it has only visible characters, so that it can stand in the first line of a request.
+priv fn is_visible(value: [u8]) -> bool {
+    for c in value { if c <= ' ' || c >= 0x7f { return false } }
+    !value.is_empty()
+}
+
+/// Writes a request the old way. `number` makes the key of a tunnel. Nothing if the request breaks the rules. What passes can go to an
+/// application: no part of it can be taken for the end of a line.
+fn written_down(fields: Fields, has_ended: bool, number: u64, mut out: std.bytes.Bytes) -> Option<Asked> {
+    let asked = Asked {}
+    let (method, scheme, authority, path, protocol, host) = (fields.len(), fields.len(), fields.len(), fields.len(), fields.len(), fields.len())
+    let none = fields.len()
+    let (is_regular, cookies) = (false, 0u64)
+    for i in 0..fields.len() {
+        let (name, value) = (fields.name(i), fields.value(i))
+        if !name.is_empty() && name[0] == ':' {
+            if is_regular || !is_visible(value) { return .None }
+            let is_twice = if name.eq(b":method") {
+                let was = method
+                method = i
+                was != none
+            } else if name.eq(b":scheme") {
+                let was = scheme
+                scheme = i
+                was != none
+            } else if name.eq(b":authority") {
+                let was = authority
+                authority = i
+                was != none
+            } else if name.eq(b":path") {
+                let was = path
+                path = i
+                was != none
+            } else if name.eq(b":protocol") {
+                let was = protocol
+                protocol = i
+                was != none
+            } else {
+                true
+            }
+            if is_twice { return .None }
+            continue
+        }
+        is_regular = true
+        if !is_good_name(name) || !is_good_value(value) || is_old(name) { return .None }
+        if name.eq(b"te") && !value.eq(b"trailers") { return .None }
+        if name.eq(b"host") {
+            if host != none { return .None }
+            host = i
+        } else if name.eq(b"content-length") {
+            if asked.length.is_some() { return .None }
+            asked.length = .Some(http.number(value) ?? return .None)
+        } else if name.eq(b"priority") {
+            asked.priority.read(value)
+        } else if name.eq(b"cookie") {
+            cookies += 1
+        }
+    }
+    if method == none || authority == none && host == none { return .None }
+    if authority != none && host != none && !http.same_bytes(fields.value(authority), fields.value(host)) { return .None }
+    if has_ended && (asked.length ?? 0) > 0 { return .None }
+    let word = fields.value(method)
+    for c in word { if !http.is_token(c) { return .None } }
+    asked.is_head = word.eq(b"HEAD")
+    let is_connect = word.eq(b"CONNECT")
+    if is_connect && protocol == none {
+        if scheme != none || path != none || authority == none { return .None }
+    } else {
+        if scheme == none || path == none || !is_connect && protocol != none { return .None }
+        let target = fields.value(path)
+        // `*` stands for the whole server, and there is nothing else to ask about that.
+        if target[0] != '/' && (!target.eq(b"*") || !word.eq(b"OPTIONS")) { return .None }
+        if std.bytes.find_byte_opt(target, '#').is_some() { return .None }
+        asked.is_tunnel = is_connect
+    }
+    if asked.is_tunnel { out.push_str("GET") } else { out.push_bytes(word) }
+    out.push_byte(' ')
+    out.push_bytes(if path == none { fields.value(authority) } else { fields.value(path) })
+    out.push_str(" HTTP/1.1\r\nhost: ")
+    out.push_bytes(fields.value(if authority != none { authority } else { host }))
+    out.push_str("\r\n")
+    if asked.is_tunnel {
+        let protocol_name = fields.value(protocol)
+        for c in protocol_name { if !http.is_token(c) { return .None } }
+        out.push_str("connection: upgrade\r\nupgrade: ")
+        out.push_bytes(protocol_name)
+        if protocol_name.eq(b"websocket") {
+            // The application wants one, and the answer to it is not passed on.
+            out.push_str("\r\nsec-websocket-key: ")
+            let rest = number
+            for _ in 0..21 {
+                out.push_byte('A' + (rest & 15).to_u8())
+                rest = rest >> 4
+            }
+            out.push_str("A==")
+        }
+        out.push_str("\r\n")
+    } else {
+        // Every stream has one request.
+        out.push_str("connection: close\r\n")
+        if !has_ended && asked.length.is_none() { out.push_str("transfer-encoding: chunked\r\n") }
+    }
+    for i in 0..fields.len() {
+        let name = fields.name(i)
+        if name[0] == ':' || i == host || name.eq(b"te") || cookies > 1 && name.eq(b"cookie") || asked.is_tunnel && (name.eq(b"content-length") || name.eq(b"sec-websocket-key")) { continue }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(fields.value(i))
+        out.push_str("\r\n")
+    }
+    if cookies > 1 {
+        // Browsers send every cookie on its own, because that is shorter here. Applications expect one line.
+        let is_first = true
+        for i in 0..fields.len() {
+            if !fields.name(i).eq(b"cookie") { continue }
+            out.push_str(if is_first { "cookie: " } else { "; " })
+            out.push_bytes(fields.value(i))
+            is_first = false
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    .Some(asked)
+}
+
+/// Adds the headers after a body as lines. False if they break the rules.
+fn write_trailers(fields: Fields, mut out: std.bytes.Bytes) -> bool {
+    for i in 0..fields.len() {
+        let (name, value) = (fields.name(i), fields.value(i))
+        // An application that takes them for the first ones would see another request.
+        if !is_good_name(name) || !is_good_value(value) || is_old(name) || name.eq(b"content-length") || name.eq(b"host") { return false }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(value)
+        out.push_str("\r\n")
+    }
+    true
+}

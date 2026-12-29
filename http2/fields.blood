@@ -1,0 +1,398 @@
+/// Compressed headers, as HTTP/2 writes them (RFC 7541). Both sides remember the last ones, so that one that comes again takes one byte.
+// Translated from jetgate (Apache-2.0).
+namespace http2
+
+/// The size of the table that the protocol starts with. We stay with it in both directions, so nobody has to be told.
+priv const MOST: u64 = 4096
+/// What an entry counts besides its text.
+priv const OVERHEAD: u64 = 32
+
+/// RFC 7541, appendix A. The first one has the number 1.
+priv const KNOWN: [(str, str); 61] = [
+    (":authority", ""),
+    (":method", "GET"),
+    (":method", "POST"),
+    (":path", "/"),
+    (":path", "/index.html"),
+    (":scheme", "http"),
+    (":scheme", "https"),
+    (":status", "200"),
+    (":status", "204"),
+    (":status", "206"),
+    (":status", "304"),
+    (":status", "400"),
+    (":status", "404"),
+    (":status", "500"),
+    ("accept-charset", ""),
+    ("accept-encoding", "gzip, deflate"),
+    ("accept-language", ""),
+    ("accept-ranges", ""),
+    ("accept", ""),
+    ("access-control-allow-origin", ""),
+    ("age", ""),
+    ("allow", ""),
+    ("authorization", ""),
+    ("cache-control", ""),
+    ("content-disposition", ""),
+    ("content-encoding", ""),
+    ("content-language", ""),
+    ("content-length", ""),
+    ("content-location", ""),
+    ("content-range", ""),
+    ("content-type", ""),
+    ("cookie", ""),
+    ("date", ""),
+    ("etag", ""),
+    ("expect", ""),
+    ("expires", ""),
+    ("from", ""),
+    ("host", ""),
+    ("if-match", ""),
+    ("if-modified-since", ""),
+    ("if-none-match", ""),
+    ("if-range", ""),
+    ("if-unmodified-since", ""),
+    ("last-modified", ""),
+    ("link", ""),
+    ("location", ""),
+    ("max-forwards", ""),
+    ("proxy-authenticate", ""),
+    ("proxy-authorization", ""),
+    ("range", ""),
+    ("referer", ""),
+    ("refresh", ""),
+    ("retry-after", ""),
+    ("server", ""),
+    ("set-cookie", ""),
+    ("strict-transport-security", ""),
+    ("transfer-encoding", ""),
+    ("user-agent", ""),
+    ("vary", ""),
+    ("via", ""),
+    ("www-authenticate", ""),
+]
+
+/// Headers in one piece of memory, in the order in which they came.
+pub struct Fields {
+    /// Names and values, one after the other.
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each name and each value ends.
+    pub ends: Vec<(u32, u32)> = []
+}
+
+pub fn Fields.clear(mut fields: Fields) {
+    fields.text.clear()
+    fields.ends.clear()
+}
+
+pub fn Fields.len(fields: Fields) -> u64 { fields.ends.len() }
+
+priv fn Fields.start(fields: Fields, i: u64) -> u64 { if i == 0 { 0 } else { fields.ends[i - 1].1.to_u64() } }
+
+pub fn Fields.name(fields: Fields, i: u64) -> [u8] { fields.text.view_of()[fields.start(i)..fields.ends[i].0.to_u64()] }
+
+pub fn Fields.value(fields: Fields, i: u64) -> [u8] { fields.text.view_of()[fields.ends[i].0.to_u64()..fields.ends[i].1.to_u64()] }
+
+/// Where an entry lies in the text of its table.
+@derive(Copy)
+priv struct Entry {
+    start: u32
+    name: u32
+    value: u32
+}
+
+/// Headers that came before.
+struct Table {
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The oldest first. Those before `first` are gone.
+    entries: Vec<Entry> = []
+    first: u64 = 0
+    size: u64 = 0
+    most: u64 = MOST
+}
+
+priv fn Table.count(table: Table) -> u64 { table.entries.len() - table.first }
+
+priv fn Table.shrink(mut table: Table, size: u64) {
+    while table.size > size && table.first < table.entries.len() {
+        let old = table.entries[table.first]
+        table.size -= (old.name + old.value).to_u64() + OVERHEAD
+        table.first += 1
+    }
+    if table.first == table.entries.len() {
+        table.entries.clear()
+        table.text.clear()
+        table.first = 0
+    }
+}
+
+priv fn Table.resize(mut table: Table, most: u64) {
+    table.most = most
+    table.shrink(most)
+}
+
+/// One that is larger than the table empties it, and that is no mistake.
+priv fn Table.add(mut table: Table, name: [u8], value: [u8]) {
+    let length = name.len() + value.len() + OVERHEAD
+    table.shrink(table.most.saturating_sub(length))
+    if length > table.most { return }
+    // At least as much is gone as stays, so moving the rest is paid for by what came since the last time.
+    if table.first >= 64 || table.text.len() > 3 * MOST {
+        let gone = table.entries[table.first].start
+        table.text.consume(gone.to_u64())
+        let stay: Vec<Entry> = []
+        for i in table.first..table.entries.len() {
+            let entry = table.entries[i]
+            entry.start -= gone
+            stay.push(entry)
+        }
+        table.entries = stay
+        table.first = 0
+    }
+    table.entries.push(Entry { start: table.text.len().to_u32(), name: name.len().to_u32(), value: value.len().to_u32() })
+    table.text.push_bytes(name)
+    table.text.push_bytes(value)
+    table.size += length
+}
+
+/// The entry that `age` others came after.
+priv fn Table.entry(table: Table, age: u64) -> Option<Entry> {
+    if age >= table.count() { .None } else { .Some(table.entries[table.entries.len() - 1 - age]) }
+}
+
+priv fn Table.name(table: Table, entry: Entry) -> [u8] {
+    let from = entry.start.to_u64()
+    table.text.view_of()[from..from + entry.name.to_u64()]
+}
+
+priv fn Table.value(table: Table, entry: Entry) -> [u8] {
+    let from = (entry.start + entry.name).to_u64()
+    table.text.view_of()[from..from + entry.value.to_u64()]
+}
+
+/// Adds a number whose first part has `prefix` bits. `high` has the bits above them.
+fn write_number(number: u64, prefix: u64, high: u8, mut to: std.bytes.Bytes) {
+    let most = (1u64 << prefix) - 1
+    if number < most {
+        to.push_byte(high | number.to_u8())
+        return
+    }
+    to.push_byte(high | most.to_u8())
+    let rest = number - most
+    while rest >= 0x80 {
+        to.push_byte((rest & 0x7f | 0x80).to_u8())
+        rest = rest >> 7
+    }
+    to.push_byte(rest.to_u8())
+}
+
+/// Reads a number at `at`, and moves behind it. Nothing if it does not end here or is too large.
+fn read_number(b: [u8], mut at: u64, prefix: u64) -> Option<u64> {
+    if at >= b.len() { return .None }
+    let most = (1u64 << prefix) - 1
+    let number = b[at].to_u64() & most
+    at += 1
+    if number < most { return .Some(number) }
+    let shift: u64 = 0
+    while at < b.len() && shift <= 28 {
+        let c = b[at].to_u64()
+        at += 1
+        number += (c & 0x7f) << shift
+        if c < 0x80 { return .Some(number) }
+        shift += 7
+    }
+    .None
+}
+
+/// What came of a block of headers.
+@derive(Copy, Eq, Show)
+pub enum Read {
+    Good,
+    /// It is good, but there is more of it than allowed, so nothing of it was kept.
+    TooMuch,
+    /// Nobody can read the next ones either.
+    Bad,
+}
+
+/// Reads the headers of the other side.
+pub struct Decoder { priv table: Table = Table {} }
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+/// Reads a whole block. What is over the limit is read as well, because later blocks build on it.
+pub fn Decoder.read(mut decoder: Decoder, b: [u8], limit: u64, mut fields: Fields) -> Read {
+    fields.clear()
+    let at: u64 = 0
+    let size: u64 = 0
+    let is_start = true
+    // One byte can stand for 4 KB. Whoever means well does not get this far.
+    let far = 8 * std.num.max(limit, MOST)
+    while at < b.len() {
+        let first = b[at]
+        if first & 0xe0 == 0x20 {
+            let most = read_number(b, mut at, 5) ?? MOST + 1
+            if !is_start || most > MOST { return .Bad }
+            decoder.table.resize(most)
+            continue
+        }
+        is_start = false
+        let from = fields.text.len()
+        let middle: u64 = 0
+        if first >= 0x80 {
+            let number = read_number(b, mut at, 7) ?? 0
+            if !decoder.repeat(number, true, mut fields.text, mut middle) { return .Bad }
+        } else {
+            let is_kept = first >= 0x40
+            let number = read_number(b, mut at, if is_kept { 6 } else { 4 }) ?? return .Bad
+            if number == 0 {
+                if !read_text(b, mut at, mut fields.text) { return .Bad }
+                middle = fields.text.len()
+            } else if !decoder.repeat(number, false, mut fields.text, mut middle) {
+                return .Bad
+            }
+            if !read_text(b, mut at, mut fields.text) { return .Bad }
+            if is_kept { decoder.table.add(fields.text.view_of()[from..middle], fields.text.view_of()[middle..]) }
+        }
+        size += fields.text.len() - from + OVERHEAD
+        if size > far { return .Bad }
+        if size > limit { fields.text.truncate(from) } else { fields.ends.push((middle.to_u32(), fields.text.len().to_u32())) }
+    }
+    if size > limit { .TooMuch } else { .Good }
+}
+
+/// Adds the entry with this number, or only its name. Both tables count as one.
+priv fn Decoder.repeat(decoder: Decoder, number: u64, has_value: bool, mut to: std.bytes.Bytes, mut middle: u64) -> bool {
+    if number == 0 { return false }
+    if number <= KNOWN.len() {
+        to.push_str(KNOWN[number - 1].0)
+        middle = to.len()
+        if has_value { to.push_str(KNOWN[number - 1].1) }
+        return true
+    }
+    let .Some(entry) = decoder.table.entry(number - KNOWN.len() - 1) else { return false }
+    to.push_bytes(decoder.table.name(entry))
+    middle = to.len()
+    if has_value { to.push_bytes(decoder.table.value(entry)) }
+    true
+}
+
+priv fn read_text(b: [u8], mut at: u64, mut to: std.bytes.Bytes) -> bool {
+    if at >= b.len() { return false }
+    let is_packed = b[at] >= 0x80
+    let length = read_number(b, mut at, 7) ?? return false
+    if length > b.len() - at { return false }
+    let text = b[at..at + length]
+    at += length
+    if is_packed { return unpack(text, mut to) }
+    to.push_bytes(text)
+    true
+}
+
+/// Writes our headers.
+pub struct Encoder {
+    priv table: Table = Table {}
+    /// The smallest and the last size of the table that the other side has asked for, and was not told about yet.
+    priv resized: Option<(u64, u64)> = .None
+}
+
+pub fn Encoder.new() -> Encoder { Encoder {} }
+
+/// The other side says how large our table may be. It is never more than the 4 KB of the start.
+pub fn Encoder.resize(mut encoder: Encoder, wanted: u64) {
+    let most = std.num.min(wanted, MOST)
+    if most == encoder.table.most && encoder.resized.is_none() { return }
+    let least = if encoder.resized is .Some(old) { std.num.min(old.0, most) } else { most }
+    encoder.resized = .Some((least, most))
+    encoder.table.resize(most)
+}
+
+/// Comes before the first header of a block.
+pub fn Encoder.start(mut encoder: Encoder, mut to: std.bytes.Bytes) {
+    if encoder.resized is .Some(sizes) {
+        if sizes.0 < sizes.1 { write_number(sizes.0, 5, 0x20, mut to) }
+        write_number(sizes.1, 5, 0x20, mut to)
+    }
+    encoder.resized = .None
+}
+
+pub fn Encoder.status(mut encoder: Encoder, status: u16, mut to: std.bytes.Bytes) {
+    let place: u8 = match status { 200 => 8, 204 => 9, 206 => 10, 304 => 11, 400 => 12, 404 => 13, 500 => 14, _ => 0 }
+    if place > 0 {
+        to.push_byte(0x80 | place)
+        return
+    }
+    encoder.field(b":status", std.bytes.of_str("$status"), mut to)
+}
+
+/// Whether both are the same, and the second one has only small letters.
+priv fn is_name(name: [u8], known: [u8]) -> bool {
+    if name.len() != known.len() { return false }
+    for i in 0..name.len() { if http.small(name[i]) != known[i] { return false } }
+    true
+}
+
+/// The number of the first entry of `KNOWN` with this name, or 0.
+priv fn known_name(name: [u8]) -> u64 {
+    for i in 0..KNOWN.len() {
+        let one = std.bytes.of_str(KNOWN[i].0)
+        if one.len() == name.len() && one[0] == http.small(name[0]) && is_name(name, one) { return i + 1 }
+    }
+    0
+}
+
+/// Writes one header. The name may have large letters.
+pub fn Encoder.field(mut encoder: Encoder, name: [u8], value: [u8], mut to: std.bytes.Bytes) {
+    let number: u64 = 0
+    for age in 0..encoder.table.count() {
+        let entry = encoder.table.entries[encoder.table.entries.len() - 1 - age]
+        if entry.name.to_u64() != name.len() || !is_name(name, encoder.table.name(entry)) { continue }
+        if encoder.table.value(entry).eq(value) {
+            write_number(age + KNOWN.len() + 1, 7, 0x80, mut to)
+            return
+        }
+        if number == 0 { number = age + KNOWN.len() + 1 }
+    }
+    let known = known_name(name)
+    if known > 0 { number = known }
+    let is_secret = http.same(name, "set-cookie") || http.same(name, "cookie") || http.same(name, "authorization") || http.same(name, "proxy-authorization")
+    if is_secret {
+        // Nobody can guess it from the size of a block then.
+        write_number(number, 4, 0x10, mut to)
+    } else if is_unique(name) || name.len() + value.len() + OVERHEAD > encoder.table.most / 4 * 3 {
+        write_number(number, 4, 0, mut to)
+    } else {
+        write_number(number, 6, 0x40, mut to)
+        let small = std.bytes.Bytes.with_capacity(name.len())
+        for c in name { small.push_byte(http.small(c)) }
+        encoder.table.add(small.view_of(), value)
+    }
+    if number == 0 {
+        let small = std.bytes.Bytes.with_capacity(name.len())
+        for c in name { small.push_byte(http.small(c)) }
+        write_text(small.view_of(), mut to)
+    }
+    write_text(value, mut to)
+}
+
+/// These hardly ever come twice, and would push out others.
+priv fn is_unique(name: [u8]) -> bool {
+    match name.len() {
+        3 => http.same(name, "age"),
+        4 => http.same(name, "etag"),
+        8 => http.same(name, "location"),
+        13 => http.same(name, "content-range") || http.same(name, "last-modified"),
+        14 => http.same(name, "content-length"),
+        _ => false,
+    }
+}
+
+priv fn write_text(text: [u8], mut to: std.bytes.Bytes) {
+    let short = packed_length(text)
+    if short < text.len() {
+        write_number(short, 7, 0x80, mut to)
+        pack(text, mut to)
+    } else {
+        write_number(text.len(), 7, 0, mut to)
+        to.push_bytes(text)
+    }
+}

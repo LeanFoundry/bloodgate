@@ -1,0 +1,5 @@
+/// HTTP/2 as bytes: compressed headers, frames, streams and windows. It opens nothing.
+Package {
+    name: "http2"
+    deps: [Dep { name: "http" }]
+}
