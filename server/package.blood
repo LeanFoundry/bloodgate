@@ -9,5 +9,6 @@ Package {
         Dep { name: "passwords" }
         Dep { name: "regex", source: .Blood }
         Dep { name: "sys", allow_ffi: true }
+        Dep { name: "tls", allow_ffi: true }
     ]
 }

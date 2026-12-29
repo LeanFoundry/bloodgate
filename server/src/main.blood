@@ -4,7 +4,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     let folder: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
     let args = std.os.args()
     if served(args, folder ?? "/") is .Some(path) {
-        provide { sys.Linux } { return keep(path) }
+        provide { sys.Linux, tls.Engine } { return keep(path) }
     }
     let answered = Answered {}
     provide { sys.Linux } { answered = answer(args, folder ?? "/") }

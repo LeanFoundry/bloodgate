@@ -57,7 +57,7 @@ test "what this server cannot do yet is named" {
             return
         }
         let all = std.text.join(missing(model), "; ")
-        assert all == "dns; replace, in \"/c/*\"; HTTPS to an application, in \"/d/* app https://127.0.0.1:1\""
+        assert all == "dns; replace, in \"/c/*\""
     }
 }
 
@@ -108,7 +108,7 @@ priv fn expect(is_so: bool, what: str) needs { sys.Linux } fails { Wrong } {
 priv const LAST_ONE: str = "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n"
 
 test "a server answers, takes over a new configuration, replaces a worker that falls, and ends" {
-    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-keeper"
         std.sys.Fs.make_dir_all(place)?
         defer { std.sys.Fs.remove_tree(place) ?? () }

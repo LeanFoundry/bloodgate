@@ -45,7 +45,7 @@ priv fn at_once(door: str, times: u64, request: str) -> str needs { std.sys.Unix
 }
 
 test "limits hold for all workers together" {
-    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-limits"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all(place)?

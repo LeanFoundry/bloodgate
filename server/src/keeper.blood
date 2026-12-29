@@ -126,7 +126,7 @@ priv fn usual_workers() -> u64 needs { std.sys.Fs } {
 priv fn machine() -> str needs { std.sys.Fs } { std.text.trim(std.sys.Fs.read_text("/proc/sys/kernel/hostname") ?? "") }
 
 /// Starts a worker at a place. In the new process this comes back only when the worker has nothing left to do.
-priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { std.os.Errno } {
     let own: i32 = -1
     let other: i32 = -1
     let _ = sys.Linux.line(mut own, mut other)?
@@ -167,7 +167,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     let _ = sys.Linux.leave(code)
 }
 
-priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+priv fn Keeper.start_at(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     if (try k.start(place)) is .Err(e) {
         announce("the system has no room for a worker: ${e.message()}. It is tried again in a second")
         k.empty.push((place, steady() + SHORT))
@@ -201,7 +201,7 @@ priv fn Keeper.about(k: Keeper) -> str {
 fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } else { "$number $more" } }
 
 /// Takes over the configuration as it is now. If something is wrong with it, all stays as it was.
-priv fn Keeper.change(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { Unfit } {
+priv fn Keeper.change(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
     let model = read_configuration(k.path)?
     if (model.workers ?? k.workers) != k.workers { announce("What stands behind \"workers\" counts from the next start on.") }
     let logs = open_logs(model)?
@@ -210,10 +210,12 @@ priv fn Keeper.change(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.
         fail Unfit { why }
     } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.secure()?
     setup.count_by(k.counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
+    if k.setup is .Some(old) { old.forget_sides() }
     k.setup = .Some(move setup)
     let before = std.mem.replace(mut k.doors, move doors)
     // Those from before let nobody in any more once there are others, and end with their last answers.
@@ -256,7 +258,7 @@ priv fn Keeper.remove_number(mut k: Keeper) needs { std.sys.Fs, sys.Linux } {
 }
 
 /// Lets nobody in any more. Answers that have begun may still take this long.
-priv fn Keeper.end(mut k: Keeper, limit: Option<u64>, is_soon: bool, because: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, sys.Linux } {
+priv fn Keeper.end(mut k: Keeper, limit: Option<u64>, is_soon: bool, because: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } {
     let now = steady()
     let due: Option<u64> = if limit is .Some(limit) { .Some(now + limit) } else { .None }
     // Whoever says it twice does not want to wait.
@@ -299,7 +301,7 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
 }
 
 /// Runs a server with this configuration. Returns what the program leaves behind.
-fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     let k = begin_keeper(path) catch { Unfit { why } => {
         announce(why)
         return 1
@@ -322,7 +324,7 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
     0
 }
 
-priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux } fails { Unfit } {
+priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
     let folder = folder_for(path)
     let _ = sys.Linux.enter(std.bytes.of_str(folder).view_of()) catch { std.os.Errno { code } => {
         fail Unfit { why: "the folder $folder cannot be entered: ${said_by_system(code)}" }
@@ -344,6 +346,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
     if rights is .Some(own) { for line in own.complain(model) { announce(line) } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.secure()?
     let counting = std.crypto.SipKey.random() catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.count_by(counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
@@ -351,7 +354,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
 }
 
 /// Waits for signals until the server has ended.
-priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.sys.IoError } {
+priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, k.signals, std.sys.Token { raw: 0 }, std.sys.Interest.empty().with(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
@@ -384,7 +387,7 @@ priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs
     }
 }
 
-priv fn Keeper.obey(mut k: Keeper, signal: i32) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } {
+priv fn Keeper.obey(mut k: Keeper, signal: i32) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
     match signal {
         sys.HUP => {
             if k.is_ending {

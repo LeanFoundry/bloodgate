@@ -1,0 +1,171 @@
+/// The server between visitors and an application that wants TLS, which the test plays.
+namespace bloodgate
+
+priv fn wait_a_little() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+
+/// Reads a request from an encrypted connection. Nothing if the other side has ended it.
+priv fn heard_from(line: i32, mut room: Vec<u8>) -> str needs { tls.Engine, std.sys.Clock } {
+    let all = std.bytes.Bytes.new()
+    for _ in 0..5000 {
+        let n = tls.Engine.read(line, mut room)
+        if n > 0 {
+            all.push_bytes(room.view_of()[0..n.to_u64()])
+            let text = std.text.from_utf8_lossy(all.view_of().to_vec())
+            if is_all(text) { return text }
+        } else if n != tls.BLOCKED { return "" } else { wait_a_little() }
+    }
+    ""
+}
+
+/// Answers on one connection: how many requests it has had, and what came with this one. It says goodbye only if it is asked for that.
+priv fn answer_with_tls(side: i32, socket: i32) needs { tls.Engine, std.sys.Clock } {
+    let line = tls.Engine.open(side, socket, b"", b"")
+    let shaken = tls.Engine.shake(line)
+    while shaken == tls.WANTS_READ || shaken == tls.WANTS_WRITE {
+        wait_a_little()
+        shaken = tls.Engine.shake(line)
+    }
+    let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
+    let count: u64 = 0
+    while shaken == tls.DONE {
+        let request = heard_from(line, mut room)
+        if request == "" { break }
+        count += 1
+        let path = request.split(" ")[1].clone()
+        let size = request.len() - (request.find("\r\n\r\n") ?? 0) - 4
+        let body = "$count ${tls.Engine.is_resumed(line)} $size"
+        if path == "/large" { body = "0123456789".repeat(300_000) }
+        let answer = if path.starts_with("/open") { "HTTP/1.1 200 OK\r\n\r\nto the end" } else { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+        let at: u64 = 0
+        while at < answer.len() {
+            let n = tls.Engine.write(line, std.bytes.of_str(answer)[at..], b"")
+            if n > 0 { at += n.to_u64() } else if n == tls.BLOCKED { wait_a_little() } else { break }
+        }
+        if path == "/open" || path == "/last" { let _ = tls.Engine.end(line) }
+        if path.starts_with("/open") || path == "/last" { return }
+    }
+}
+
+/// Plays the application with one of the certificates in `tls/tests`, each connection in a process of its own.
+priv fn play_with_tls(path: str, certificate: str) needs { sys.Linux, tls.Engine, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let side = tls.Engine.side(1, tls.ANY, b"", std.sys.Fs.read("tls/tests/$certificate.pem") ?? [], std.sys.Fs.read("tls/tests/$certificate.key") ?? [])
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    while (try std.sys.Unix.accept(door)) is .Ok(connection) {
+        let socket = std.os.into_raw(move connection)
+        if (sys.Linux.fork() ?? -1) == 0 {
+            answer_with_tls(side, socket)
+            let _ = sys.Linux.leave(0)
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(socket))
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+test "an application gets HTTPS, and only the right one" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let root = std.sys.Fs.read_link("/proc/self/cwd")?
+        let place = "$root/local/server-test-secure"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        let trusted = "app-certificate $root/tls/tests/ca.pem as site.test"
+        let lines = "$trusted\n app https://good\n"
+        lines = "$lines /twice* {\n app-certificate $root/tls/tests/ca.pem as 127.0.0.1\n app https://good\n }\n"
+        lines = "$lines /any/* {\n app-certificate any\n app https://old\n }\n"
+        lines = "$lines /old/* app https://old\n /other/* {\n app-certificate $root/tls/tests/ca.pem as other.test\n app https://good\n }\n"
+        lines = "$lines /self/* app https://self\n /plain/* {\n timeout connect 300ms\n app https://plain\n }\n /both/* app https://both\n /bare/* app http://good\n"
+        let groups = ""
+        for name in ["site", "old", "self"] { groups = "${groups}group ${if name == "site" { "good" } else { name }} { unix:$place/$name; keep 4 60s }\n" }
+        groups = "${groups}group plain { unix:$place/plain }\ngroup both { unix:$place/old; unix:$place/site }\n"
+        std.sys.write_text("$place/a.conf", "workers 1\n${groups}http://a.test {\n listen unix:$door\n $lines}\n")?
+        let started: [i32; 5] = [0; 5]
+        defer { for at in 0u64..5 { if started[at] > 0 { let _ = sys.Linux.kill(started[at], sys.KILL) ?? 0 } } }
+        for (at, name) in [(0u64, "site"), (1, "old"), (2, "self"), (3, "plain")] {
+            let app = sys.Linux.fork()?
+            if app == 0 {
+                if name == "plain" { play("$place/plain") } else { play_with_tls("$place/$name", name) }
+                let _ = sys.Linux.leave(1)
+            }
+            started[at] = app
+        }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        started[4] = keeper
+        let get: fn(str) -> str = { path => "${asks("GET $path")}\r\n" }
+
+        let first = body_of(comes(door, get("/x"), "200 OK"))
+        expect(first == "1 0 0", "the first: $first")?
+        expect(body_of(talk(door, get("/x"))) == "2 0 0", "the same connection")?
+        // It belongs to the name that was checked. Another name gets another one, without the session of the first.
+        expect(body_of(talk(door, get("/twice"))) == "1 0 0", "another name")?
+        expect(body_of(talk(door, get("/twice"))) == "2 0 0", "another name once more")?
+        expect(body_of(talk(door, get("/last"))) == "3 0 0", "the last on a connection")?
+        let again = body_of(talk(door, get("/x")))
+        expect(again == "1 1 0", "a new connection goes on with the session: $again")?
+
+        expect(body_of(talk(door, get("/large"))).len() == 3_000_000, "a large answer")?
+        // This one waits in a file.
+        let upload = "0123456789".repeat(100_000)
+        let sent = body_of(talk(door, "${asks("POST /x")}Content-Length: ${upload.len()}\r\n\r\n$upload"))
+        expect(sent.ends_with(" 1000000"), "a large request: $sent")?
+        let open = talk(door, get("/open"))
+        expect(open.contains("to the end") && open.ends_with("0\r\n\r\n"), "until the end: $open")?
+        // Somebody in between could have cut it off.
+        let cut = talk(door, get("/open-cut"))
+        expect(cut.contains("to the end") && !cut.ends_with("0\r\n\r\n"), "an end that nobody has said: $cut")?
+
+        expect(body_of(talk(door, get("/any/x"))) == "1 0 0", "any certificate")?
+        // The last one waits for the end of what is no request to it.
+        for (path, status) in [("/old/x", "502"), ("/other/x", "502"), ("/self/x", "502"), ("/plain/x", "504")] {
+            let got = talk(door, get(path))
+            expect(got.starts_with("HTTP/1.1 $status "), "$path: $got")?
+        }
+        expect(talk(door, get("/bare/x")).starts_with("HTTP/1.1 502 "), "no TLS for somebody who wants it")?
+        for _ in 0..4 {
+            let got = talk(door, get("/both/x"))
+            expect(got.starts_with("HTTP/1.1 200 "), "the good one of two: $got")?
+        }
+        // Whoever is wrong has learned nothing of a request: a connection to it can only be the first.
+        expect(body_of(talk(door, get("/any/x"))) == "2 0 0", "the first one is still there")?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        for _ in 0..20 {
+            let got = body_of(talk(door, get("/x")))
+            expect(got.contains(" "), "after another configuration: $got")?
+            wait_a_moment()
+        }
+    }
+}
+
+test "what is wrong with an encrypted connection is said" {
+    assert insecure(1, "a").contains("does not speak TLS")
+    assert insecure(4, "a.test").contains("not for a.test")
+    assert insecure(8 | 48 << 8, "a").ends_with("alert unknown_ca")
+    assert insecure(7 | 26 << 8, "a").contains("error 26")
+    assert host_in("a.test:8443") == "a.test" && host_in("a.test") == "a.test" && host_in("[::1]:443") == "::1" && host_in("[::1]") == "::1" && host_in("unix:/a:b") == "localhost"
+    assert has_port("a:1") && !has_port("a") && !has_port("[::1]") && has_port("[::1]:1")
+}
+
+test "the files for encrypted connections are read at the start" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, sys.Linux, tls.Engine } {
+        let own = "/proc/self/cwd/tls/tests"
+        for (lines, why) in [
+            ("app-certificate $own/ca.pem", ""),
+            ("app-certificate $own/none.pem", "none.pem cannot be read"),
+            ("app-certificate $own/site.key", "site.key: there is no certificate of an authority in it"),
+            ("app-certificate any\n app-client-certificate $own/site.pem $own/site.key", ""),
+            ("app-certificate any\n app-client-certificate $own/site.key $own/site.key", "site.key: the certificate cannot be read"),
+            ("app-certificate any\n app-client-certificate $own/site.pem $own/self.key", "self.key: the key belongs to another certificate"),
+        ] {
+            let checked = config.check_text("a.conf", "http://a.test {\n $lines\n app https://b.test\n}\n", config.Options {})
+            let .Some(model) = checked.config.clone() else { fail Wrong { why: checked.report("a.conf", false) } }
+            let setup = Setup.new(move model, "here")?
+            let said = ""
+            if (try setup.secure()) is .Err(refused) { said = refused.why.clone() }
+            if (said == "") != (why == "") || !said.contains(why) { fail Wrong { why: "$lines: $said" } }
+        }
+    }
+}

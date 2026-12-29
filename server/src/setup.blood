@@ -17,6 +17,8 @@ struct Setup {
     shows_hidden: Vec<bool>
     /// What turns the keys of each counter into numbers.
     counting: Vec<std.crypto.SipKey> = []
+    /// For each of the settings the side of [[tls.Engine]] that asks its application, or -1.
+    sides: Vec<i32> = []
 }
 
 /// A header line whose value is known only when the answer is.

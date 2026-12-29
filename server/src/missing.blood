@@ -7,7 +7,6 @@ priv fn add(mut all: Vec<str>, what: str, title: str) {
 }
 
 priv fn miss_of(app: config.App, mut all: Vec<str>, title: str) {
-    if app.tls { add(mut all, "HTTPS to an application", title) }
     if app.is_grpc { add(mut all, "gRPC", title) }
 }
 

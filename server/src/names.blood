@@ -41,7 +41,7 @@ priv fn find_all(names: Vec<Named>, line: i32) needs { sys.Linux } {
 }
 
 /// Starts to look up all names if it is time for that.
-fn Worker.look_up(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+fn Worker.look_up(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
     if w.ups_of.names.is_empty() || w.lookup.line >= 0 { return }
     if !w.ups_of.is_new && w.now.steady < w.lookup.since + LOOKED_UP {
         if w.lookup.since + LOOKED_UP < w.soonest { w.soonest = w.lookup.since + LOOKED_UP }
@@ -73,7 +73,7 @@ fn reap() needs { sys.Linux } {
 }
 
 /// Hears what has been found, and goes on with the requests that wait for it.
-fn Worker.hear_names(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.hear_names(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     while w.lookup.line >= 0 {
         s.rx.clear()
         let came = receive(w.lookup.line, mut s.rx, CHUNK)

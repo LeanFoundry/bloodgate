@@ -138,6 +138,31 @@ fn split_address(address: [u8]) -> Option<(str, [u8])> from { address } {
     .Some((std.bytes.to_str(address[from..end]) ?? "", address[end..]))
 }
 
+/// Whether an address says at which port.
+fn has_port(address: str) -> bool {
+    let .Ok(colon) = (try address.rfind(":")) else { return false }
+    !address.ends_with("]") && colon + 1 < address.len()
+}
+
+/// The name of the machine in an address that may have a port.
+fn host_in(address: str) -> str {
+    if address.starts_with("unix:") { return "localhost" }
+    let end = address.len()
+    if has_port(address) { end = address.rfind(":") ?? end }
+    let host = address[0..end].clone()
+    std.text.trim_matches(host, "[]").clone()
+}
+
+/// The name that a group is asked for with TLS: its own, or that of the only address.
+fn name_of(group: config.Group) -> str {
+    if group.is_named || group.members.is_empty() { return group.name.clone() }
+    match group.members[0].address {
+        .Ip(ip, _) => "$ip"
+        .Name(name, _) => name.clone()
+        .Unix(_) => "localhost"
+    }
+}
+
 /// The party of one for an address from [[split_address]].
 fn Upstream.other(mut all: Upstream, address: str) -> Option<u64> {
     if all.others.lookup(address) is .Some(known) { return .Some(known) }

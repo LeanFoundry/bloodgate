@@ -167,6 +167,8 @@ struct Worker {
     /// The files have been looked through at this time.
     tidied: u64 = 0
     is_leaving: bool = false
+    /// Room for what comes encrypted and goes out so, once there is something.
+    plain: Vec<u8> = []
     /// Memory for a request whose answer takes longer.
     spare: Option<Box<Visit>> = .None
 }
@@ -227,7 +229,7 @@ priv fn note_first(setup: Setup, mut logs: Vec<Log>, mut place: [Visit], now: Mo
 priv fn swap_first(mut place: [Visit], mut visit: Visit) { std.mem.swap(mut place[0], mut visit) }
 
 /// Ends a connection at once. What was still to be sent of an answer is missed.
-fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if w.clients[i].fd < 0 { return }
     let missed = w.clients[i].waits()
     w.abandon(i, missed)
@@ -244,7 +246,7 @@ fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
 }
 
 /// Sends as much of an answer as may leave now. What follows happens when all of it has left.
-fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let turn: u64 = 0
     while true {
         let held = w.clients[i].tx.len() - w.clients[i].gone
@@ -320,7 +322,7 @@ priv fn Worker.pause(mut w: Worker, i: u64) needs { std.sys.Poll } {
 }
 
 /// An answer has left. The connection waits for its next request, or ends.
-fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
         note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
@@ -363,7 +365,7 @@ fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.P
 }
 
 /// The connection waits for its next request, which may be here already.
-priv fn Worker.rest(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.rest(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     w.clients[i].phase = .Idle
     if !w.clients[i].rx.is_empty() {
         let time = w.clients[i].limits.head.to_u64()
@@ -419,7 +421,7 @@ priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8]
 }
 
 /// Answers every whole request in `s.rx`, one after the other, until one takes longer.
-priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     s.out.clear()
     let at: u64 = 0
     // Whether the request in `s.visit` still has to be written down.
@@ -568,7 +570,7 @@ fn Worker.skip_body(mut w: Worker, i: u64, head: http.Head, here: [u8]) -> u64 {
 }
 
 /// Sends the answers in `s.out`, and keeps what the socket does not take.
-fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let time = w.clients[i].limits.send.to_u64()
     w.limit(i, time)
     let took: u64 = 0
@@ -613,7 +615,7 @@ priv fn Worker.fill_up(mut w: Worker, i: u64, filed: u64, mut out: std.bytes.Byt
 }
 
 /// Reads what a visitor has sent.
-priv fn Worker.take_in(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.take_in(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let before = w.clients[i].rx.len()
     s.rx.clear()
     if before > 0 {
@@ -640,7 +642,7 @@ priv fn Worker.take_in(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Ne
 }
 
 /// Reads and forgets what a visitor still sends.
-priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     s.rx.clear()
     let came = receive(w.clients[i].fd, mut s.rx, CHUNK)
     if came == BLOCKED { return }
@@ -656,7 +658,7 @@ priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net,
     w.rest(i)
 }
 
-priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if i >= w.clients.len() { return }
     let j = w.clients[i].job
     if j != NONE {
@@ -681,7 +683,7 @@ priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s:
 }
 
 /// Lets in those who wait at a door.
-priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if door >= w.ears.len() { return }
     let listener = w.ears[door].listener
     for _ in 0..64 {
@@ -718,7 +720,7 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
 }
 
 /// Does something about everybody who has taken too long, and finds out who is next.
-priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     w.soonest = 0xffff_ffff_ffff_ffff
     for i in 0..w.clients.len() {
         if w.clients[i].phase == .Free { continue }
@@ -742,7 +744,7 @@ priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, s
 }
 
 /// Nobody else comes in, and whoever has an answer leaves.
-priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if w.is_leaving { return }
     w.is_leaving = true
     for ear in w.ears {
@@ -757,7 +759,7 @@ priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Pol
 }
 
 /// Does what the keeper says. False if it is time to end.
-priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     while true {
         let word: u64 = 0
         let with: i32 = -1
@@ -786,7 +788,7 @@ priv fn Worker.write_logs(mut w: Worker) needs { sys.Linux } {
 }
 
 /// Answers visitors until the keeper says that it is enough.
-fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux } fails { std.sys.IoError } {
+fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { std.sys.IoError } {
     let ups_of = Upstream.new(setup.config)
     let w = Worker { setup, ups_of, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
     // All workers of a configuration begin with the same keys, and would count the same numbers for requests out of them.

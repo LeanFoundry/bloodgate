@@ -1,0 +1,73 @@
+/// What encrypted connections to applications need, made once for all workers.
+namespace bloodgate
+
+/// Where the authorities of most systems are.
+priv const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"
+
+/// How the certificate of an application is checked, and what is shown to it.
+priv struct Way {
+    check: config.AppCheck
+    identity: Option<(str, str)>
+    side: i32
+}
+
+fn Setup.side_of(setup: Setup, area: u64) -> i32 { setup.sides[setup.config.areas[area].settings] }
+
+/// Reads all files that connections with HTTPS need. Blocks that say the same share the result.
+fn Setup.secure(mut setup: Setup) needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+    let sides: Vec<i32> = Vec.filled(setup.config.settings.len(), -1)
+    let ways: Vec<Way> = []
+    for number in 0..setup.config.areas.len() {
+        if !setup.asks_with_tls(number) { continue }
+        let at = setup.config.areas[number].settings
+        if sides[at] >= 0 { continue }
+        let settings: view config.Settings = setup.config.settings[at]
+        for way in ways { if way.check == settings.app_certificate && way.identity == settings.app_identity { sides[at] = way.side } }
+        if sides[at] >= 0 { continue }
+        let side = side_for(settings) catch { Unfit { why } => {
+            for way in ways { let _ = tls.Engine.forget(way.side) }
+            fail Unfit { why }
+        } }
+        sides[at] = side
+        ways.push(Way { check: settings.app_certificate.clone(), identity: settings.app_identity.clone(), side })
+    }
+    setup.sides = sides
+}
+
+/// Nobody makes new connections with these. Those that are open go on.
+fn Setup.forget_sides(setup: Setup) needs { tls.Engine } { for side in setup.sides { let _ = tls.Engine.forget(side) } }
+
+priv fn Setup.asks_with_tls(setup: Setup, area: u64) -> bool {
+    for is_other in [false, true] { if setup.app_of(area, is_other) is .Some(app) && app.tls { return true } }
+    false
+}
+
+priv fn side_for(settings: config.Settings) -> i32 needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+    let place = ""
+    let checks = tls.CHECKED
+    match settings.app_certificate {
+        .No => { checks = tls.ANY }
+        .ByKnown => { place = std.os.env("SSL_CERT_FILE") ?? AUTHORITIES }
+        .ByFile(path) => {
+            place = path.clone()
+            checks = tls.CHECKED_STRICTLY
+        }
+    }
+    let authorities: Vec<u8> = []
+    if place != "" { authorities = file_for(place, if settings.app_certificate is .ByKnown { ". It has the authorities that this system knows. Install the package ca-certificates, or write: app-certificate FILE" } else { "" })? }
+    let chain: Vec<u8> = []
+    let key: Vec<u8> = []
+    if settings.app_identity is .Some(files) {
+        chain = file_for(files.0, "")?
+        key = file_for(files.1, "")?
+    }
+    let side = tls.Engine.side(0, checks, authorities, chain, key)
+    if side >= 0 { return side }
+    // The first troubles are those of the authorities.
+    let name = if side >= -3 { place } else if settings.app_identity is .Some(files) { if side == -4 { files.0.clone() } else { files.1.clone() } } else { place }
+    fail Unfit { why: "$name: ${tls.trouble_of(side)}" }
+}
+
+priv fn file_for(path: str, hint: str) -> Vec<u8> needs { std.sys.Fs } fails { Unfit } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => { fail Unfit { why: "$path cannot be read: ${kind.message()}$hint" } } }
+}

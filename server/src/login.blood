@@ -245,7 +245,7 @@ priv fn Worker.is_wanted(w: Worker, sum: Sum) -> bool {
 }
 
 /// Starts as many checks as there may be at a time.
-fn Worker.check_passwords(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+fn Worker.check_passwords(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
     while !w.desk.books.waiting.is_empty() {
         let place: u64 = 0
         while place < w.checks.len() && w.checks[place].line >= 0 { place += 1 }
@@ -278,7 +278,7 @@ fn Worker.check_passwords(mut w: Worker) needs { std.sys.Net, std.sys.Poll, sys.
 }
 
 /// Hears what a check has found, and goes on with the requests that wait for it.
-fn Worker.hear_check(mut w: Worker, place: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.hear_check(mut w: Worker, place: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if place >= w.checks.len() || w.checks[place].line < 0 { return }
     s.rx.clear()
     let came = receive(w.checks[place].line, mut s.rx, 1)
@@ -300,7 +300,7 @@ fn Worker.hear_check(mut w: Worker, place: u64, mut s: Scratch) needs { std.sys.
 }
 
 /// Goes on with a request whose password was right, or for which this is the status.
-fn Worker.has_checked(mut w: Worker, j: u64, status: u16, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux } {
+fn Worker.has_checked(mut w: Worker, j: u64, status: u16, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let number = w.setup.config.areas[w.jobs[j].visit.area].settings
     w.jobs[j].visit.now = w.now
     if status > 0 { w.jobs[j].visit.login = .Some((number, status)) }
