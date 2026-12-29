@@ -54,6 +54,8 @@ struct Keeper {
     /// Where commands come in, or -1, and those that wait until the server has ended.
     office: i32 = -1
     callers: Vec<i32> = []
+    /// All sites and applications that were ever counted. Each is known by its place here.
+    names: Vec<str> = []
     /// Applications that get no requests because somebody has said so.
     paused: Vec<Resting> = []
     /// When the server has started, and when it has read its configuration.
@@ -75,6 +77,9 @@ fn announce(line: str) needs { sys.Linux } { write_all(2, std.bytes.of_str("$lin
 fn Keeper.say(k: Keeper, level: Level, line: str) needs { std.sys.Clock, sys.Linux } {
     report(if k.setup is .Some(setup) { setup.config.messages_json } else { false }, level, line)
 }
+
+/// The time in seconds since 1970.
+priv fn seconds() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000_000, 0).to_u64() }
 
 fn steady() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
@@ -113,7 +118,7 @@ priv fn open_logs(model: config.Config) -> Vec<Log> needs { sys.Linux } fails { 
     all
 }
 
-priv fn number_in(text: str) -> Option<u64> { try std.num.parse_u64(text) }
+fn number_in(text: str) -> Option<u64> { try std.num.parse_u64(text) }
 
 /// How many processors a process may run on, from a line like `Cpus_allowed_list: 0-3,8`.
 fn processors(status: str) -> u64 {
@@ -167,12 +172,14 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     } }
     if process > 0 {
         let _ = sys.Linux.close(other)
+        if sys.Linux.cell(OF_KEEPER, PARTS) <= seat.to_u64() { let _ = sys.Linux.set_cell(OF_KEEPER, PARTS, seat.to_u64() + 1) }
         k.mates.push(Mate { process, line: own, place: .Some(place), since: steady(), seat, round: k.round })
         return
     }
     let code: i32 = 1
     let _ = sys.Linux.deaf() ?? 0
     let _ = sys.Linux.sit(seat)
+    let _ = sys.Linux.set_cell(seat, PROCESS, sys.Linux.process().to_u64())
     // Otherwise another worker would not hear when the keeper is gone.
     let _ = sys.Linux.close(own)
     let _ = sys.Linux.close(k.signals)
@@ -262,6 +269,7 @@ fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } 
 /// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was.
 priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
     let (model, sources) = read_configuration(k.path)?
+    let open = open_numbers(model, sources)
     let said = if (model.workers ?? k.workers) != k.workers { "What stands behind \"workers\" counts from the next start on.\n" } else { "" }
     let logs = open_logs(model)?
     let doors = open_doors(model, k.doors, k.workers) catch { Shut { why } => {
@@ -276,6 +284,8 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
     setup.know_visitors(mut k.visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     said.push(k.keep_paused(setup.config))
+    setup.number(mut k.names)
+    let _ = sys.Linux.set_cell(OF_KEEPER, READ_AT, seconds())
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
@@ -308,6 +318,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     for door in k.doors { if !has_door(before, door.wanted) { said = "${said}listening on ${door.name}\n" } }
     for name in closed { said = "${said}no longer listening on $name\n" }
     k.write_number() ?? ()
+    for line in open { k.say(.Warning, line) }
     std.text.trim_end(said)
 }
 
@@ -386,9 +397,10 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
             let place = k.mates[i].place
             let since = k.mates[i].since
             let _ = sys.Linux.vacate(k.mates[i].seat)
-            let _ = sys.Linux.set_cell(k.mates[i].seat, OPEN, 0)
+            forget_part(k.mates[i].seat)
             let _ = k.mates.swap_remove(i) ?? break
             if status != 0 {
+                let _ = sys.Linux.add(FAULTS, 1)
                 let how = if status & 0x7f != 0 { "signal ${status & 0x7f}" } else { "status ${status >> 8}" }
                 k.say(.Error, "a worker has ended by a fault ($how)${if k.is_ending || place.is_none() { "" } else { ", and another one takes its place" }}")
             }
@@ -447,6 +459,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     if workers == 0 { workers = 1 }
     let logs = open_logs(model)?
     let doors = open_doors(model, [], workers) catch { Shut { why } => { fail Unfit { why } } }
+    for line in open_numbers(model, sources) { report(model.messages_json, .Warning, line) }
     if rights is .Some(own) { for line in own.complain(model) { report(model.messages_json, .Warning, line) } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.secure()?
@@ -463,7 +476,10 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     } }
     let passage: (i32, i32) = (-1, -1)
     let _ = sys.Linux.line(mut passage.0, mut passage.1) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, passage, counting, office, visitors, began: steady(), read: steady() }
+    let names: Vec<str> = []
+    setup.number(mut names)
+    for (cell, number) in [(STARTED, seconds()), (READ_AT, seconds()), (WORKERS, workers), (PROCESS, sys.Linux.process().to_u64())] { let _ = sys.Linux.set_cell(OF_KEEPER, cell, number) }
+    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, passage, counting, office, visitors, names, began: steady(), read: steady() }
     k.remember_paused()
     k
 }
@@ -549,6 +565,7 @@ priv fn Keeper.take_over(mut k: Keeper) -> (bool, str) needs { std.sys.Net, std.
         .Err(refused) => (false, "${refused.why}\nThe server goes on as before.")
     }
     k.is_refused = !done.0
+    let _ = sys.Linux.set_cell(OF_KEEPER, IS_REFUSED, if done.0 { 0 } else { 1 })
     k.say(if done.0 { .Info } else { .Error }, done.1)
     let _ = std.mem.trim_heap()
     done

@@ -23,12 +23,14 @@ fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.
     if wanted == tls.DONE {
         w.clients[i].came.is_tls = true
         w.clients[i].came.is_resumed = tls.Engine.is_resumed(line) != 0
+        count_greeting(line, w.clients[i].came.is_resumed)
         w.has_greeted(i, mut s)
     } else if wanted == tls.WANTS_READ {
         w.watch(i, R)
     } else if wanted == tls.WANTS_WRITE {
         w.watch(i, W)
     } else {
+        let _ = sys.Linux.add(NOT_GREETED, 1)
         // It has got an alert. If bytes that nobody has read were left here, the system would take that back.
         let _ = tls.Engine.close(line)
         w.clients[i].line = -1

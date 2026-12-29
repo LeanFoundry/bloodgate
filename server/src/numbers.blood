@@ -1,0 +1,577 @@
+// Translated from jetgate (Apache-2.0).
+/// The numbers of the server, as Prometheus reads them. Each worker counts in its own part of [[sys.Linux.cells]], and only if `metrics`
+/// stands somewhere. They are added up when somebody asks.
+namespace bloodgate
+
+/// These cells every worker has, beside those for the state of the server.
+const NOT_GREETED: u32 = 4
+/// TLS 1.2 and 1.3, and each of them again for visitors who were known.
+const GREETED: u32 = 5
+/// Which process has this part.
+const PROCESS: u32 = 9
+
+/// These are in the part of the keeper: times in seconds since 1970, whether the last configuration was refused, how many workers there
+/// should be, how many parts were ever used, and how many workers have ended by a fault.
+const STARTED: u32 = 10
+const READ_AT: u32 = 11
+const IS_REFUSED: u32 = 12
+const WORKERS: u32 = 13
+const PARTS: u32 = 14
+const FAULTS: u32 = 15
+const OF_KEEPER: i32 = sys.SEATS - 1
+
+/// Something counts for the first of these times that it was not slower than, in billionths of a second and in seconds.
+priv const TIMES: [u64; 18] = [
+    100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 25_000_000, 50_000_000, 100_000_000, 250_000_000,
+    500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000, 30_000_000_000, 60_000_000_000,
+]
+priv const TIMES_WRITTEN: [str; 19] = [
+    "0.0001", "0.00025", "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10",
+    "30", "60", "+Inf",
+]
+
+/// Where the numbers of a site are in its cells. The times are their sum, and behind it how many there are of each.
+priv const ONGOING: u32 = 0
+priv const RECEIVED: u32 = 1
+priv const SENT: u32 = 2
+priv const SITE_TIMES: u32 = 3
+priv const SITE_CELLS: u32 = 23
+/// The same for an application. The first cell of both says how it is now, and not what was.
+priv const IDLE: u32 = 0
+priv const FAILURES: u32 = 1
+priv const MEMBER_TIMES: u32 = 7
+priv const MEMBER_CELLS: u32 = 27
+
+/// Why there is no good answer from an application.
+@derive(Copy, Eq)
+enum Reason {
+    Unreachable,
+    Timeout,
+    Closed,
+    Invalid,
+    /// It has answered with a status for which another one is asked.
+    Status,
+    /// The answer has broken off.
+    Cut,
+    /// It cannot help it.
+    NotItsFault,
+}
+
+priv const REASONS: [str; 6] = ["unreachable", "timeout", "closed", "invalid", "status", "cut"]
+
+priv fn Reason.place(reason: Reason) -> Option<u32> {
+    match reason {
+        .Unreachable => .Some(0)
+        .Timeout => .Some(1)
+        .Closed => .Some(2)
+        .Invalid => .Some(3)
+        .Status => .Some(4)
+        .Cut => .Some(5)
+        .NotItsFault => .None
+    }
+}
+
+priv const PROTOCOLS: [str; 4] = ["unknown", "HTTP/1.0", "HTTP/1.1", "HTTP/2"]
+
+/// What stands for the applications whose address comes from requests, because visitors could make up any number of them.
+priv const OTHERS: str = "others"
+
+/// Gives numbers to all sites and applications, if somebody wants to read what is counted about them. A name keeps its number while the
+/// server runs.
+fn Setup.number(mut setup: Setup, mut names: Vec<str>) {
+    setup.of_sites.clear()
+    setup.of_members.clear()
+    setup.counts = shows_numbers(setup)
+    if !setup.counts { return }
+    for site in setup.config.sites { setup.of_sites.push(number_for(mut names, "s\n${title_of(site)}")) }
+    for group in setup.config.groups {
+        let own: Vec<u64> = []
+        for member in group.members { own.push(number_for(mut names, "a\n${group.name}\n${member.address.written()}")) }
+        setup.of_members.push(own)
+    }
+    setup.of_others = number_for(mut names, "a\n$OTHERS\n$OTHERS")
+}
+
+priv fn number_for(mut names: Vec<str>, name: str) -> u64 {
+    for at in 0..names.len() { if names[at] == name { return at + 1 } }
+    names.push(name.clone())
+    names.len()
+}
+
+fn title_of(site: config.Site) -> str { if site.names.is_empty() { "_" } else { site.names[0].clone() } }
+
+priv fn shows_numbers(setup: Setup) -> bool {
+    for area in 0..setup.config.areas.len() { if setup.shows_them(area) { return true } }
+    false
+}
+
+priv fn Setup.shows_them(setup: Setup, area: u64) -> bool {
+    setup.answer_of(area, false) is .Metrics(_) || setup.answer_of(area, true) is .Metrics(_)
+}
+
+/// Where a worker counts. It asks for each place only once.
+struct Tally { cells: Map<u64, u32> = Map.new() }
+
+/// The first cell for a number. The part is 0 for what every site or application has, and says otherwise which answers are meant.
+priv fn Tally.at(mut tally: Tally, number: u64, part: u64, count: u32) -> u32 needs { sys.Linux } {
+    let key = number << 32 | part
+    if tally.cells.lookup(key) is .Some(cell) { return cell }
+    let cell = sys.Linux.cells(key, count)
+    // Without room, nobody looks for it again.
+    tally.cells.insert(key, cell)
+    cell
+}
+
+priv fn add_to(first: u32, place: u32, more: u64) needs { sys.Linux } { if first > 0 { let _ = sys.Linux.add(first + place, more.to_i64()) } }
+
+priv fn add_time(first: u32, time: u64) needs { sys.Linux } {
+    let step: u32 = 0
+    while step < 18 && TIMES[step.to_u64()] < time { step += 1 }
+    add_to(first, 0, time)
+    add_to(first, 1 + step, 1)
+}
+
+/// A request has come. It counts once.
+fn Tally.begin(mut tally: Tally, setup: Setup, mut visit: Visit) needs { sys.Linux } {
+    if !setup.counts || visit.tick > 0 { return }
+    visit.tick = sys.Linux.clock()
+    add_to(tally.at(setup.of_sites[visit.site], 0, SITE_CELLS), ONGOING, 1)
+}
+
+/// Its answer has left, or nobody waits for it any more.
+fn Tally.end(mut tally: Tally, setup: Setup, mut visit: Visit) needs { sys.Linux } {
+    if visit.tick == 0 { return }
+    let number = setup.of_sites[visit.site]
+    let site = tally.at(number, 0, SITE_CELLS)
+    if site > 0 { let _ = sys.Linux.add(site + ONGOING, -1) }
+    let protocol: u64 = if !visit.is_read() { 0 } else if visit.came.is_http2 { 3 } else if visit.head.is_http11 { 2 } else { 1 }
+    add_to(tally.at(number, (protocol + 1) << 16 | visit.status.to_u64(), 1), 0, 1)
+    add_to(site, RECEIVED, visit.bytes.len() + visit.body)
+    add_to(site, SENT, visit.sent)
+    if !visit.is_endless { add_time(if site > 0 { site + SITE_TIMES } else { 0 }, sys.Linux.clock() - visit.tick) }
+    visit.tick = 0
+}
+
+priv fn Setup.of_member(setup: Setup, party: u64, member: u64) -> u64 { if party < setup.of_members.len() { setup.of_members[party][member] } else { setup.of_others } }
+
+/// The head of an application's answer is here, for a request that went there at this time.
+fn Tally.answered(mut tally: Tally, setup: Setup, party: u64, member: u64, status: u16, since: u64) needs { sys.Linux } {
+    if !setup.counts { return }
+    let number = setup.of_member(party, member)
+    add_to(tally.at(number, status.to_u64(), 1), 0, 1)
+    let own = tally.at(number, 0, MEMBER_CELLS)
+    if own > 0 { add_time(own + MEMBER_TIMES, sys.Linux.clock().saturating_sub(since)) }
+}
+
+fn Tally.failed(mut tally: Tally, setup: Setup, party: u64, member: u64, reason: Reason) needs { sys.Linux } {
+    if !setup.counts { return }
+    if reason.place() is .Some(place) { add_to(tally.at(setup.of_member(party, member), 0, MEMBER_CELLS), FAILURES + place, 1) }
+}
+
+/// Writes down how many connections wait for a request.
+fn Worker.count_idle(mut w: Worker) needs { sys.Linux } {
+    for party in 0..w.setup.of_members.len() {
+        for member in 0..w.setup.of_members[party].len() {
+            let own = w.tally.at(w.setup.of_members[party][member], 0, MEMBER_CELLS)
+            if own > 0 { let _ = sys.Linux.set_cell(sys.Linux.seat(), own + IDLE, w.ups_of.parties[party].members[member].idle.len()) }
+        }
+    }
+}
+
+/// A visitor with TLS has come in.
+fn count_greeting(line: i32, is_resumed: bool) needs { sys.Linux, tls.Engine } {
+    let room: [u8; 16] = [0; 16]
+    let length = tls.Engine.fact(line, tls.VERSION, mut room)
+    let is_new = length > 0 && room[length.to_u64() - 1] == '3'
+    let _ = sys.Linux.add(GREETED + (if is_new { 1 } else { 0 }) + (if is_resumed { 2 } else { 0 }), 1)
+}
+
+/// Clears what a worker that is gone was busy with.
+fn forget_part(seat: i32) needs { sys.Linux } {
+    for cell in [OPEN, PROCESS] { let _ = sys.Linux.set_cell(seat, cell, 0) }
+    let at = sys.NAMED
+    let end = sys.Linux.cell(seat, 1).to_u32()
+    while at < end {
+        if sys.Linux.cell(seat, at) & 0xffff_ffff == 0 { let _ = sys.Linux.set_cell(seat, at + 2, 0) }
+        at += 2 + sys.Linux.cell(seat, at + 1).to_u32()
+    }
+}
+
+/// What all workers have counted.
+priv struct Total {
+    parts: i32
+    /// Where the cells for each number are in `blocks`.
+    named: Map<u64, u64> = Map.new()
+    blocks: Vec<Vec<u64>> = []
+}
+
+priv fn Total.new() -> Total needs { sys.Linux } {
+    let sum = Total { parts: sys.Linux.cell(OF_KEEPER, PARTS).to_i32() }
+    for seat in 0..sum.parts {
+        let at = sys.NAMED
+        let end = sys.Linux.cell(seat, 1).to_u32()
+        while at < end {
+            let count = sys.Linux.cell(seat, at + 1).to_u32()
+            let key = sys.Linux.cell(seat, at)
+            let place = sum.named.lookup(key) ?? sum.blocks.len()
+            if place == sum.blocks.len() {
+                sum.named.insert(key, place)
+                sum.blocks.push(Vec.filled(count.to_u64(), 0u64))
+            }
+            for number in 0..count { sum.blocks[place][number.to_u64()] += sys.Linux.cell(seat, at + 2 + number) }
+            at += 2 + count
+        }
+    }
+    sum
+}
+
+/// A cell that every worker has.
+priv fn Total.of_all(sum: Total, cell: u32) -> u64 needs { sys.Linux } {
+    let all: u64 = 0
+    for seat in 0..sum.parts { all += sys.Linux.cell(seat, cell) }
+    all
+}
+
+priv fn Total.block(sum: Total, number: u64, cells: u32) -> Vec<u64> {
+    if sum.named.lookup(number << 32) is .Some(place) { sum.blocks[place].clone() } else { Vec.filled(cells.to_u64(), 0u64) }
+}
+
+/// The other numbers that belong to one: which answers, and how many. The smallest comes first.
+priv fn Total.answers(sum: Total, number: u64) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for (key, place) in sum.named.entries() { if key >> 32 == number && key & 0xffff_ffff != 0 { all.push((key & 0xffff_ffff, sum.blocks[place][0])) } }
+    all.sort_by({ one, other => one.0.cmp(other.0) })
+    all
+}
+
+/// A site in the numbers, or an application with the labels that tell which one it is.
+priv struct Labeled {
+    labels: str
+    number: u64
+    /// Which member it is, or nobody that the configuration knows.
+    health: Option<Health> = .None
+    is_down: bool = false
+}
+
+/// The text while it is written.
+priv struct Page {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    name: str = ""
+    kind: str = ""
+    help: str = ""
+    is_begun: bool = false
+}
+
+priv fn Page.about(mut page: Page, name: str, kind: str, help: str) {
+    page.name = name.clone()
+    page.kind = kind.clone()
+    page.help = help.clone()
+    page.is_begun = false
+}
+
+/// A line of what the page is about now. The first one brings along what that is.
+priv fn Page.line(mut page: Page, end: str, labels: str, number: str) {
+    if !page.is_begun { page.out.push_str("# HELP ${page.name} ${page.help}\n# TYPE ${page.name} ${page.kind}\n") }
+    page.is_begun = true
+    page.out.push_str("${page.name}$end")
+    if labels != "" { page.out.push_str("{$labels}") }
+    page.out.push_str(" $number\n")
+}
+
+priv fn Page.one(mut page: Page, name: str, kind: str, help: str, number: u64) {
+    page.about(name, kind, help)
+    page.line("", "", "$number")
+}
+
+/// The cells behind the first of these are how many took how long, and the first is all their time.
+priv fn Page.times(mut page: Page, labels: str, cells: [u64]) {
+    let count: u64 = 0
+    for step in 0..19 { count += cells[1 + step] }
+    if count == 0 { return }
+    let until: u64 = 0
+    for step in 0..19 {
+        until += cells[1 + step]
+        page.line("_bucket", "$labels,le=\"${TIMES_WRITTEN[step]}\"", "$until")
+    }
+    page.line("_sum", labels, as_seconds(cells[0]))
+    page.line("_count", labels, "$count")
+}
+
+/// Billionths of a second as seconds.
+fn as_seconds(time: u64) -> str {
+    let rest = "${1_000_000_000 + time % 1_000_000_000}"
+    "${time / 1_000_000_000}.${rest[1..rest.len()]}"
+}
+
+/// A label with its value.
+fn label(name: str, value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$name=\"")
+    for c in std.bytes.of_str(value).view_of() {
+        if c == '\n' {
+            out.push_str("\\n")
+            continue
+        }
+        if c == '\\' || c == '"' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+priv fn sites_of(setup: Setup) -> Vec<Labeled> {
+    let all: Vec<Labeled> = []
+    for at in 0..setup.config.sites.len() {
+        let number = setup.of_sites[at]
+        if !all.any({ one => one.number == number }) { all.push(Labeled { labels: label("site", title_of(setup.config.sites[at])), number }) }
+    }
+    all.sort_by({ one, other => one.labels.cmp(other.labels) })
+    all
+}
+
+priv fn members_of(setup: Setup, sum: Total) -> Vec<Labeled> needs { sys.Linux } {
+    let all: Vec<Labeled> = []
+    for at in 0..setup.config.groups.len() {
+        let group: view config.Group = setup.config.groups[at]
+        for place in 0..group.members.len() {
+            let number = setup.of_members[at][place]
+            if all.any({ one => one.number == number }) { continue }
+            let address = group.members[place].address.written()
+            let labels = "${label("application", group.name)},${label("member", address)}"
+            all.push(Labeled { labels, number, health: .Some(health_of(group.name, address) ?? Health {}), is_down: group.members[place].down })
+        }
+    }
+    all.sort_by({ one, other => one.labels.cmp(other.labels) })
+    if sum.named.contains(setup.of_others << 32) { all.push(Labeled { labels: "${label("application", OTHERS)},${label("member", OTHERS)}", number: setup.of_others }) }
+    all
+}
+
+/// All numbers as a text.
+fn numbers_page(setup: Setup, now: Moment) -> std.bytes.Bytes needs { std.sys.Fs, sys.Linux } {
+    let sum = Total.new()
+    let page = Page {}
+    page.about("bloodgate_info", "gauge", "Version of the server.")
+    page.line("", label("version", VERSION), "1")
+    page.one("bloodgate_workers", "gauge", "Worker processes that serve requests.", sys.Linux.cell(OF_KEEPER, WORKERS))
+    page.one("bloodgate_configuration_accepted", "gauge", "1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use.", 1 - sys.Linux.cell(OF_KEEPER, IS_REFUSED))
+    page.one("bloodgate_configuration_timestamp_seconds", "gauge", "Time at which the current configuration took effect, in seconds since 1970.", sys.Linux.cell(OF_KEEPER, READ_AT))
+    page.one("bloodgate_faults_total", "counter", "Workers that ended by a fault since this server started. Each one is described in the log, and is worth a report.", sys.Linux.cell(OF_KEEPER, FAULTS))
+    page.one("bloodgate_connections", "gauge", "Open client connections.", sum.of_all(OPEN))
+    page.one("bloodgate_connections_total", "counter", "Client connections accepted.", sum.of_all(CAME))
+    page.about("bloodgate_tls_handshakes_total", "counter", "Completed TLS handshakes, by version. A resumed handshake is that of a returning client.")
+    for (cell, version, resumed) in [(0u32, "1.2", "no"), (2u32, "1.2", "yes"), (1u32, "1.3", "no"), (3u32, "1.3", "yes")] {
+        let count = sum.of_all(GREETED + cell)
+        if count > 0 { page.line("", "version=\"TLSv$version\",resumed=\"$resumed\"", "$count") }
+    }
+    page.one("bloodgate_tls_handshake_failures_total", "counter", "TLS handshakes that were not completed, including those that the client abandoned.", sum.of_all(NOT_GREETED))
+
+    let sites = sites_of(setup)
+    page.about("bloodgate_requests_total", "counter", "Answered requests.")
+    for site in sites {
+        for (which, count) in sum.answers(site.number) { page.line("", "${site.labels},protocol=\"${PROTOCOLS[(which >> 16) - 1]}\",code=\"${which & 0xffff}\"", "$count") }
+    }
+    page.of_each(sum, sites, SITE_CELLS, ONGOING, "bloodgate_requests_in_progress", "gauge", "Requests that are being answered.")
+    page.about("bloodgate_request_duration_seconds", "histogram", "Time from the header of a request to the end of its response, without WebSocket connections and event streams.")
+    for site in sites { page.times(site.labels, sum.block(site.number, SITE_CELLS).view_of()[SITE_TIMES.to_u64()..]) }
+    page.of_each(sum, sites, SITE_CELLS, RECEIVED, "bloodgate_received_bytes_total", "counter", "Bytes received with answered requests, without encryption.")
+    page.of_each(sum, sites, SITE_CELLS, SENT, "bloodgate_sent_bytes_total", "counter", "Bytes sent in responses, without encryption.")
+
+    let members = members_of(setup, sum)
+    page.about("bloodgate_application_requests_total", "counter", "Responses of the application servers, by status.")
+    for member in members {
+        for (status, count) in sum.answers(member.number) { page.line("", "${member.labels},code=\"$status\"", "$count") }
+    }
+    page.about("bloodgate_application_failures_total", "counter", "Requests that an application server did not answer properly, by reason.")
+    for member in members {
+        let block = sum.block(member.number, MEMBER_CELLS)
+        for at in 0..REASONS.len() { page.line("", "${member.labels},reason=\"${REASONS[at]}\"", "${block[FAILURES.to_u64() + at]}") }
+    }
+    page.about("bloodgate_application_answer_seconds", "histogram", "Time from the delivery of a request to an application server until the header of its response.")
+    for member in members { page.times(member.labels, sum.block(member.number, MEMBER_CELLS).view_of()[MEMBER_TIMES.to_u64()..]) }
+    page.about("bloodgate_application_busy", "gauge", "Requests in progress on an application server, and connections forwarded to it.")
+    for member in members { if member.health is .Some(health) { page.line("", member.labels, "${health.fact(UNDER_WAY)}") } }
+    page.about("bloodgate_application_idle_connections", "gauge", "Open connections to an application server that are waiting for a request.")
+    for member in members { if member.health.is_some() { page.line("", member.labels, "${sum.block(member.number, MEMBER_CELLS)[IDLE.to_u64()]}") } }
+    page.about("bloodgate_application_up", "gauge", "0 while an application server receives no requests because it has failed, otherwise 1.")
+    for member in members {
+        if member.health is .Some(health) && !member.is_down && !health.is(PAUSED) {
+            let state = health.state(now.steady)
+            page.line("", member.labels, if state == .Well || state == .Unsure { "1" } else { "0" })
+        }
+    }
+    page.about("bloodgate_application_paused", "gauge", "1 for an application server that was paused with: bloodgate pause")
+    for member in members { if member.health is .Some(health) { page.line("", member.labels, if health.is(PAUSED) { "1" } else { "0" }) } }
+    page.about("bloodgate_certificate_expiry_timestamp_seconds", "gauge", "Time at which a certificate expires, in seconds since 1970.")
+    for one in setup.certificates { page.line("", label("name", one.0), "${one.1}") }
+    page.processes(sum)
+    page.out.clone()
+}
+
+/// A line for each of these with one of its cells.
+priv fn Page.of_each(mut page: Page, sum: Total, all: Vec<Labeled>, cells: u32, place: u32, name: str, kind: str, help: str) {
+    page.about(name, kind, help)
+    for one in all { page.line("", one.labels, "${sum.block(one.number, cells)[place.to_u64()]}") }
+}
+
+/// What the system says about a process.
+@derive(Copy)
+priv struct Usage {
+    /// Hundredths of a second, with those of the workers that have ended.
+    worked: u64 = 0
+    threads: u64 = 0
+    /// Pages, and those that other processes may have too.
+    laid_out: u64 = 0
+    held: u64 = 0
+    shared: u64 = 0
+    files: u64 = 0
+}
+
+fn usage_of(process: u64) -> Option<Usage> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.read_text("/proc/$process/stat") ?? ""
+    // The name of the program can have anything in it, but nothing after it has a bracket.
+    let parts = stat.split(") ")
+    let words = parts[parts.len() - 1].split(" ")
+    let pages = std.text.trim(std.sys.Fs.read_text("/proc/$process/statm") ?? "").split(" ")
+    if words.len() < 18 || pages.len() < 3 { return .None }
+    let worked: u64 = 0
+    for at in 11..15 { worked += number_in(words[at]) ?? 0 }
+    let files: u64 = if (try std.sys.Fs.stat("/proc/$process/fd")) is .Ok(found) { found.len } else { 0 }
+    .Some(Usage {
+        worked
+        threads: number_in(words[17]) ?? 0
+        laid_out: number_in(pages[0]) ?? 0
+        held: number_in(pages[1]) ?? 0
+        shared: number_in(pages[2]) ?? 0
+        files
+    })
+}
+
+/// The keeper and its workers count as one.
+priv fn Page.processes(mut page: Page, sum: Total) needs { std.sys.Fs, sys.Linux } {
+    let all = Usage {}
+    let count: u64 = 0
+    let seats: Vec<i32> = [OF_KEEPER]
+    for seat in 0..sum.parts { seats.push(seat) }
+    for seat in seats {
+        let process = sys.Linux.cell(seat, PROCESS)
+        if process == 0 { continue }
+        let .Some(own) = usage_of(process) else { continue }
+        count += 1
+        all.worked += own.worked
+        all.threads += own.threads
+        all.laid_out += own.laid_out
+        all.held += own.held.saturating_sub(own.shared)
+        // They share most of the same.
+        all.shared = std.num.max(all.shared, own.shared)
+        all.files += own.files
+    }
+    if count == 0 { return }
+    page.about("process_cpu_seconds_total", "counter", "Processor time used.")
+    page.line("", "", as_seconds(all.worked * 10_000_000))
+    page.one("process_resident_memory_bytes", "gauge", "Memory in use.", (all.held + all.shared) * 4096)
+    page.one("process_virtual_memory_bytes", "gauge", "Reserved address space, most of it not in use.", all.laid_out * 4096)
+    // Kernels before 6.2 do not say it.
+    if all.files > 0 { page.one("process_open_fds", "gauge", "Open files and connections.", all.files) }
+    let limits = std.sys.Fs.read_text("/proc/self/limits") ?? ""
+    for line in limits.lines() {
+        if !line.starts_with("Max open files") { continue }
+        let most = number_in(std.text.trim(line[14..line.len()]).split(" ")[0])
+        if most is .Some(most) { page.one("process_max_fds", "gauge", "Maximum number of open files and connections.", most * count) }
+    }
+    page.one("process_threads", "gauge", "Threads of the server.", all.threads)
+    page.one("process_start_time_seconds", "gauge", "Time at which the server started, in seconds since 1970.", sys.Linux.cell(OF_KEEPER, STARTED))
+}
+
+/// The text of nginx, blanks at the ends of its lines included, for programs that know that one.
+fn numbers_in_short(setup: Setup) -> std.bytes.Bytes needs { sys.Linux } {
+    let sum = Total.new()
+    let (active, came) = (sum.of_all(OPEN), sum.of_all(CAME))
+    let (busy, requests): (u64, u64) = (0, 0)
+    for site in sites_of(setup) {
+        busy += sum.block(site.number, SITE_CELLS)[ONGOING.to_u64()]
+        for one in sum.answers(site.number) { requests += one.1 }
+    }
+    let writing = std.num.min(busy, active)
+    let out = std.bytes.Bytes.new()
+    out.push_str("Active connections: $active \nserver accepts handled requests\n $came $came ${requests + busy} \nReading: 0 Writing: $writing Waiting: ${active - writing} \n")
+    out
+}
+
+/// The numbers of the server are for its owner. Unless the configuration says who may read them, that is only somebody on this machine.
+fn numbers(setup: Setup, mut visit: Visit, is_short: bool) -> Next needs { std.sys.Fs, sys.Linux } {
+    if !visit.is_get_or_head() { return .Refuse(405) }
+    let settings: view config.Settings = setup.settings_of(visit.area)
+    let has_certificate = visit.came.is_tls && setup.config.sites[visit.site].tls.clients is .Some(clients) && clients.1
+    // nginx shows them to everybody, and what is translated from it does the same.
+    let is_said = settings.like_nginx || settings.internal || asks_who(settings, false) || has_certificate || says(settings.access, visit.client) == .Some(true)
+    // Somebody behind another server on this machine is somewhere else.
+    let is_sent_on = visit.header("x-forwarded-for").is_some() || visit.header("forwarded").is_some()
+    let is_here = !is_sent_on && (is_loopback(visit.client) || visit.client == visit.came.to)
+    if is_said || is_here {
+        if !setup.ready_for(visit.area).drops("cache-control", true) { visit.extra.push_str("cache-control: no-store\r\n") }
+        return if is_short { .Say(200, "text/plain", numbers_in_short(setup)) } else { .Say(200, "text/plain; version=0.0.4; charset=utf-8", numbers_page(setup, visit.now)) }
+    }
+    let ip = visit.client.text()
+    let is_unknown = is_sent_on && (visit.client == visit.came.from || visit.came.is_told && visit.client == visit.came.told)
+    // Whoever lets in the server in front lets in all that come through it.
+    let then = if is_unknown { "You come through $ip. Say with \"trust\" that it may be believed, and with \"allow\" who may read them." } else { "This line lets $ip read them too: allow $ip" }
+    let text = std.bytes.Bytes.new()
+    text.push_str("Only this machine may read the numbers of the server. $then\n")
+    .Say(403, "text/plain", text)
+}
+
+/// Whether visitors have to say or show who they are.
+priv fn asks_who(settings: config.Settings, is_any_signature: bool) -> bool {
+    settings.login.is_some() || settings.ask.is_some() || settings.signed is .Some(rule) && (is_any_signature || !rule.lets_pass)
+}
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(four) => four.octets()[0] == 127
+        .V6(_) => ip == config.LOOPBACK_6
+    }
+}
+
+/// Every site that a port leads to.
+priv fn all_of(hosts: config.Hosts) -> Vec<config.Target> {
+    let all = hosts.exact.values()
+    for one in hosts.ends { all.push(one.1) }
+    for one in hosts.starts { all.push(one.1) }
+    for one in hosts.patterns { all.push(one.1) }
+    for one in [hosts.other, hosts.first] { if one is .Some(target) { all.push(target) } }
+    all
+}
+
+/// Where everybody can read the numbers of the server, as nginx has it without a word about it.
+fn open_numbers(model: config.Config, sources: config.Sources) -> Vec<str> {
+    let reached: Vec<u64> = []
+    for listener in model.listeners {
+        let is_near = match listener.address {
+            .Ip(ip, _) => is_loopback(ip)
+            .Name(name, _) => name == "localhost"
+            .Unix(_) => true
+        }
+        if is_near { continue }
+        for target in all_of(listener.hosts) { if !reached.contains(target.site) { reached.push(target.site) } }
+    }
+    let all: Vec<str> = []
+    for number in reached {
+        let site: view config.Site = model.sites[number]
+        if site.tls.clients is .Some(clients) && clients.1 { continue }
+        for at in blocks_in(model, site) {
+            let area: view config.Area = model.areas[at]
+            let settings: view config.Settings = model.settings[area.settings]
+            let shows = area.answer is .Metrics(_) || settings.tries is .Some((_, .Answer(.Metrics(_))))
+            if !shows || settings.internal || asks_who(settings, true) { continue }
+            let is_open = settings.like_nginx
+            for rule in settings.access {
+                if rule.1.is_some() { continue }
+                is_open = rule.0
+                break
+            }
+            let line = "${sources.place(area.at)}: everybody can read the numbers of the server here, the names of all sites and applications among them. To show them to one address only, write \"allow\" with this address and \"deny all\" behind it"
+            if is_open && !all.contains(line) { all.push(line) }
+        }
+    }
+    all
+}

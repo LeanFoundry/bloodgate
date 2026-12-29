@@ -128,6 +128,8 @@ struct Job {
     /// When the first was asked, and when this one was.
     began: u64 = 0
     asked: u64 = 0
+    /// The same in billionths of a second.
+    tick: u64 = 0
 
     /// It goes to an application with gRPC. The visitor wants the answer before this time.
     is_call: bool = false
@@ -692,6 +694,7 @@ priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) need
 priv fn Worker.go_there(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let party = w.jobs[j].party
     w.jobs[j].asked = w.now.steady
+    w.jobs[j].tick = sys.Linux.clock()
     w.blame(j, CALL_AWAY, false)
     w.jobs[j].is_refused = false
     w.jobs[j].visit.reply.is_reached = false
@@ -800,7 +803,7 @@ fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.s
                 is_there = true
             }
             .Err(std.os.Errno { code }) => {
-                w.fault(j, 502, unreachable(code), mut s)
+                w.fault(j, 502, .Unreachable, unreachable(code), mut s)
                 return
             }
         }
@@ -815,7 +818,7 @@ fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.s
         if w.jobs[j].dials == 0 { w.jobs[j].dials = w.ups_of.addresses(party, member) }
         w.jobs[j].dials = w.jobs[j].dials.saturating_sub(1)
         let .Some(address) = w.ups_of.next_address(party, member) else {
-            w.fault(j, 502, "its name has no address. Correct the name, or ask the server that knows it", mut s)
+            w.fault(j, 502, .Unreachable, "its name has no address. Correct the name, or ask the server that knows it", mut s)
             return
         }
         match (try std.sys.Net.connect_start(address)) {
@@ -825,7 +828,7 @@ fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.s
             }
             .Ok(.InProgress { fd }) => { raw = std.os.into_raw(move fd) }
             .Err(e) => {
-                w.fault(j, 502, unreachable(failure_code(e)), mut s)
+                w.fault(j, 502, .Unreachable, unreachable(failure_code(e)), mut s)
                 return
             }
         }
@@ -835,7 +838,7 @@ fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.s
     w.ups[u] = Up { fd: raw, stage: .Connecting, interest: bits, job: j, party, member }
     w.jobs[j].up = u
     if (try std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: UPS + u }, wants(bits))) is .Err(_) {
-        w.fault(j, 502, "there are too many open files", mut s)
+        w.fault(j, 502, .Unreachable, "there are too many open files", mut s)
         return
     }
     if !is_there || w.jobs[j].side_of_tls >= 0 {
@@ -858,7 +861,7 @@ priv fn Worker.is_connected(mut w: Worker, u: u64, mut s: Scratch) needs { std.s
     let place = w.ups_of.parties[w.ups[u].party].members[w.ups[u].member].name.clone()
     let line = tls.Engine.open(side, w.ups[u].fd, std.bytes.of_str(w.jobs[j].name), std.bytes.of_str(place))
     if line < 0 {
-        w.fault(j, 502, "it cannot be asked for \"${w.jobs[j].name}\" with https. Write the name behind \"as\": app-certificate checked as NAME", mut s)
+        w.fault(j, 502, .Unreachable, "it cannot be asked for \"${w.jobs[j].name}\" with https. Write the name behind \"as\": app-certificate checked as NAME", mut s)
         return
     }
     w.ups[u].line = line
@@ -878,7 +881,7 @@ priv fn Worker.shake(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net,
         w.watch_up(u, if wanted == tls.WANTS_READ { R } else { W })
         w.tend(j)
     } else {
-        w.fault(j, 502, insecure(tls.Engine.why(w.ups[u].line), w.ups[u].name), mut s)
+        w.fault(j, 502, .Unreachable, insecure(tls.Engine.why(w.ups[u].line), w.ups[u].name), mut s)
     }
 }
 
@@ -1084,7 +1087,7 @@ priv fn Worker.broken(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net
 }
 
 /// A member has not answered as it should. Another one is asked if that is allowed, and otherwise the visitor learns of it.
-fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.fault(mut w: Worker, j: u64, status: u16, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let (party, member) = (w.jobs[j].party, w.jobs[j].member)
     let up = w.jobs[j].up
     let was_sent = up != NONE && w.ups[up].stage == .Busy && !w.jobs[j].is_refused
@@ -1095,8 +1098,8 @@ fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) ne
             w.jobs[other].behind = NONE
             w.jobs[other].dials = w.jobs[j].dials
         }
-        w.fault(j, status, why, mut s)
-        for other in others { w.fault(other, status, why, mut s) }
+        w.fault(j, status, reason, why, mut s)
+        for other in others { w.fault(other, status, reason, why, mut s) }
         return
     }
     w.drop_up(up)
@@ -1106,6 +1109,7 @@ fn Worker.fault(mut w: Worker, j: u64, status: u16, why: str, mut s: Scratch) ne
         return
     }
     w.uncount(j)
+    w.tally.failed(w.setup, party, member, reason)
     w.jobs[j].is_again = false
     w.jobs[j].visit.now = w.now
     if why != "" {
@@ -1211,7 +1215,7 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
     if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) || w.clients[i].lingers { w.clients[i].is_last = true }
     if given is .Drop {
         s.visit.ending = .Broken
-        note(w.setup, mut w.logs, mut s.visit, w.now)
+        note(w.setup, mut w.tally, mut w.logs, mut s.visit, w.now)
         w.close(i)
         return
     }
@@ -1282,7 +1286,7 @@ fn Worker.on_up(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch)
             let code = connected(w.ups[u].fd)
             if code == std.os.EAGAIN || code == std.os.EINPROGRESS { return }
             if code != 0 {
-                w.fault(j, if code == std.os.ETIMEDOUT { 504 } else { 502 }, unreachable(code), mut s)
+                w.fault(j, if code == std.os.ETIMEDOUT { 504 } else { 502 }, .Unreachable, unreachable(code), mut s)
                 return
             }
             w.is_connected(u, mut s)
@@ -1336,7 +1340,7 @@ priv fn Worker.read_up(mut w: Worker, u: u64, is_last: bool, mut s: Scratch) nee
         let came = w.receive_up(u, mut s.rx)
         if came == BLOCKED {
             w.ups[u].rx.push_bytes(s.rx.view_of())
-            if is_last { w.fault(j, 502, "it closed the connection without an answer. The log of the application may say why", mut s) } else { w.tend(j) }
+            if is_last { w.fault(j, 502, .Closed, "it closed the connection without an answer. The log of the application may say why", mut s) } else { w.tend(j) }
             return
         }
         let is_head = w.jobs[j].rest is .Head
@@ -1381,7 +1385,7 @@ priv fn Worker.no_answer(mut w: Worker, u: u64, before: u64, mut s: Scratch) nee
     let name = w.ups_of.parties[w.ups[u].party].members[w.ups[u].member].name.clone()
     let is_php = name.ends_with(":9000") || name.starts_with("unix:") && (name.contains("php") || name.contains("fpm"))
     let hint = if is_php { ". PHP-FPM does so if it is asked in HTTP: write \"php\" instead of \"app\"" } else { "" }
-    w.fault(j, 502, "it closed the connection without an answer. The log of the application may say why$hint", mut s)
+    w.fault(j, 502, .Closed, "it closed the connection without an answer. The log of the application may say why$hint", mut s)
 }
 
 /// Header lines that stay if an application names a file for its answer.
@@ -1402,7 +1406,7 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
             }
             .Whole => ()
             _ => {
-                w.fault(j, 502, "the answer is not HTTP. If it speaks FastCGI, as PHP-FPM does, write \"php\" in front of its address", mut s)
+                w.fault(j, 502, .Invalid, "the answer is not HTTP. If it speaks FastCGI, as PHP-FPM does, write \"php\" in front of its address", mut s)
                 return false
             }
         }
@@ -1423,19 +1427,21 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
         at += s.head.used
     }
     if s.head.status == 101 && (w.jobs[j].visit.wanted_upgrade(w.setup.ready_for(w.jobs[j].area)).is_none() || s.head.upgrade.is_none()) {
-        w.fault(j, 502, "it goes on in another protocol, and nobody has asked for that", mut s)
+        w.fault(j, 502, .Invalid, "it goes on in another protocol, and nobody has asked for that", mut s)
         return false
     }
     let status = s.head.status
     let (party, member) = (w.jobs[j].party, w.jobs[j].member)
     let time = w.now.steady - w.jobs[j].asked
     w.ups_of.has_answered(party, member, status, time, w.now.steady)
+    w.tally.answered(w.setup, party, member, status, w.jobs[j].tick)
     w.jobs[j].visit.reply.status = status
     w.jobs[j].visit.reply.head = time
     w.jobs[j].visit.now = w.now
     let all = s.rx.view_of()[at..]
     if w.setup.settings_of(w.jobs[j].area).retry.statuses.contains(status) {
         // Another one may have a better answer.
+        w.tally.failed(w.setup, party, member, .Status)
         w.uncount(j)
         if member < 64 { w.jobs[j].tried |= 1u64 << member.to_u32() }
         if w.may_go_on(j, status, true) {
@@ -1553,10 +1559,14 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
         let said = s.head.value(all, number)
         if http.same(said, "no") { ahead = 0 } else if http.same(said, "yes") && ahead < config.IN_MEMORY { ahead = config.IN_MEMORY }
     }
+    if is_tunnel { w.jobs[j].visit.is_endless = true }
     // Each event counts when it comes.
     if s.head.find(all, "content-type", 0) is .Some(number) {
         let kind = s.head.value(all, number)
-        if kind.len() >= 17 && http.same(kind[0..17], "text/event-stream") { ahead = 0 }
+        if kind.len() >= 17 && http.same(kind[0..17], "text/event-stream") {
+            ahead = 0
+            w.jobs[j].visit.is_endless = true
+        }
     }
     w.jobs[j].ahead = if is_tunnel || w.jobs[j].is_call { 0 } else { ahead }
     let speed = settings.speed
@@ -1633,7 +1643,7 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
     if i == NONE {
         let is_too_much = !w.jobs[j].keep_aside(s.out.view_of(), s.rx.view_of()[from..from + plain])
         if is_bad && !(w.jobs[j].side is .No) {
-            w.cut(j, "the body of its answer is not written as HTTP has it, so nobody knows where it ends", mut s)
+            w.cut(j, .Cut, "the body of its answer is not written as HTTP has it, so nobody knows where it ends", mut s)
             return false
         }
         if is_done || is_bad || is_too_much {
@@ -1651,7 +1661,7 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
     }
     if w.jobs[j].rest is .Tunnel { w.limit(i, w.silence(j)) }
     if is_bad {
-        w.cut(j, "the body of its answer is not written as HTTP has it, so nobody knows where it ends", mut s)
+        w.cut(j, .Cut, "the body of its answer is not written as HTTP has it, so nobody knows where it ends", mut s)
         return false
     }
     if w.clients[i].pace.step > 0 && w.clients[i].phase != .Paused {
@@ -1734,12 +1744,13 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
         if w.clients[i].waits() == 0 { w.over(i) } else if w.clients[i].pace.step > 0 && w.clients[i].phase != .Paused { w.go_on(i) } else { w.tend(j) }
         return
     }
-    w.cut(j, "it closed the connection in the middle of its answer. The log of the application may say why", mut s)
+    w.cut(j, .Cut, "it closed the connection in the middle of its answer. The log of the application may say why", mut s)
 }
 
 /// An application has broken off. The visitor gets what is here, and sees that something is missing.
-fn Worker.cut(mut w: Worker, j: u64, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.cut(mut w: Worker, j: u64, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let i = w.jobs[j].client
+    w.tally.failed(w.setup, w.jobs[j].party, w.jobs[j].member, reason)
     w.jobs[j].visit.now = w.now
     if why != "" { w.desk.said.say(w.setup, w.jobs[j].visit, "${w.ups_of.parties[w.jobs[j].party].members[w.jobs[j].member].name}: $why") }
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
@@ -1813,7 +1824,7 @@ fn Worker.end_job(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, sys.Li
     if j == NONE { return }
     w.clients[i].job = NONE
     w.clients[i].is_half = false
-    note(w.setup, mut w.logs, mut w.jobs[j].visit, w.now)
+    note(w.setup, mut w.tally, mut w.logs, mut w.jobs[j].visit, w.now)
     w.free_job(j)
 }
 
@@ -1827,7 +1838,7 @@ fn Worker.abandon(mut w: Worker, i: u64, missed: u64) needs { std.sys.Net, std.s
     if !w.jobs[j].is_begun { w.jobs[j].visit.status = 499 }
     w.jobs[j].visit.ending = if is_tunnel && w.jobs[j].is_over { .Closes } else { .Broken }
     w.jobs[j].visit.sent = w.jobs[j].visit.sent.saturating_sub(missed)
-    note(w.setup, mut w.logs, mut w.jobs[j].visit, w.now)
+    note(w.setup, mut w.tally, mut w.logs, mut w.jobs[j].visit, w.now)
     let u = w.jobs[j].up
     if u != NONE && w.jobs[j].is_in && !is_tunnel && !w.jobs[j].is_call && w.setup.settings_of(w.jobs[j].area).app_finishes {
         // It goes on for nobody.
@@ -1881,7 +1892,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
     if status > 0 {
         if status == 413 { w.blame(j, CALL_TOO_LONG, false) }
         if w.jobs[j].is_begun && w.jobs[j].is_call && status == 413 {
-            w.cut(j, "the request became longer than the limit for uploads allows", mut s)
+            w.cut(j, .NotItsFault, "the request became longer than the limit for uploads allows", mut s)
             return
         }
         if w.jobs[j].is_begun { w.close(i) } else { w.settle(j, .Refuse(status), mut s) }
@@ -1992,20 +2003,20 @@ fn Worker.look_at_ups(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sy
             .Linked => { w.is_link_late(u) }
             .Connecting => {
                 let time = w.setup.settings_of(w.jobs[j].area).times.connect
-                w.fault(j, 504, "no connection within ${said_time(time)}. Does a firewall stand in between, or is the application overloaded?", mut s)
+                w.fault(j, 504, .Timeout, "no connection within ${said_time(time)}. Does a firewall stand in between, or is the application overloaded?", mut s)
             }
             .Securing => {
                 let time = w.setup.settings_of(w.jobs[j].area).times.connect
-                w.fault(j, 504, "the TLS handshake was not over within ${said_time(time)}. Does it speak TLS at this port?", mut s)
+                w.fault(j, 504, .Timeout, "the TLS handshake was not over within ${said_time(time)}. Does it speak TLS at this port?", mut s)
             }
             .Busy => {
                 if !(w.jobs[j].rest is .Head) {
-                    w.cut(j, "it stopped in the middle of its answer, and nothing more came for a long time", mut s)
+                    w.cut(j, .Cut, "it stopped in the middle of its answer, and nothing more came for a long time", mut s)
                     continue
                 }
                 let time = w.setup.settings_of(w.jobs[j].area).times.answer
                 w.blame(j, CALL_LATE, false)
-                w.fault(j, 504, "no answer within ${said_time(time)}. If it needs longer, write: timeout answer ${said_time(std.time.Duration { ns: time.ns.saturating_mul(5) })}", mut s)
+                w.fault(j, 504, .Timeout, "no answer within ${said_time(time)}. If it needs longer, write: timeout answer ${said_time(std.time.Duration { ns: time.ns.saturating_mul(5) })}", mut s)
             }
             .Free => ()
         }

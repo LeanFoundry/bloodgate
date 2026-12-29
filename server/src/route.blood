@@ -408,7 +408,7 @@ priv fn allowed(setup: Setup, mut desk: Desk, mut visit: Visit) -> Option<Next> 
 }
 
 /// What the first rule says that fits an address, if there is one.
-priv fn says(access: Vec<(bool, Option<config.Net>)>, client: std.sys.IpAddr) -> Option<bool> {
+fn says(access: Vec<(bool, Option<config.Net>)>, client: std.sys.IpAddr) -> Option<bool> {
     for rule in access {
         if rule.1 is .Some(net) && !net.holds(client) { continue }
         return .Some(rule.0)
@@ -508,7 +508,8 @@ priv fn by(setup: Setup, mut desk: Desk, mut visit: Visit, area: u64, is_other: 
         }
         .App(_) => .Forward { area, is_other }
         .Respond(respond) => say(setup, mut visit, respond)
-        .Metrics(_) | .Nobody => .Refuse(404)
+        .Metrics(is_short) => numbers(setup, mut visit, is_short)
+        .Nobody => .Refuse(404)
     }
 }
 

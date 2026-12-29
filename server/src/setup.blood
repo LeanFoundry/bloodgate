@@ -31,6 +31,14 @@ struct Setup {
     front: i32 = -1
     /// For each group what the cookie says for each of its members, if it has one.
     values: Vec<Vec<str>> = []
+    /// Somebody can read what is counted, so it is worth it.
+    counts: bool = false
+    /// The numbers that sites and members of groups are counted by, and that of all other applications.
+    of_sites: Vec<u64> = []
+    of_members: Vec<Vec<u64>> = []
+    of_others: u64 = 0
+    /// The sites with certificates, and until when these are valid, in seconds since 1970.
+    certificates: Vec<(str, i64)> = []
 }
 
 /// A header line whose value is known only when the answer is.
@@ -200,6 +208,13 @@ fn Ready.replaces(ready: Ready, name: [u8]) -> bool {
 
 /// The settings of all blocks of a site.
 priv fn settings_in(model: config.Config, site: config.Site) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for number in blocks_in(model, site) { all.push(model.areas[number].settings) }
+    all
+}
+
+/// All blocks of a site.
+fn blocks_in(model: config.Config, site: config.Site) -> Vec<u64> {
     let blocks: Vec<u64> = [site.area]
     for named in site.named.values() { blocks.push(named) }
     let all: Vec<u64> = []
@@ -209,7 +224,7 @@ priv fn settings_in(model: config.Config, site: config.Site) -> Vec<u64> {
         if number >= is_seen.len() || is_seen[number] { continue }
         is_seen[number] = true
         let area: view config.Area = model.areas[number]
-        all.push(area.settings)
+        all.push(number)
         for one in area.cases { blocks.push(one) }
         for one in area.exact.values() { blocks.push(one) }
         for one in area.starts { blocks.push(one.1) }

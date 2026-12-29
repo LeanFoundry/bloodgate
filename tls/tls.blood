@@ -22,6 +22,7 @@ pub extern service Engine {
     fn renew(time: i64) -> i32 = "bloodgate_tls_renew"
     fn begins(socket: i32) -> i32 = "bloodgate_tls_begins"
     fn cut(line: i32) -> i32 = "bloodgate_tls_cut"
+    fn expires(chain: [u8]) -> i64 = "bloodgate_tls_expires"
 }
 
 /// What [[Engine.shake]] says.

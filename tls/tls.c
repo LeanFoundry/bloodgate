@@ -450,6 +450,19 @@ static int32_t trust(struct side *s, const uint8_t *text, uint64_t length, int i
     return result ? result : s->count ? 0 : NO_AUTHORITY;
 }
 
+/* Until when a certificate is valid, in seconds since 1970, or -1. */
+int64_t bloodgate_tls_expires(const uint8_t *chain, uint64_t length) {
+    BIO *bio = length > INT_MAX ? NULL : BIO_new_mem_buf(chain, (int)length);
+    X509 *one = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    int64_t until = -1;
+    if (one && !ASN1_TIME_to_posix(X509_get0_notAfter(one), &until))
+        until = -1;
+    X509_free(one);
+    BIO_free(bio);
+    ERR_clear_error();
+    return until;
+}
+
 /* Shows a certificate, with those that have signed it behind it. The other side gets the first one that it can use. */
 static int32_t show(struct side *s, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
     if (chain_length > INT_MAX || key_length > INT_MAX)

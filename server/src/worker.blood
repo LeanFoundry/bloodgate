@@ -171,6 +171,7 @@ struct Scratch {
 struct Worker {
     setup: Setup
     desk: Desk
+    tally: Tally = Tally {}
     poll: std.sys.Poller
     ears: Vec<Ear>
     line: i32
@@ -268,7 +269,8 @@ fn thousandths(time: std.time.Duration) -> u32 {
 }
 
 /// Writes down a request that is over, wherever the configuration wants it.
-fn note(setup: Setup, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
+fn note(setup: Setup, mut tally: Tally, mut logs: Vec<Log>, mut visit: Visit, now: Moment) needs { std.sys.Fs, sys.Linux } {
+    tally.end(setup, mut visit)
     visit.count_nothing(setup)
     let settings: view config.Settings = setup.settings_of(visit.area)
     if settings.logs.is_empty() { return }
@@ -285,8 +287,8 @@ priv fn end_early(mut place: [Visit], missed: u64) {
     place[0].sent = place[0].sent.saturating_sub(missed)
 }
 
-priv fn note_first(setup: Setup, mut logs: Vec<Log>, mut place: [Visit], now: Moment) needs { std.sys.Fs, sys.Linux } {
-    note(setup, mut logs, mut place[0], now)
+priv fn note_first(setup: Setup, mut tally: Tally, mut logs: Vec<Log>, mut place: [Visit], now: Moment) needs { std.sys.Fs, sys.Linux } {
+    note(setup, mut tally, mut logs, mut place[0], now)
 }
 
 priv fn swap_first(mut place: [Visit], mut visit: Visit) { std.mem.swap(mut place[0], mut visit) }
@@ -301,7 +303,7 @@ fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
         end_early(mut place.view_of_mut(), missed)
-        note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
+        note_first(w.setup, mut w.tally, mut w.logs, mut place.view_of_mut(), w.now)
     }
     if w.clients[i].file != NONE { w.desk.files.leave(w.clients[i].file) }
     if w.clients[i].spill >= 0 { let _ = sys.Linux.close(w.clients[i].spill) }
@@ -396,7 +398,7 @@ priv fn Worker.pause(mut w: Worker, i: u64) needs { std.sys.Poll } {
 fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
-        note_first(w.setup, mut w.logs, mut place.view_of_mut(), w.now)
+        note_first(w.setup, mut w.tally, mut w.logs, mut place.view_of_mut(), w.now)
         // The next long answer can use its memory.
         w.spare = .Some(move place)
     }
@@ -516,6 +518,8 @@ priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8]
     if !visit.came.is_tls && w.setup.config.listeners[listener].tls { https = .Some(if visit.came.to_port > 0 { visit.came.to_port } else { 443 }) }
     // TRACE would show what applications get, and CONNECT asks for a tunnel to somewhere else.
     if visit.method().eq(b"TRACE") || visit.method().eq(b"CONNECT") { return .Refuse(405) }
+    // A page with the numbers of the server counts itself.
+    w.tally.begin(w.setup, mut visit)
     begin(w.setup, mut w.desk, mut visit, https)
 }
 
@@ -535,7 +539,7 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
     let is_open = false
     while at < s.rx.len() && !w.clients[i].is_last && s.out.len() < GATHERED {
         let rest: [u8] = s.rx.view_of()[at..]
-        if is_open { note(w.setup, mut w.logs, mut s.visit, w.now) }
+        if is_open { note(w.setup, mut w.tally, mut w.logs, mut s.visit, w.now) }
         is_open = false
         s.visit.head.read_request(rest)
         let refused: u16 = 0
@@ -557,6 +561,7 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         s.visit.id_low = w.setup.second.hash13_le(w.requests, 8)
         s.visit.starts_at = s.out.len()
         let first = w.judge(listener, mut s.visit, rest, refused)
+        w.tally.begin(w.setup, mut s.visit)
         let given = give(w.setup, mut w.desk, mut s.visit, move first, mut s.out)
         is_open = true
         w.clients[i].is_partial = false
@@ -690,14 +695,14 @@ fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
         if sent == FAILED {
             s.visit.ending = .Broken
             s.visit.sent = 0
-            note(w.setup, mut w.logs, mut s.visit, w.now)
+            note(w.setup, mut w.tally, mut w.logs, mut s.visit, w.now)
             w.close(i)
             return
         }
         if sent > 0 { took = sent.to_u64() }
     }
     if took == s.out.len() && w.clients[i].end == w.clients[i].at {
-        note(w.setup, mut w.logs, mut s.visit, w.now)
+        note(w.setup, mut w.tally, mut w.logs, mut s.visit, w.now)
         w.over(i)
         return
     }
@@ -1051,6 +1056,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32,
             w.tidied = w.now.steady
             if w.setup.front >= 0 { let _ = tls.Engine.renew((w.now.wall / 1000).to_i64()) }
             w.desk.files.tidy(w.now.steady)
+            w.count_idle()
             // Much of what a wave of visitors needed is free now, but the system does not have it yet.
             let is_quiet = w.requests == w.seen
             let is_due = !is_quiet && w.now.steady >= w.trimmed + OFTEN

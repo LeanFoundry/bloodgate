@@ -133,7 +133,7 @@ priv fn four_sites(place: str, all: str, word: str) -> str {
     text = "${text}same.test {\n listen unix:$door tls\n certificate $all/deep.pem $all/deep.key\n respond 200 same\n }\n"
     text = "${text}safe.test {\n listen unix:$door tls\n certificate $all/site.pem $all/site.key\n tls quantum-safe\n respond 200 safe\n }\n"
     text = "${text}known.test {\n listen unix:$door tls\n certificate $all/site.pem $all/site.key\n client-certificates $all/ca.pem\n"
-    "$text respond 200 \"{tls.client} {tls.client.name} {tls.client.issuer} {tls.client.serial} {tls.client.print}\"\n }\nhttp://bare.test {\n listen unix:$plain\n respond 200 \"$facts\"\n}\n"
+    "$text respond 200 \"{tls.client} {tls.client.name} {tls.client.issuer} {tls.client.serial} {tls.client.print}\"\n }\nhttp://bare.test {\n listen unix:$plain\n respond 200 \"$facts\"\n /numbers metrics\n}\n"
 }
 
 test "visitors come with TLS" {
@@ -228,6 +228,12 @@ test "visitors come with TLS" {
         expect(sent.starts_with("HTTP/1.1 301 ") && sent.contains("\r\nlocation: https://site.test/a?b\r\n") && !sent.contains("rict-"), "plain HTTP: $sent")?
         expect(talk(door, "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 308 "), "the same with a body")?
         expect(talk(door, "\u{17}\u{3}\u{3}\u{0}\u{5}hello").starts_with("\u{15}"), "no greeting gets an alert")?
+        let page = talk(plain, page_from("/numbers", "bare.test"))
+        for kind in ["version=\"TLSv1.3\",resumed=\"no\"", "version=\"TLSv1.3\",resumed=\"yes\""] {
+            expect((number_in(told_as(page, "bloodgate_tls_handshakes_total{$kind}")) ?? 0) > 0, "handshakes with $kind: $page")?
+        }
+        expect(told_as(page, "bloodgate_tls_handshake_failures_total") == "2", "the stranger and the one without a greeting: $page")?
+        expect(told_as(page, "bloodgate_certificate_expiry_timestamp_seconds{name=\"site.test\"}") == "4952102428", "the end of a certificate: $page")?
 
         // A connection that is encrypted cannot go to another worker. It has one more answer, as before the change.
         let stays = come_with_tls(door, stranger, "site.test")

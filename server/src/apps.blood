@@ -383,7 +383,7 @@ fn Worker.let_go(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs,
             if !health.is(ENDED) { continue }
             for j in 0..w.jobs.len() {
                 if !w.jobs[j].is_counted || w.jobs[j].party != party || w.jobs[j].member != member { continue }
-                if w.jobs[j].rest is .Head { w.fault(j, 502, "", mut s) } else if w.jobs[j].rest is .Tunnel && w.jobs[j].client != NONE { w.end_tunnel(j) } else { w.cut(j, "", mut s) }
+                if w.jobs[j].rest is .Head { w.fault(j, 502, .NotItsFault, "", mut s) } else if w.jobs[j].rest is .Tunnel && w.jobs[j].client != NONE { w.end_tunnel(j) } else { w.cut(j, .NotItsFault, "", mut s) }
             }
         }
     }

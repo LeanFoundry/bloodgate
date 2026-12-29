@@ -185,7 +185,7 @@ fn Worker.begin_call(mut w: Worker, u: u64, j: u64) -> i64 {
 fn Worker.is_linked(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     let j = w.ups[u].job
     if w.ups[u].line >= 0 && !agrees_on_http2(w.ups[u].line) {
-        w.fault(j, 502, NO_HTTP2, mut s)
+        w.fault(j, 502, .Invalid, NO_HTTP2, mut s)
         return
     }
     let link = Link {
@@ -378,6 +378,7 @@ fn Worker.lost_call(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, 
     let loss = w.links.all[l].connection.loss_of(w.ups[u].stream) ?? .Wrong
     let is_whole = w.jobs[j].is_whole || !w.jobs[j].is_spent
     let why = ""
+    let reason: Reason = if loss == .Wrong { .Invalid } else { .Closed }
     match loss {
         .Refused => {
             why = "it refused the call"
@@ -404,7 +405,7 @@ fn Worker.lost_call(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, 
             w.blame(j, if w.links.all[l].connection.is_broken() { CALL_BROKEN } else { CALL_AWAY }, true)
         }
     }
-    if w.jobs[j].rest is .Head { w.fault(j, 502, why, mut s) } else { w.cut(j, why, mut s) }
+    if w.jobs[j].rest is .Head { w.fault(j, 502, reason, why, mut s) } else { w.cut(j, .Cut, why, mut s) }
 }
 
 /// The visitor has given the call only so much time, and that is over.
@@ -412,7 +413,7 @@ fn Worker.is_call_late(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Ne
     w.jobs[j].deadline = NEVER
     w.blame(j, CALL_LATE, false)
     if w.jobs[j].is_over { return }
-    if w.jobs[j].is_begun { w.cut(j, "the time was over that the visitor gave it", mut s) } else { w.settle(j, .Refuse(504), mut s) }
+    if w.jobs[j].is_begun { w.cut(j, .NotItsFault, "the time was over that the visitor gave it", mut s) } else { w.settle(j, .Refuse(504), mut s) }
 }
 
 /// Keeps what an application has got of a request, as long as another one may still have to get it.

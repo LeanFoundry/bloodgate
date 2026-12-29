@@ -82,6 +82,10 @@ struct Visit {
     began: Moment = Moment {}
     /// The last time that somebody has looked at the clock for it.
     now: Moment = Moment {}
+    /// When it came, in billionths of a second, or 0 if nobody counts it.
+    tick: u64 = 0
+    /// Its answer goes on as long as both sides like, so how long it took says nothing.
+    is_endless: bool = false
 
     /// The head as it came, and where its lines are.
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -217,6 +221,8 @@ fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
     visit.status = 0
     visit.sent = 0
     visit.sent_head = 0
+    visit.tick = 0
+    visit.is_endless = false
     visit.lines.clear()
     visit.starts_at = 0
     visit.ending = .Broken

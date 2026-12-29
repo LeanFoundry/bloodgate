@@ -63,15 +63,28 @@ fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.
         while number < kinds.len() && kinds[number] != kind { number += 1 }
         if number == kinds.len() { kinds.push(kind) }
         setup.rules.push(number)
-        let side = door_for(site.tls) catch { Unfit { why } => {
+        let ends: Option<i64> = .None
+        let side = door_for(site.tls, mut ends) catch { Unfit { why } => {
             setup.forget_sides()
             fail Unfit { why: "${sources.place(site.tls.at)}: $why" }
         } }
         setup.doors.push(side)
+        if ends is .Some(ends) { setup.has_certificate(title_of(site), ends) }
     }
 }
 
-priv fn door_for(own: config.Tls) -> i32 needs { std.sys.Fs, tls.Engine } fails { Unfit } {
+/// Several sites may have one name, and a site several certificates. The one that ends first counts.
+priv fn Setup.has_certificate(mut setup: Setup, name: str, ends: i64) {
+    for one in mut setup.certificates {
+        if one.0 != name { continue }
+        if ends < one.1 { one.1 = ends }
+        return
+    }
+    setup.certificates.push((name.clone(), ends))
+}
+
+/// It also says when the first of the certificates ends.
+priv fn door_for(own: config.Tls, mut ends: Option<i64>) -> i32 needs { std.sys.Fs, tls.Engine } fails { Unfit } {
     let checks = tls.ANY
     let authorities: Vec<u8> = []
     if own.clients is .Some(clients) {
@@ -90,6 +103,8 @@ priv fn door_for(own: config.Tls) -> i32 needs { std.sys.Fs, tls.Engine } fails 
             fail Unfit { why: "$name: ${tls.trouble_of(trouble)}" }
         }
         if is_first { side = trouble }
+        let end = tls.Engine.expires(chain)
+        if end >= 0 && end < (ends ?? std.i64.MAX) { ends = .Some(end) }
     }
     let needs_client: i32 = if own.clients is .Some(clients) && clients.1 { 1 } else { 0 }
     let trouble = tls.Engine.rules(side, version_of(own.oldest), version_of(own.newest), if own.quantum_safe { 1 } else { 0 }, needs_client, 1, std.bytes.of_str(std.text.join(own.ciphers, ":")))

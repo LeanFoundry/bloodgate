@@ -110,6 +110,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
             let text = checked.report(path, is_all)
             if checked.config is .Some(model) {
                 for line in no_logins(model, folder_for(path)) { text = "$text$line\n" }
+                for line in open_numbers(model, checked.sources) { text = "$text$line\n" }
             }
             if code == 0 { Answered { out: text } } else { Answered { code, err: text } }
         }

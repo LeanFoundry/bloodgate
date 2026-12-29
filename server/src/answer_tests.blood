@@ -254,3 +254,46 @@ test "the page for an error is no success, but may be another error" {
         assert bare.starts_with("HTTP/1.1 503 ")
     }
 }
+
+test "nothing is counted if nobody can read it" {
+    let place = "/proc/self/cwd/local/server-test-uncounted"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        for (lines, wanted) in [("respond 200", false), ("/a metrics\nrespond 200", true), ("files .\ntry {path} @n\n@n metrics", true)] {
+            let asker = Asker.new(place, lines)?
+            let names: Vec<str> = []
+            asker.setup.number(mut names)
+            assert asker.setup.counts == wanted && names.is_empty() == !wanted
+        }
+    }
+}
+
+test "only who may reads the numbers" {
+    let place = "/proc/self/cwd/local/server-test-readers"
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let _ = sys.Linux.ledger()?
+        let asker = Asker.new(place, "/m metrics short\n/for-all {\nallow all\nmetrics short\n}\n/for-some {\nallow 10.0.0.0/8\nmetrics short\n}")?
+        let names: Vec<str> = []
+        asker.setup.number(mut names)
+        // A connection from this machine, and one through a server on it.
+        assert asker.ask(get("/m", "")).starts_with("HTTP/1.1 200 OK|")
+        let through = asker.ask(get("/m", "X-Forwarded-For: 9.9.9.9\r\n"))
+        assert through.starts_with("HTTP/1.1 403 Forbidden|") && through.ends_with("||Only this machine may read the numbers of the server. You come through 0.0.0.0. Say with \"trust\" that it may be believed, and with \"allow\" who may read them.\n")
+        assert asker.ask(get("/for-all", "X-Forwarded-For: 9.9.9.9\r\n")).starts_with("HTTP/1.1 200 OK|")
+        assert asker.ask(get("/for-some", "")).starts_with("HTTP/1.1 403 Forbidden|")
+        // A visitor from elsewhere.
+        let visit = Visit {}
+        visit.start(Came { from: .V4(std.sys.Ipv4Addr.from_octets([10, 1, 2, 3])), to_port: 8000 }, Moment {})
+        visit.head.read_request(std.bytes.of_str(get("/m", "")))
+        assert visit.take_head(std.bytes.of_str(get("/m", "")))
+        for (path, wanted) in [("/m", 403u16), ("/for-some", 200)] {
+            visit.area = asker.setup.config.areas[asker.setup.config.sites[0].area].exact.lookup(path) ?? 0
+            let .Say(status, _, text) = numbers(asker.setup, mut visit, true) else { fail Wrong { why: "no answer" } }
+            assert status == wanted
+            if status == 403 { assert std.text.from_utf8_lossy(text.into_vec()) == "Only this machine may read the numbers of the server. This line lets 10.1.2.3 read them too: allow 10.1.2.3\n" }
+        }
+    }
+}

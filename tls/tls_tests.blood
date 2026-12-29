@@ -328,3 +328,10 @@ test "the rest of a text may come in smaller parts than it did at first" {
         part(ends)
     }
 }
+
+test "a certificate says until when it is valid" {
+    provide { Engine, std.sys.SystemFs } {
+        assert Engine.expires(text_of("site.pem")) == 4952102428
+        assert Engine.expires(b"nothing") == -1
+    }
+}

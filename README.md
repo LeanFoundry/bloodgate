@@ -86,12 +86,13 @@ bloodgate words                                        # lists every line of the
 - Groups of applications: health checks, limits per application, queues, sticky sessions, and `bloodgate apps`,
   `pause` and `resume` to take one out while visitors go on with the others.
 - Operation: own access log formats, reload without dropping running requests
-  or kept HTTP connections, graceful stop.
+  or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
+  TLS and certificates.
 
 ## What is missing
 
 - HTTP/3 and automatic certificates.
-- `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
+- `replace` and zstd. The server does not start with a line it cannot follow.
 - A Kubernetes ingress or gateway controller.
 - A reload cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
   request, which the old configuration answers. With HTTP/2 they end after their running requests.
