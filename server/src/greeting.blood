@@ -44,6 +44,13 @@ priv fn Worker.has_greeted(mut w: Worker, i: u64, mut s: Scratch) needs { std.sy
     w.clients[i].phase = .Idle
     w.watch(i, R)
     w.limit(i, if w.is_leaving { MOMENT } else { w.clients[i].limits.first() })
+    let room: [u8; 16] = [0; 16]
+    let length = tls.Engine.fact(w.clients[i].line, tls.PROTOCOL, mut room)
+    if length > 0 && room[0..length.to_u64()].eq(b"h2") {
+        w.carry(i, b"")
+        w.on_carrier(i, std.sys.PollEvent { token: std.sys.Token { raw: i }, readable: true, writable: false, hangup: false, error: false }, mut s)
+        return
+    }
     w.take_in(i, mut s)
 }
 
@@ -64,9 +71,10 @@ priv fn Worker.choose(mut w: Worker, i: u64) -> bool needs { tls.Engine } {
 
 /// Notes what is known about the connection of a request, for the values that tell it.
 fn Worker.tell_facts(mut w: Worker, i: u64, mut visit: Visit) needs { tls.Engine } {
+    let line = if w.clients[i].stream == 0 { w.clients[i].line } else { w.clients[w.carriers.all[w.clients[i].carrier].client].line }
     if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }
     for which in 0..FACTS {
-        let length = tls.Engine.fact(w.clients[i].line, which, mut w.plain.slice_mut(0, MOST_OF_A_FACT))
+        let length = tls.Engine.fact(line, which, mut w.plain.slice_mut(0, MOST_OF_A_FACT))
         if length > 0 { visit.secure.push_bytes(w.plain.view_of()[0..length.to_u64()]) }
         visit.ends[which.to_u64()] = visit.secure.len().to_u16()
     }
@@ -83,6 +91,7 @@ priv fn Worker.decrypt(mut w: Worker, i: u64) -> i64 needs { tls.Engine } {
 
 /// Adds what a visitor has sent to `rx`, as [[receive]] does.
 fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+    if w.clients[i].stream != 0 { return w.carriers.all[w.clients[i].carrier].connection.read_stream(w.clients[i].stream, mut rx, CHUNK) }
     if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut rx, CHUNK) }
     let came = w.decrypt(i)
     if came > 0 { rx.push_bytes(w.plain.view_of()[0..came.to_u64()]) }
@@ -91,6 +100,7 @@ fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 ne
 
 /// Adds it to what it has sent before.
 fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.Engine } {
+    if w.clients[i].stream != 0 { return w.carriers.all[w.clients[i].carrier].connection.read_stream(w.clients[i].stream, mut w.clients[i].rx, CHUNK) }
     if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut w.clients[i].rx, CHUNK) }
     let came = w.decrypt(i)
     if came > 0 { w.clients[i].rx.push_bytes(w.plain.view_of()[0..came.to_u64()]) }
@@ -98,15 +108,25 @@ fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.En
 }
 
 /// Sends both parts to a visitor, as [[send]] does.
-fn send_to(client: Client, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+fn send_to(client: Client, mut carriers: Carriers, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+    if client.stream != 0 { carriers.write(client, a, b) } else { send_plainly(client, a, b) }
+}
+
+/// The same for a visitor with a connection of its own.
+fn send_plainly(client: Client, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
     if client.line < 0 { send(client.fd, a, b) } else { tls.Engine.write(client.line, a, b) }
 }
 
 /// Sends a part of a file to a visitor.
 fn Worker.send_part_to(mut w: Worker, i: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine } {
-    if w.clients[i].line < 0 { return send_part(w.clients[i].fd, file, at, len) }
+    let is_stream = w.clients[i].stream != 0
+    if !is_stream && w.clients[i].line < 0 { return send_part(w.clients[i].fd, file, at, len) }
     if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }
-    let count = sys.Linux.read_at(file, mut w.plain, at) ?? 0
+    let most = std.num.min(len, w.plain.len())
+    if is_stream { most = w.carriers.all[w.clients[i].carrier].connection.room_for(w.clients[i].stream, most) }
+    if most == 0 { return BLOCKED }
+    let count = sys.Linux.read_at(file, mut w.plain.slice_mut(0, most), at) ?? 0
     if count <= 0 { return FAILED }
-    tls.Engine.write(w.clients[i].line, w.plain.view_of()[0..std.num.min(count.to_u64(), len)], b"")
+    let part = w.plain.view_of()[0..count.to_u64()]
+    if is_stream { w.carriers.write(w.clients[i], part, b"") } else { tls.Engine.write(w.clients[i].line, part, b"") }
 }

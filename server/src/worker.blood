@@ -18,9 +18,9 @@ const TURN: u64 = 4_194_304
 /// So much of a body that nobody wants is read, so that the connection can go on.
 priv const DRAINED: u64 = 65536
 /// How long an answer has time to arrive before the connection is cut.
-priv const LINGER: u64 = 2000
+const LINGER: u64 = 2000
 /// How long somebody who has only just come may take to say something when the server ends.
-priv const MOMENT: u64 = 1000
+const MOMENT: u64 = 1000
 /// So often in a second some of an answer with a speed leaves.
 const STEPS: u64 = 10
 /// What was asked for is written down at least this often.
@@ -59,6 +59,8 @@ enum Phase {
     Waiting,
     /// Whatever comes goes to an application, and back.
     Tunnel,
+    /// It speaks HTTP/2, and its requests have places of their own.
+    Carrying,
 }
 
 const R: u8 = 1
@@ -91,6 +93,10 @@ struct Client {
     fd: i32 = -1
     /// Its number in [[tls.Engine]], or -1 without TLS.
     line: i32 = -1
+    /// Its number among those with HTTP/2. If it is only a request on that connection, also the number that it has there. It has no
+    /// socket then.
+    carrier: u64 = NONE
+    stream: u32 = 0
     phase: Phase = .Free
     interest: u8 = R
     /// No other request is answered on this connection.
@@ -156,6 +162,7 @@ struct Worker {
     logs: Vec<Log>
     clients: Vec<Client> = []
     free: Vec<u64> = []
+    carriers: Carriers = Carriers {}
     /// Places that become free when all events of this round are handled, because one of them may still mean who was there.
     freed: Vec<u64> = []
     freed_ups: Vec<u64> = []
@@ -208,6 +215,10 @@ fn wants(bits: u8) -> std.sys.Interest {
 fn Worker.watch(mut w: Worker, i: u64, bits: u8) needs { std.sys.Poll } {
     if w.clients[i].interest == bits { return }
     w.clients[i].interest = bits
+    if w.clients[i].stream != 0 {
+        w.carriers.touch(w.clients[i].carrier)
+        return
+    }
     std.sys.Poll.modify(mut w.poll, w.clients[i].fd, std.sys.Token { raw: i }, wants(bits)) ?? ()
 }
 
@@ -253,9 +264,10 @@ priv fn swap_first(mut place: [Visit], mut visit: Visit) { std.mem.swap(mut plac
 
 /// Ends a connection at once. What was still to be sent of an answer is missed.
 fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
-    if w.clients[i].fd < 0 { return }
+    if w.clients[i].phase == .Free { return }
+    let has_streams = w.clients[i].phase == .Carrying && w.drop_carrier(i)
     let missed = w.clients[i].waits()
-    let is_early = missed > 0 || w.clients[i].is_torn || w.clients[i].visit.is_some() || w.clients[i].job != NONE && (!w.jobs[w.clients[i].job].is_over || w.jobs[w.clients[i].job].is_cut)
+    let is_early = has_streams || missed > 0 || w.clients[i].is_torn || w.clients[i].visit.is_some() || w.clients[i].job != NONE && (!w.jobs[w.clients[i].job].is_over || w.jobs[w.clients[i].job].is_cut)
     w.abandon(i, missed)
     if (std.mem.take(mut w.clients[i].visit)) is .Some(held) {
         let place = move held
@@ -268,6 +280,7 @@ fn Worker.close(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
         if is_early { let _ = tls.Engine.cut(w.clients[i].line) }
         let _ = tls.Engine.close(w.clients[i].line)
     }
+    if w.clients[i].stream != 0 { w.carriers.drop_member(i, w.clients[i]) }
     hang_up(w.clients[i].fd)
     w.clients[i] = Client {}
     w.freed.push(i)
@@ -292,7 +305,7 @@ fn Worker.go_on(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.
         if held > 0 {
             let from = w.clients[i].gone
             let to = from + (if held < most { held } else { most })
-            sent = send_to(w.clients[i], w.clients[i].tx.view_of()[from..to], b"")
+            sent = send_to(w.clients[i], mut w.carriers, w.clients[i].tx.view_of()[from..to], b"")
         } else {
             let length = if filed < most { filed } else { most }
             let descriptor = if w.clients[i].spill >= 0 { w.clients[i].spill } else { w.desk.files.all[w.clients[i].file].descriptor }
@@ -370,12 +383,13 @@ fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.P
     }
     w.clients[i].pace = Pace {}
     w.clients[i].moved = 0
+    if w.clients[i].stream != 0 {
+        end_sending_to(w.clients[i], mut w.carriers)
+        w.close(i)
+        return
+    }
     if w.clients[i].lingers {
-        end_sending_to(w.clients[i])
-        w.clients[i].rx = std.bytes.Bytes.new()
-        w.clients[i].phase = .Lingering
-        w.watch(i, R)
-        w.limit(i, LINGER)
+        w.farewell(i)
         return
     }
     if w.clients[i].is_last {
@@ -392,8 +406,21 @@ fn Worker.over(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.P
     w.rest(i)
 }
 
+/// All has been said, and the visitor has some time to read it.
+fn Worker.farewell(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Poll, tls.Engine } {
+    end_sending_to(w.clients[i], mut w.carriers)
+    w.clients[i].rx = std.bytes.Bytes.new()
+    w.clients[i].phase = .Lingering
+    w.watch(i, R)
+    w.limit(i, LINGER)
+}
+
 /// Nothing more goes to a visitor.
-fn end_sending_to(client: Client) needs { std.sys.Net, tls.Engine } {
+fn end_sending_to(client: Client, mut carriers: Carriers) needs { std.sys.Net, tls.Engine } {
+    if client.stream != 0 {
+        carriers.end(client)
+        return
+    }
     if client.line >= 0 { let _ = tls.Engine.end(client.line) }
     end_sending(client.fd)
 }
@@ -460,8 +487,16 @@ priv fn Worker.judge(mut w: Worker, listener: u64, mut visit: Visit, bytes: [u8]
     begin(w.setup, mut w.desk, mut visit, https)
 }
 
+/// How a visitor begins who speaks HTTP/2.
+priv const PRIOR: [u8; 16] = [80, 82, 73, 32, 42, 32, 72, 84, 84, 80, 47, 50, 46, 48, 13, 10]
+
 /// Answers every whole request in `s.rx`, one after the other, until one takes longer.
 priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    if w.clients[i].stream == 0 && w.clients[i].came.requests == 0 && s.rx.view_of().starts_with(PRIOR) {
+        // It speaks HTTP/2 without having asked.
+        w.carry(i, s.rx.view_of())
+        return
+    }
     s.out.clear()
     let at: u64 = 0
     // Whether the request in `s.visit` still has to be written down.
@@ -485,7 +520,7 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         w.clients[i].came.requests += 1
         let listener = w.clients[i].came.listener
         s.visit.start(w.clients[i].came, w.now)
-        if w.clients[i].line >= 0 { w.tell_facts(i, mut s.visit) }
+        if w.clients[i].came.is_tls { w.tell_facts(i, mut s.visit) }
         s.visit.id_high = w.setup.first.hash13_le(w.requests, 8)
         s.visit.id_low = w.setup.second.hash13_le(w.requests, 8)
         s.visit.starts_at = s.out.len()
@@ -619,7 +654,7 @@ fn Worker.push(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
     if w.clients[i].pace.step == 0 && !s.out.is_empty() && w.clients[i].tx.is_empty() {
         let filed = w.clients[i].end - w.clients[i].at
         if filed > 0 && w.fill_up(i, filed, mut s.out) { filed = w.clients[i].end - w.clients[i].at }
-        let sent = send_to(w.clients[i], s.out.view_of(), b"")
+        let sent = send_to(w.clients[i], mut w.carriers, s.out.view_of(), b"")
         if sent == FAILED {
             s.visit.ending = .Broken
             s.visit.sent = 0
@@ -699,7 +734,7 @@ priv fn Worker.drain(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net,
     w.rest(i)
 }
 
-priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if i >= w.clients.len() { return }
     let j = w.clients[i].job
     if j != NONE {
@@ -715,6 +750,7 @@ priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s:
     match w.clients[i].phase {
         .Free | .Waiting | .Tunnel => ()
         .Greeting => { w.greet(i, mut s) }
+        .Carrying => { w.on_carrier(i, event, mut s) }
         // One whose next request is here already gets its turn after this round.
         .Idle => { if event.readable && (w.clients[i].is_partial || w.clients[i].rx.is_empty()) { w.take_in(i, mut s) } }
         .Sending => { if event.writable || event.hangup || event.error { w.go_on(i) } }
@@ -722,6 +758,16 @@ priv fn Worker.on_client(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s:
         .Paused => { if event.hangup || event.error { w.close(i) } }
         .Draining | .Lingering => { if event.readable { w.drain(i, mut s) } }
     }
+}
+
+/// A free place in the table.
+fn Worker.new_client(mut w: Worker) -> u64 {
+    let i: u64 = w.free.pop() ?? NONE
+    if i == NONE {
+        w.clients.push(Client {})
+        i = w.clients.len() - 1
+    }
+    i
 }
 
 /// Lets in those who wait at a door.
@@ -733,11 +779,7 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
         if fd == NO_ROOM { w.close_doors() }
         if fd < 0 { return }
         let raw = fd.to_i32()
-        let i: u64 = w.free.pop() ?? NONE
-        if i == NONE {
-            w.clients.push(Client {})
-            i = w.clients.len() - 1
-        }
+        let i = w.new_client()
         w.connections += 1
         let came = Came { listener, number: w.connections }
         if sys.end_of(raw, true) is .Some((ip, port)) {
@@ -804,6 +846,8 @@ priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, s
             w.go_on(i)
         } else if w.clients[i].job != NONE {
             w.is_late(i, mut s)
+        } else if w.clients[i].phase == .Carrying {
+            w.end_carrier(i)
         } else {
             w.close(i)
         }
@@ -822,6 +866,7 @@ priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Pol
     w.ears.clear()
     for i in 0..w.clients.len() {
         if w.clients[i].phase == .Greeting { w.limit(i, MOMENT) }
+        if w.clients[i].phase == .Carrying { w.leave_carrier(i) }
         if w.clients[i].phase != .Idle { continue }
         if w.clients[i].came.requests > 0 && w.clients[i].rx.is_empty() { w.close(i) } else if w.clients[i].came.requests == 0 { w.limit(i, MOMENT) }
     }
@@ -879,7 +924,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
         for log in w.logs { if !log.lines.is_empty() && time > WRITTEN { time = WRITTEN } }
         // Their memory goes back soon, and so does that of requests, even if nobody comes any more.
         if (!w.desk.encoders.all.is_empty() || !w.is_trimmed || w.requests != w.seen) && time > 1000 { time = 1000 }
-        if !w.again.is_empty() { time = 0 }
+        if !w.again.is_empty() || !w.carriers.busy.is_empty() { time = 0 }
         let _ = std.sys.Poll.wait(mut w.poll, mut events, .Some(time * 1_000_000))?
         w.now = look(w.now)
         for event in events {
@@ -911,6 +956,7 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             w.clients[i].rx = std.bytes.Bytes.new()
             w.answer_all(i, mut s)
         }
+        w.serve_carriers(mut s)
         w.look_up()
         w.check_passwords()
         if w.now.steady >= w.soonest { w.look_around(mut s) }

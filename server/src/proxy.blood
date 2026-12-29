@@ -982,7 +982,7 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
             s.rx.clear()
             s.rx.push_bytes(w.clients[i].rx.view_of())
             w.clients[i].rx = std.bytes.Bytes.new()
-            w.clients[i].due = if w.clients[i].is_half && w.jobs[j].visit.head.is_http11 { w.now.steady } else { NEVER }
+            w.clients[i].due = if w.clients[i].is_half && w.jobs[j].visit.head.is_http11 && w.clients[i].stream == 0 { w.now.steady } else { NEVER }
             w.take_on(j, area, is_other, mut s, 0)
             return
         }
@@ -1034,7 +1034,7 @@ fn Worker.pass(mut w: Worker, i: u64, a: [u8], b: [u8]) -> bool needs { std.sys.
     if all == 0 { return true }
     let took: u64 = 0
     if w.clients[i].waits() == 0 && w.clients[i].pace.step == 0 {
-        let sent = send_to(w.clients[i], a, b)
+        let sent = send_to(w.clients[i], mut w.carriers, a, b)
         if sent == FAILED { return false }
         if sent > 0 { took = sent.to_u64() }
         w.clients[i].due = NEVER
@@ -1215,7 +1215,9 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
                 if http.same(s.head.name(all, number), "link") { push_field("link", s.head.value(all, number), mut s.out) }
             }
             s.out.push_bytes(b"\r\n")
-            let _ = w.pass(i, s.out.view_of(), b"")
+            // With HTTP/2 only a browser gets it that opens a page. Other programs may not know what it is.
+            let visit: view Visit = w.jobs[j].visit
+            if !visit.came.is_http2 || visit.method().eq(b"GET") && (visit.header("sec-fetch-dest") ?? b"").eq(b"document") { let _ = w.pass(i, s.out.view_of(), b"") }
         }
         at += s.head.used
     }
@@ -1494,11 +1496,11 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
     let i = w.jobs[j].client
     if w.jobs[j].rest is .Tunnel && i != NONE {
         w.jobs[j].app_done = true
-        if !is_clean || w.jobs[j].visitor_done {
+        if !is_clean {
             w.end_tunnel(j)
             return
         }
-        if w.clients[i].waits() == 0 { end_sending_to(w.clients[i]) }
+        if w.clients[i].waits() == 0 && w.end_tunnel_side(i) { return }
         w.limit(i, thousandths(w.setup.settings_of(w.jobs[j].area).times.half_closed).to_u64())
         w.tend(j)
         return
@@ -1542,6 +1544,16 @@ priv fn Worker.cut(mut w: Worker, j: u64, why: str, mut s: Scratch) needs { std.
     if w.clients[i].waits() == 0 { w.close(i) } else { w.tend(j) }
 }
 
+/// The visitor has all that the application had to say. True if the tunnel is over with that: the visitor has nothing more to say either,
+/// or cannot, because a stream of HTTP/2 that has ended takes nothing more.
+priv fn Worker.end_tunnel_side(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    end_sending_to(w.clients[i], mut w.carriers)
+    let j = w.clients[i].job
+    if w.clients[i].stream == 0 && !w.jobs[j].visitor_done { return false }
+    w.end_tunnel(j)
+    true
+}
+
 priv fn Worker.end_tunnel(mut w: Worker, j: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     w.jobs[j].is_over = true
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
@@ -1573,7 +1585,7 @@ fn Worker.has_passed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std
     }
     w.clients[i].due = NEVER
     if w.jobs[j].rest is .Tunnel {
-        if w.jobs[j].app_done { end_sending_to(w.clients[i]) }
+        if w.jobs[j].app_done && w.end_tunnel_side(i) { return }
         w.limit(i, w.silence(j))
     }
     w.tend(j)
@@ -1630,7 +1642,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
         if came == 0 {
             w.clients[i].is_half = true
             // It may only have stopped sending. Old clients would not understand the question.
-            if !w.jobs[j].is_begun && w.jobs[j].pending.is_none() && w.jobs[j].visit.head.is_http11 { w.limit(i, PROBED) }
+            if !w.jobs[j].is_begun && w.jobs[j].pending.is_none() && w.jobs[j].visit.head.is_http11 && w.clients[i].stream == 0 { w.limit(i, PROBED) }
         }
         w.tend(j)
         return

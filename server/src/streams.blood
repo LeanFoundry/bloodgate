@@ -1,0 +1,229 @@
+/// Visitors with HTTP/2. One connection carries many requests, and each of them has a place in the table of visitors, as if it had come on
+/// its own: what it sends and gets passes through [[http2.Connection]] instead of a socket.
+namespace bloodgate
+
+/// A connection with HTTP/2.
+struct Carrier {
+    connection: http2.Connection
+    /// Its place in the table of visitors, or `NONE`.
+    client: u64 = NONE
+    /// The places of its requests.
+    members: Vec<u64> = []
+    is_busy: bool = false
+    /// Nobody asks for anything, and the time for that runs.
+    is_quiet: bool = true
+}
+
+struct Carriers {
+    all: Vec<Carrier> = []
+    free: Vec<u64> = []
+    /// Those with something to do before the worker waits again.
+    busy: Vec<u64> = []
+}
+
+/// So often a connection may go on before it is the turn of the others.
+priv const PASSES: u64 = 32
+
+fn Carriers.touch(mut carriers: Carriers, c: u64) {
+    if carriers.all[c].is_busy { return }
+    carriers.all[c].is_busy = true
+    carriers.busy.push(c)
+}
+
+priv fn Carriers.release(mut carriers: Carriers, c: u64) {
+    carriers.all[c] = Carrier { connection: http2.Connection.none() }
+    carriers.free.push(c)
+}
+
+/// Sends both parts as a request's answer.
+fn Carriers.write(mut carriers: Carriers, client: Client, a: [u8], b: [u8]) -> i64 {
+    carriers.touch(client.carrier)
+    carriers.all[client.carrier].connection.write_stream(client.stream, a, b)
+}
+
+/// Nothing more goes to this request.
+fn Carriers.end(mut carriers: Carriers, client: Client) {
+    carriers.all[client.carrier].connection.end_stream(client.stream)
+    carriers.touch(client.carrier)
+}
+
+/// A request is over. What is missing of its answer never comes.
+fn Carriers.drop_member(mut carriers: Carriers, i: u64, client: Client) {
+    let c = client.carrier
+    carriers.all[c].connection.close_stream(client.stream)
+    let stay: Vec<u64> = []
+    for one in carriers.all[c].members { if one != i { stay.push(one) } }
+    carriers.all[c].members = stay
+    carriers.touch(c)
+}
+
+/// From now on, a connection speaks HTTP/2. `first` is what it has said already.
+fn Worker.carry(mut w: Worker, i: u64, first: [u8]) {
+    let c: u64 = w.carriers.free.pop() ?? NONE
+    let connection = http2.Connection.new(config.REQUEST_HEAD, w.setup.first.hash13_le(w.clients[i].came.number | 1u64 << 63, 8))
+    if w.is_leaving { connection.leave() }
+    if !first.is_empty() { let _ = connection.receive(first) }
+    let carrier = Carrier { connection, client: i }
+    if c == NONE {
+        w.carriers.all.push(move carrier)
+        c = w.carriers.all.len() - 1
+    } else {
+        w.carriers.all[c] = move carrier
+    }
+    w.clients[i].came.is_http2 = true
+    w.clients[i].carrier = c
+    w.clients[i].phase = .Carrying
+    w.carriers.touch(c)
+}
+
+/// Something has happened on a connection with HTTP/2.
+fn Worker.on_carrier(mut w: Worker, i: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let c = w.clients[i].carrier
+    w.carriers.touch(c)
+    if event.readable && w.clients[i].interest & R != 0 {
+        s.rx.clear()
+        let came = w.receive_from(i, mut s.rx)
+        if came == BLOCKED { return }
+        if came <= 0 {
+            w.close(i)
+            return
+        }
+        let _ = w.carriers.all[c].connection.receive(s.rx.view_of())
+    } else if event.hangup || event.error {
+        w.close(i)
+    }
+}
+
+/// Lets every connection go on that has something to do.
+fn Worker.serve_carriers(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let busy = std.mem.take(mut w.carriers.busy)
+    for c in busy {
+        w.carriers.all[c].is_busy = false
+        if w.carriers.all[c].client != NONE { w.serve_carrier(c, mut s) }
+    }
+}
+
+priv fn event_of(is_reading: bool) -> std.sys.PollEvent {
+    std.sys.PollEvent { token: std.sys.Token { raw: 0 }, readable: is_reading, writable: !is_reading, hangup: false, error: false }
+}
+
+priv fn Worker.serve_carrier(mut w: Worker, c: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let i = w.carriers.all[c].client
+    let is_moving = true
+    let rounds: u64 = 0
+    while is_moving && rounds < PASSES {
+        rounds += 1
+        is_moving = w.hear_streams(c, mut s)
+        while w.next_writer(c) is .Some(next) {
+            is_moving = true
+            w.carriers.all[c].connection.call(w.clients[next].stream)
+            w.on_client(next, event_of(false), mut s)
+            w.carriers.all[c].connection.call(0)
+        }
+        if w.carriers.all[c].connection.output.is_empty() { continue }
+        let sent = send_plainly(w.clients[i], w.carriers.all[c].connection.output.view_of(), b"")
+        if sent == FAILED {
+            w.close(i)
+            return
+        }
+        if sent > 0 { w.carriers.all[c].connection.output.consume(sent.to_u64()) }
+        // Those who waited for room may go on, unless the system takes no more for now.
+        is_moving = w.carriers.all[c].connection.output.is_empty()
+    }
+    if is_moving { w.carriers.touch(c) }
+    let waits = w.carriers.all[c].connection.output.len()
+    if waits == 0 && w.carriers.all[c].connection.is_finished() {
+        w.carriers.release(c)
+        w.clients[i].carrier = NONE
+        w.farewell(i)
+        return
+    }
+    let bits: u8 = if waits > 0 { W } else { 0 }
+    // Whoever does not take our answers is not heard either.
+    if waits < 2 * http2.AHEAD { bits |= R }
+    w.watch(i, bits)
+    if w.carriers.all[c].connection.len() > 0 {
+        w.carriers.all[c].is_quiet = false
+        w.clients[i].due = NEVER
+    } else if !w.carriers.all[c].is_quiet {
+        w.carriers.all[c].is_quiet = true
+        let time = if w.is_leaving { MOMENT } else { w.clients[i].limits.idle.to_u64() }
+        w.limit(i, time)
+    }
+}
+
+/// Begins new requests, ends those that the visitor has given up, and passes on what came for the others. False if there was nothing.
+priv fn Worker.hear_streams(mut w: Worker, c: u64, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let is_moving = false
+    let gone = std.mem.take(mut w.carriers.all[c].connection.gone)
+    for one in gone { if one < w.clients.len() && w.clients[one].carrier == c && w.clients[one].stream != 0 { w.close(one) } }
+    let fresh = std.mem.take(mut w.carriers.all[c].connection.fresh)
+    for stream in fresh {
+        is_moving = true
+        w.carriers.all[c].is_quiet = false
+        w.begin_stream(c, stream, mut s)
+    }
+    let members = w.carriers.all[c].members.clone()
+    for one in members {
+        if w.clients[one].carrier != c || w.clients[one].interest & R == 0 || !w.carriers.all[c].connection.can_read(w.clients[one].stream) { continue }
+        is_moving = true
+        w.on_client(one, event_of(true), mut s)
+    }
+    is_moving
+}
+
+/// Who may send now, and is wanted sooner than all others.
+priv fn Worker.next_writer(w: Worker, c: u64) -> Option<u64> {
+    let best = NONE
+    for one in w.carriers.all[c].members {
+        if w.clients[one].interest & W == 0 || !w.carriers.all[c].connection.can_write(w.clients[one].stream) { continue }
+        if best == NONE || w.carriers.all[c].connection.is_sooner(w.clients[one].stream, w.clients[best].stream) { best = one }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// Gives a new request a place, and reads it.
+priv fn Worker.begin_stream(mut w: Worker, c: u64, stream: u32, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let carrier = w.carriers.all[c].client
+    let i = w.new_client()
+    w.clients[i].carrier = c
+    w.clients[i].stream = stream
+    w.clients[i].phase = .Idle
+    w.clients[i].came = w.clients[carrier].came
+    w.clients[i].limits = w.clients[carrier].limits
+    w.clients[carrier].came.requests += 1
+    w.carriers.all[c].members.push(i)
+    w.carriers.all[c].connection.call_it(stream, i)
+    let time = w.clients[i].limits.head.to_u64()
+    w.limit(i, time)
+    w.take_in(i, mut s)
+}
+
+/// The connection is gone, and all its requests with it. Returns whether there were any.
+fn Worker.drop_carrier(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let c = w.clients[i].carrier
+    let members = w.carriers.all[c].members.clone()
+    for one in members { w.close(one) }
+    w.carriers.release(c)
+    !members.is_empty()
+}
+
+/// A connection has been quiet for too long, or does not take what it was told then.
+fn Worker.end_carrier(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let c = w.clients[i].carrier
+    if w.carriers.all[c].connection.is_finished() {
+        w.close(i)
+        return
+    }
+    w.carriers.all[c].connection.finish()
+    w.limit(i, LINGER)
+    w.carriers.touch(c)
+}
+
+/// The server ends. The visitor asks for nothing more here, and gets what it has asked for.
+fn Worker.leave_carrier(mut w: Worker, i: u64) {
+    let c = w.clients[i].carrier
+    w.carriers.all[c].connection.leave()
+    if w.carriers.all[c].is_quiet { w.limit(i, MOMENT) }
+    w.carriers.touch(c)
+}

@@ -587,6 +587,10 @@ int32_t bloodgate_tls_rules(int32_t side, int32_t oldest, int32_t newest, int32_
     wanted |= (wanted & OF_13 ? 0 : OF_13) | (wanted & OF_12 ? 0 : OF_12);
     s->rules = (struct rules){oldest, newest, is_safe, needs_client, wanted};
     s->has_http2 = has_http2;
+    if (!s->is_server && has_http2) {
+        static const uint8_t both[] = "\x02h2\x08http/1.1";
+        SSL_CTX_set_alpn_protos(s->ctx, both, sizeof both - 1);
+    }
     if (SSL_CTX_get_verify_mode(s->ctx) != SSL_VERIFY_NONE) {
         /* So a browser offers only certificates that will do. */
         STACK_OF(X509_NAME) *known = sk_X509_NAME_new_null();

@@ -82,7 +82,7 @@ priv fn door_for(own: config.Tls) -> i32 needs { std.sys.Fs, tls.Engine } fails 
         if is_first { side = trouble }
     }
     let needs_client: i32 = if own.clients is .Some(clients) && clients.1 { 1 } else { 0 }
-    let trouble = tls.Engine.rules(side, version_of(own.oldest), version_of(own.newest), if own.quantum_safe { 1 } else { 0 }, needs_client, 0, std.bytes.of_str(std.text.join(own.ciphers, ":")))
+    let trouble = tls.Engine.rules(side, version_of(own.oldest), version_of(own.newest), if own.quantum_safe { 1 } else { 0 }, needs_client, 1, std.bytes.of_str(std.text.join(own.ciphers, ":")))
     if trouble < 0 {
         let _ = tls.Engine.forget(side)
         fail Unfit { why: tls.trouble_of(trouble) }

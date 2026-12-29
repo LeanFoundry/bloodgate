@@ -183,6 +183,9 @@ pub fn Connection.new(limit: u64, number: u64) -> Connection {
     c
 }
 
+/// A place where no connection is.
+pub fn Connection.none() -> Connection { Connection { limit: 0, number: 0 } }
+
 priv fn push_u32(mut out: std.bytes.Bytes, n: u32) {
     out.push_byte((n >> 24).to_u8())
     out.push_byte((n >> 16 & 0xff).to_u8())
@@ -711,7 +714,7 @@ pub fn Connection.read_stream(mut c: Connection, id: u32, mut to: std.bytes.Byte
             to.push_bytes(c.streams[i].trailers.view_of())
             to.push_str("\r\n")
         } else if to.len() == before {
-            c.streams[i].is_told = true
+            // As often as somebody asks, like on a socket: it may come before the tunnel is open.
             return 0
         }
     }
@@ -784,6 +787,9 @@ priv fn Connection.write_part(mut c: Connection, i: u64, b: [u8]) -> Option<u64>
         }
     }
 }
+
+/// So much of `wanted` the stream would take now, if all of it is the content of its answer.
+pub fn Connection.room_for(c: Connection, id: u32, wanted: u64) -> u64 { if c.find(id) is .Some(i) { c.room(i, wanted) } else { 0 } }
 
 /// So much of `wanted` may leave now. A long body waits for its turn if somebody may want something sooner.
 priv fn Connection.room(c: Connection, i: u64, wanted: u64) -> u64 {
@@ -921,6 +927,13 @@ pub fn Connection.leave(mut c: Connection) {
     c.is_asked_to_leave = true
     c.write_leave(0x7fff_ffff, .Fine)
     c.frame(PING, 0, 0, LEAVING)
+}
+
+/// Ends a connection on which nothing happens.
+pub fn Connection.finish(mut c: Connection) {
+    if c.failure.is_some() { return }
+    c.write_leave(c.last, .Fine)
+    c.failure = .Some(.Fine)
 }
 
 /// Nothing more will come.

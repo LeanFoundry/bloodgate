@@ -1,0 +1,315 @@
+/// The server and visitors with HTTP/2, whom the test plays frame by frame.
+namespace bloodgate
+
+priv const DATA_FRAME: u8 = 0
+priv const HEAD_FRAME: u8 = 1
+priv const RESET_FRAME: u8 = 3
+priv const SETTINGS_FRAME: u8 = 4
+priv const LEAVE_FRAME: u8 = 7
+priv const ROOM_FRAME: u8 = 8
+
+/// What has come of one answer.
+priv struct Heard {
+    stream: u32 = 0
+    head: str = ""
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    is_over: bool = false
+    reset: i64 = -1
+}
+
+/// A visitor on one connection, with TLS or without.
+priv struct Browser {
+    guest: Guest
+    encoder: http2.Encoder = http2.Encoder.new()
+    decoder: http2.Decoder = http2.Decoder.new()
+    heard: Vec<Heard> = []
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    last: u32 = 0
+    /// It says that it has read what came, so that more can come.
+    reads: bool = true
+    left: i64 = -1
+    is_cut: bool = false
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, n: u64) { for shift in [24u64, 16, 8, 0] { out.push_byte((n >> shift & 255).to_u8()) } }
+
+priv fn Browser.sends(mut b: Browser, bytes: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = if b.guest.line >= 0 { tls.Engine.write(b.guest.line, bytes[at..], b"") } else { send(b.guest.socket, bytes[at..], b"") }
+        if n > 0 { at += n.to_u64() } else if n == BLOCKED { rest_a_little() } else { return }
+    }
+}
+
+priv fn Browser.frame(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let out = std.bytes.Bytes.new()
+    put_u32(mut out, payload.len() << 8 | kind.to_u64())
+    out.push_byte(flags)
+    put_u32(mut out, stream.to_u64())
+    out.push_bytes(payload)
+    b.sends(out.view_of())
+}
+
+priv fn Browser.allows(mut b: Browser, stream: u32, more: u64) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let out = std.bytes.Bytes.new()
+    put_u32(mut out, more)
+    b.frame(ROOM_FRAME, 0, stream, out.view_of())
+}
+
+priv fn browser(move guest: Guest) -> Browser needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let b = Browser { guest: move guest }
+    b.sends(http2.PREFACE)
+    b.frame(SETTINGS_FRAME, 0, 0, b"")
+    b
+}
+
+priv fn Browser.goes(b: Browser) needs { std.sys.Net, tls.Engine } {
+    if b.guest.line >= 0 { let _ = tls.Engine.close(b.guest.line) }
+    hang_up(b.guest.socket)
+}
+
+/// Comes without TLS, and says at once that it speaks HTTP/2.
+priv fn come_plainly(path: str) -> Browser needs { std.sys.Unix, std.sys.Net, std.sys.Clock, tls.Engine } {
+    for _ in 0..200 {
+        if (try std.sys.Unix.connect(path)) is .Ok(connection) { return browser(move Guest { line: -1, socket: std.os.into_raw(move connection) }) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    browser(move Guest { line: -1, socket: -1 })
+}
+
+priv fn Browser.starts(mut b: Browser, fields: Vec<(str, str)>, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let block = std.bytes.Bytes.new()
+    b.encoder.start(mut block)
+    for field in fields { b.encoder.field(std.bytes.of_str(field.0), std.bytes.of_str(field.1), mut block) }
+    b.last = if b.last == 0 { 1 } else { b.last + 2 }
+    b.heard.push(Heard { stream: b.last })
+    let flags: u8 = if is_whole { 5 } else { 4 }
+    let stream = b.last
+    b.frame(HEAD_FRAME, flags, stream, block.view_of())
+    b.heard.len() - 1
+}
+
+/// Asks for something, and gives the place of the answer in `heard`.
+priv fn Browser.asks_for(mut b: Browser, method: str, host: str, path: str, is_whole: bool) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    b.starts([(":method", method.clone()), (":scheme", "https"), (":authority", host.clone()), (":path", path.clone())], is_whole)
+}
+
+/// Reads what is here. False at the end of the connection.
+priv fn Browser.reads_on(mut b: Browser) -> bool needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let n: i64 = 0
+    if b.guest.line >= 0 {
+        let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
+        n = tls.Engine.read(b.guest.line, mut room)
+        if n > 0 { b.input.push_bytes(room.view_of()[0..n.to_u64()]) }
+    } else {
+        n = receive(b.guest.socket, mut b.input, 65536)
+    }
+    if n == BLOCKED {
+        rest_a_little()
+        return true
+    }
+    if n <= 0 { return false }
+    while b.input.len() >= 9 {
+        let head: Vec<u8> = b.input.view_of()[0..9].to_vec()
+        let length = head[0].to_u64() << 16 | head[1].to_u64() << 8 | head[2].to_u64()
+        if b.input.len() < 9 + length { break }
+        let payload: Vec<u8> = b.input.view_of()[9..9 + length].to_vec()
+        b.input.consume(9 + length)
+        let stream = head[5].to_u32() << 24 | head[6].to_u32() << 16 | head[7].to_u32() << 8 | head[8].to_u32()
+        b.takes(head[3], head[4], stream, payload)
+    }
+    true
+}
+
+priv fn Browser.takes(mut b: Browser, kind: u8, flags: u8, stream: u32, payload: [u8]) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let is_last = flags & 1 == 1
+    if kind == SETTINGS_FRAME && flags == 0 { b.frame(SETTINGS_FRAME, 1, 0, b"") }
+    if kind == 6 && flags == 0 { b.frame(6, 1, 0, payload) }
+    if kind == LEAVE_FRAME { b.left = payload[7].to_i64() }
+    if stream == 0 { return }
+    let at = (stream.to_u64() - 1) / 2
+    if at >= b.heard.len() { return }
+    if kind == RESET_FRAME {
+        b.heard[at].reset = payload[3].to_i64()
+        b.heard[at].is_over = true
+    }
+    if kind == HEAD_FRAME {
+        let fields = http2.Fields {}
+        let _ = b.decoder.read(payload, 100_000, mut fields)
+        for i in 0..fields.len() {
+            b.heard[at].head.push("${std.text.from_utf8_lossy(fields.name(i).to_vec())}: ${std.text.from_utf8_lossy(fields.value(i).to_vec())}\n")
+        }
+        b.heard[at].is_over = is_last
+    }
+    if kind == DATA_FRAME {
+        b.heard[at].body.push_bytes(payload)
+        b.heard[at].is_over = is_last
+        if b.reads && !payload.is_empty() {
+            b.allows(0, payload.len())
+            if !is_last { b.allows(stream, payload.len()) }
+        }
+    }
+}
+
+/// Waits until there is so much of an answer, or all of it. No answer here takes more than a few seconds.
+priv fn Browser.waits_for(mut b: Browser, at: u64, most: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    for _ in 0..8000 {
+        if b.heard[at].is_over || b.heard[at].body.len() >= most { break }
+        if !b.reads_on() { break }
+    }
+    std.text.from_utf8_lossy(b.heard[at].body.view_of().to_vec())
+}
+
+priv fn Browser.answer(mut b: Browser, at: u64) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } { b.waits_for(at, 0xffff_ffff) }
+
+priv fn Browser.gets(mut b: Browser, host: str, path: str) -> str needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    let at = b.asks_for("GET", host, path, true)
+    b.answer(at)
+}
+
+/// Waits for the end of the connection, and says why the server has left. -1 if it has not said so, or stays.
+priv fn Browser.sees_the_end(mut b: Browser) -> i64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+    for _ in 0..4000 { if !b.reads_on() { return b.left } }
+    -1
+}
+
+priv fn one_site(place: str, all: str) -> str {
+    let text = "workers 1\nuser root\ngroup app { unix:$place/app }\ngroup own { unix:$place/own }\nhttp://a.test {\n listen unix:$place/plain\n log requests \"{status} {request}\"\n compress off\n"
+    text = "$text timeout idle 400ms\n files www\n /facts respond 200 \"{protocol} {http2} {scheme}\"\n /app/* app http://app/\n /own/* app http://own/\n }\n"
+    "${text}site.test {\n listen unix:$place/door tls default\n certificate $all/site.pem $all/site.key\n files www\n /facts respond 200 \"{protocol} {http2} {scheme} {tls}\"\n}\n"
+}
+
+test "visitors come with HTTP/2" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let root = std.sys.Fs.read_link("/proc/self/cwd")?
+        let place = "$root/local/server-test-streams"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, plain) = ("$place/door", "$place/plain")
+        let large = "0123456789abcdef".repeat(100_000)
+        std.sys.write_text("$place/www/large.txt", large)?
+        std.sys.write_text("$place/a.conf", one_site(place, "$root/tls/tests"))?
+        let started: [i32; 3] = [0; 3]
+        defer { for at in 0u64..3 { if started[at] > 0 { let _ = sys.Linux.kill(started[at], sys.KILL) ?? 0 } } }
+        for which in 0u64..2 {
+            let app = sys.Linux.fork()?
+            if app == 0 {
+                if which == 0 { play("$place/app") } else { play_behind("$place/own") }
+                let _ = sys.Linux.leave(1)
+            }
+            started[which] = app
+        }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        started[2] = keeper
+
+        // With TLS, both agree on it before the first request.
+        let side = tls.Engine.side(0, tls.ANY, b"", b"", b"")
+        let _ = tls.Engine.rules(side, 0, 0, 0, 0, 1, b"")
+        let b = browser(move come_with_tls(door, side, "site.test"))
+        let said = b.gets("site.test", "/facts")
+        expect(said == "HTTP/2.0 h2 https TLSv1.3", "with TLS: $said")?
+        expect(b.gets("site.test", "/large.txt") == large, "a file with TLS")?
+        b.goes()
+
+        // Without TLS, the visitor simply begins with it. Many requests share the connection.
+        b = come_plainly(plain)
+        let asked: Vec<u64> = []
+        for n in 0..60 { asked.push(b.asks_for("GET", "a.test", if n % 3 == 0 { "/facts" } else if n % 3 == 1 { "/app/chunks" } else { "/app/large" }, true)) }
+        for n in 0..60 {
+            let got = b.answer(asked[n])
+            let is_right = if n % 3 == 0 { got == "HTTP/2.0 h2 http" } else if n % 3 == 1 { got == "hello world" } else { got.len() == 2_000_000 }
+            expect(is_right && b.heard[asked[n]].head.starts_with(":status: 200\n") && b.heard[asked[n]].reset == -1, "answer $n: ${got.len()} ${b.heard[asked[n]].head}")?
+            expect(!b.heard[asked[n]].head.contains("transfer-encoding") && !b.heard[asked[n]].head.contains("connection"), "what belongs to one connection stays there")?
+        }
+
+        // One that does not read holds up nobody else.
+        b.reads = false
+        let stalled = b.asks_for("GET", "a.test", "/large.txt", true)
+        let is_there = b.waits_for(stalled, 65535).len()
+        let small = b.asks_for("GET", "a.test", "/facts", true)
+        b.allows(0, 1000)
+        expect(is_there == 65535 && b.answer(small) == "HTTP/2.0 h2 http", "a small answer beside a large one: $is_there")?
+        b.reads = true
+        b.allows(0, 1 << 20)
+        b.allows(b.heard[stalled].stream, 1 << 20)
+        expect(b.answer(stalled) == large, "the large one goes on")?
+
+        // Uploads, with and without a length.
+        let upload = "0123456789".repeat(30_000)
+        let count = b.starts([(":method", "POST"), (":scheme", "http"), (":authority", "a.test"), (":path", "/own/count"), ("content-length", "300000")], false)
+        let echo = b.asks_for("POST", "a.test", "/app/head", false)
+        for at in 0..30 {
+            let part = std.bytes.of_str(upload)[at * 10_000..(at + 1) * 10_000]
+            let flags: u8 = if at == 29 { 1 } else { 0 }
+            for one in [count, echo] {
+                let stream = b.heard[one].stream
+                b.frame(DATA_FRAME, flags, stream, part)
+            }
+        }
+        expect(b.answer(count) == "300000", "an upload with a length")?
+        expect(b.answer(echo).lower().contains("transfer-encoding: chunked"), "an upload without one")?
+
+        // A tunnel, and a request beside it.
+        let tunnel = b.starts([(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "a.test"), (":path", "/app/upgrade")], false)
+        let stream = b.heard[tunnel].stream
+        b.frame(DATA_FRAME, 0, stream, b"first")
+        expect(b.waits_for(tunnel, 5) == "first" && b.heard[tunnel].head.starts_with(":status: 200\n"), "a tunnel: ${b.heard[tunnel].head}")?
+        expect(b.gets("a.test", "/facts") == "HTTP/2.0 h2 http", "beside a tunnel")?
+        b.frame(DATA_FRAME, 1, stream, b" second")
+        expect(b.answer(tunnel) == "first second" && b.heard[tunnel].reset == -1, "the end of a tunnel: ${b.heard[tunnel].reset} ${b.answer(tunnel)}")?
+
+        // Its end may come before the application has agreed.
+        let short = b.starts([(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "a.test"), (":path", "/app/upgrade")], false)
+        let early = b.heard[short].stream
+        b.frame(DATA_FRAME, 1, early, b"")
+        expect(b.answer(short) == "" && b.heard[short].reset == -1 && b.heard[short].is_over, "a tunnel that ends at once: ${b.heard[short].head}")?
+
+        // All that the application said arrives, even if both sides are done before the visitor has room for it.
+        b.reads = false
+        let slow = b.starts([(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "a.test"), (":path", "/app/upgrade")], false)
+        let narrow = b.heard[slow].stream
+        for at in 0u64..9 { b.frame(DATA_FRAME, if at == 8 { 1 } else { 0 }, narrow, std.bytes.of_str(upload)[at * 10_000..(at + 1) * 10_000]) }
+        let first = b.waits_for(slow, 65535).len()
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        b.reads = true
+        b.allows(0, 1 << 20)
+        b.allows(narrow, 1 << 20)
+        expect(first == 65535 && b.answer(slow) == upload[0..90_000] && b.heard[slow].reset == -1, "a tunnel for a slow visitor: $first ${b.heard[slow].body.len()} ${b.heard[slow].reset}")?
+
+        // Half an answer does not look like a whole one, and only this request ends.
+        let half = b.asks_for("GET", "a.test", "/app/cut", true)
+        expect(b.answer(half) == "half" && b.heard[half].reset == 2, "half an answer: ${b.heard[half].reset}")?
+        // Only a browser that opens a page hears what the page needs.
+        for kind in ["document", "empty"] {
+            let hint = b.starts([(":method", "GET"), (":scheme", "http"), (":authority", "a.test"), (":path", "/app/hint"), ("sec-fetch-dest", kind.clone())], true)
+            let _ = b.answer(hint)
+            expect(b.heard[hint].head.starts_with(":status: 103\nlink: </a.css>\n") == (kind == "document"), "a hint for $kind: ${b.heard[hint].head}")?
+        }
+        // Somebody changes their mind.
+        let late = b.asks_for("GET", "a.test", "/app/late", true)
+        expect(b.gets("a.test", "/app/count/soon") != "", "an answer beside a late one")?
+        let given_up = b.heard[late].stream
+        b.frame(RESET_FRAME, 0, given_up, b"\x00\x00\x00\x08")
+        expect(b.gets("a.test", "/facts") == "HTTP/2.0 h2 http", "after a request that was given up")?
+
+        // It ends when it is quiet, and says that nothing was wrong.
+        expect(b.sees_the_end() == 0, "a quiet connection: ${b.left}")?
+        b.goes()
+        b = come_plainly(plain)
+        b.allows(0, 0)
+        expect(b.sees_the_end() == 1, "a window that grows by nothing: ${b.left}")?
+        b.goes()
+
+        // The server ends. Whoever waits for an answer gets it before that.
+        b = come_plainly(plain)
+        let held = b.asks_for("GET", "a.test", "/app/count/soon", true)
+        expect(b.gets("a.test", "/facts") != "", "before the end")?
+        let _ = sys.Linux.kill(keeper, sys.TERM)?
+        expect(b.answer(held) != "" && b.heard[held].reset == -1 && b.sees_the_end() == 0, "the last answer: ${b.heard[held].head} ${b.left}")?
+        b.goes()
+        let log = std.text.from_utf8_lossy(std.sys.Fs.read("$place/requests")?)
+        expect(log.contains("200 GET /facts HTTP/2.0\n") && log.contains("499 GET /app/late HTTP/2.0\n"), "the log: $log")?
+    }
+}

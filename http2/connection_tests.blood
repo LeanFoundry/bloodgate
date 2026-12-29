@@ -165,7 +165,7 @@ test "requests are read as HTTP/1.1 writes them" {
     let _ = v.seen()
     let _ = v.say(7, "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: x\r\nx: y\r\n\r\nhi")
     let _ = v.server.receive(frame_of(DATA, LAST, 7, b"ho"))
-    check(v.heard(7) == "ho" && v.server.can_read(7) == false, "through the tunnel")?
+    check(v.heard(7) == "ho" && v.server.can_read(7) && v.server.read_stream(7, mut std.bytes.Bytes.new(), 10) == 0, "through the tunnel, whose end stays")?
     v.server.end_stream(7)
     got = v.seen()
     check(got == "HEADERS 7 4 :status=200 x=y\nDATA 7 0 2\nDATA 7 1 0", got)?

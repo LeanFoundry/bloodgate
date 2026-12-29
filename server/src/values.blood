@@ -429,8 +429,13 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .Method => { out.push_bytes(visit.method()) }
         .Scheme => { out.push_str(if visit.came.is_tls { "https" } else { "http" }) }
         .Https => { if visit.came.is_tls { out.push_str("on") } }
-        .Protocol => { if visit.is_read() { out.push_str(if visit.head.is_http11 { "HTTP/1.1" } else { "HTTP/1.0" }) } }
-        .Request => { out.push_bytes(visit.bytes.view_of()[0..visit.head.first]) }
+        .Protocol => { if visit.is_read() { out.push_str(if visit.came.is_http2 { "HTTP/2.0" } else if visit.head.is_http11 { "HTTP/1.1" } else { "HTTP/1.0" }) } }
+        .Request => {
+            // One that came with HTTP/2 has been written down as HTTP/1.1.
+            let is_http2 = visit.came.is_http2 && visit.head.first > 8
+            out.push_bytes(visit.bytes.view_of()[0..visit.head.first - (if is_http2 { 8u64 } else { 0u64 })])
+            if is_http2 { out.push_str("HTTP/2.0") }
+        }
         .RequestSize => { out.push_u64(visit.bytes.len() + visit.body) }
         .Id => {
             out.push_hex(visit.id_high, 16, .Lower)
@@ -505,7 +510,8 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .TlsClientSerial => { out.push_bytes(visit.fact(tls.SERIAL)) }
         .TlsClientPrint => { out.push_bytes(visit.fact(tls.PRINT)) }
         // Nobody can send a request with the first bytes here, because somebody else could send them again.
-        .TlsEarly | .Http2 => ()
+        .TlsEarly => ()
+        .Http2 => { if visit.came.is_http2 { out.push_str("h2") } }
         .Version => { out.push_str(VERSION) }
         .Process => { out.push_u64(sys.Linux.process().to_u64()) }
     }

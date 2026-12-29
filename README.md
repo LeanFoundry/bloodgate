@@ -76,6 +76,7 @@ bloodgate words                                        # lists every line of the
 - Files: ranges, conditional requests, folder listings, ready-made and live gzip and Brotli.
 - Reverse proxy: several addresses per application, retries, time limits, kept
   connections, WebSocket, streamed answers, HTTPS to the application.
+- HTTP/2 for visitors, with priorities and WebSocket.
 - HTTPS for visitors: TLS 1.2 and 1.3 with your own certificates, client certificates,
   session resumption, X25519MLKEM768.
 - Access: address lists, htpasswd logins, signed links, questions to a login
@@ -85,7 +86,7 @@ bloodgate words                                        # lists every line of the
 
 ## What is missing
 
-- HTTP/2, HTTP/3 and automatic certificates.
+- HTTP/3 and automatic certificates.
 - gRPC, `replace`, `metrics` and zstd. The server does not start with a line it cannot follow.
 - Health checks, and a Kubernetes ingress or gateway controller.
 - A reload closes idle kept connections. A request sent at that moment is lost.
@@ -107,7 +108,7 @@ The script fetches the Blood 0.0.25 compiler and builds
 
 ## jetgate and bloodgate
 
-jetgate came first and does far more: HTTPS with automatic certificates, HTTP/2,
+jetgate came first and does far more: HTTPS with automatic certificates,
 HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need
 those, use [jetgate](https://jetgate.io).
 

@@ -26,6 +26,7 @@ struct Came {
     to: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
     to_port: u16 = 0
     is_tls: bool = false
+    is_http2: bool = false
     /// It goes on with the session of an older one.
     is_resumed: bool = false
     /// The number of the rules that it was let in by.
