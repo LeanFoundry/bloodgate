@@ -14,6 +14,9 @@ struct Moment {
     date: [u8; 29] = [0; 29]
 }
 
+/// So many things [[tls.Engine]] tells about a connection.
+const FACTS: i32 = 9
+
 /// What is known about the connection that a request came on.
 @derive(Copy)
 struct Came {
@@ -23,6 +26,10 @@ struct Came {
     to: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0]))
     to_port: u16 = 0
     is_tls: bool = false
+    /// It goes on with the session of an older one.
+    is_resumed: bool = false
+    /// The number of the rules that it was let in by.
+    rules: u64 = NONE
     listener: u64 = 0
     number: u64 = 0
     requests: u64 = 0
@@ -64,6 +71,9 @@ enum Ending { Stays, Closes, Broken }
 /// Everything about a request. One of them serves many requests one after the other, and keeps its memory.
 struct Visit {
     came: Came = Came {}
+    /// What TLS says about it, one after the other, and where each part ends.
+    secure: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: [u16; 9] = [0; 9]
     began: Moment = Moment {}
     /// The last time that somebody has looked at the clock for it.
     now: Moment = Moment {}
@@ -153,9 +163,17 @@ struct Visit {
 @derive(Copy, Eq)
 enum Signature { Good, Over, Bad }
 
+/// A part of what TLS says about the connection, or nothing.
+fn Visit.fact(visit: Visit, which: i32) -> [u8] {
+    if !visit.came.is_tls { return b"" }
+    let at = which.to_u64()
+    visit.secure.view_of()[(if at == 0 { 0 } else { visit.ends[at - 1].to_u64() })..visit.ends[at].to_u64()]
+}
+
 /// Forgets everything about the last request.
 fn Visit.start(mut visit: Visit, came: Came, now: Moment) {
     visit.came = came
+    visit.secure.clear()
     visit.began = now
     visit.now = now
     visit.path_end = 0

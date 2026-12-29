@@ -1,4 +1,4 @@
-/// What encrypted connections to applications need, made once for all workers.
+/// What encrypted connections need, made once for all workers.
 namespace bloodgate
 
 /// Where the authorities of most systems are.
@@ -34,8 +34,70 @@ fn Setup.secure(mut setup: Setup) needs { std.sys.Fs, std.sys.Env, tls.Engine } 
     setup.sides = sides
 }
 
+/// Reads the certificates that visitors get. `sources` tells where they were named.
+fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.Fs, tls.Engine } fails { Unfit } {
+    if !setup.config.listeners.any({ listener => listener.tls }) { return }
+    setup.front = tls.Engine.side(1, tls.ANY, b"", b"", b"")
+    let kinds: Vec<config.Tls> = []
+    for site in setup.config.sites {
+        if site.tls.certificates.is_empty() {
+            setup.doors.push(-1)
+            setup.rules.push(NONE)
+            continue
+        }
+        // Neither the place nor the certificate says how strict a site is.
+        let kind = site.tls.clone()
+        kind.at = config.At {}
+        kind.certificates.clear()
+        let number: u64 = 0
+        while number < kinds.len() && kinds[number] != kind { number += 1 }
+        if number == kinds.len() { kinds.push(kind) }
+        setup.rules.push(number)
+        let side = door_for(site.tls) catch { Unfit { why } => {
+            setup.forget_sides()
+            fail Unfit { why: "${sources.place(site.tls.at)}: $why" }
+        } }
+        setup.doors.push(side)
+    }
+}
+
+priv fn door_for(own: config.Tls) -> i32 needs { std.sys.Fs, tls.Engine } fails { Unfit } {
+    let checks = tls.ANY
+    let authorities: Vec<u8> = []
+    if own.clients is .Some(clients) {
+        checks = tls.CHECKED_STRICTLY
+        authorities = file_for(clients.0, "")?
+    }
+    let side: i32 = -1
+    for files in own.certificates {
+        let chain = file_for(files.0, "")?
+        let key = file_for(files.1, "")?
+        let is_first = side < 0
+        let trouble = if is_first { tls.Engine.side(1, checks, authorities, chain, key) } else { tls.Engine.add(side, chain, key) }
+        if trouble < 0 {
+            let _ = tls.Engine.forget(side)
+            let name = if own.clients is .Some(clients) && is_first && trouble >= -3 { clients.0.clone() } else if trouble == -4 { files.0.clone() } else { files.1.clone() }
+            fail Unfit { why: "$name: ${tls.trouble_of(trouble)}" }
+        }
+        if is_first { side = trouble }
+    }
+    let needs_client: i32 = if own.clients is .Some(clients) && clients.1 { 1 } else { 0 }
+    let trouble = tls.Engine.rules(side, version_of(own.oldest), version_of(own.newest), if own.quantum_safe { 1 } else { 0 }, needs_client, 0, std.bytes.of_str(std.text.join(own.ciphers, ":")))
+    if trouble < 0 {
+        let _ = tls.Engine.forget(side)
+        fail Unfit { why: tls.trouble_of(trouble) }
+    }
+    side
+}
+
+priv fn version_of(version: config.Version) -> i32 { match version { .V12 => 12, .V13 => 13 } }
+
 /// Nobody makes new connections with these. Those that are open go on.
-fn Setup.forget_sides(setup: Setup) needs { tls.Engine } { for side in setup.sides { let _ = tls.Engine.forget(side) } }
+fn Setup.forget_sides(setup: Setup) needs { tls.Engine } {
+    for side in setup.sides { let _ = tls.Engine.forget(side) }
+    for side in setup.doors { let _ = tls.Engine.forget(side) }
+    let _ = tls.Engine.forget(setup.front)
+}
 
 priv fn Setup.asks_with_tls(setup: Setup, area: u64) -> bool {
     for is_other in [false, true] { if setup.app_of(area, is_other) is .Some(app) && app.tls { return true } }

@@ -940,6 +940,24 @@ int32_t bloodgate_tls_end(int32_t line) {
     return 0;
 }
 
+/* The other side shall see that something is missing: nobody says goodbye. */
+int32_t bloodgate_tls_cut(int32_t line) {
+    struct line *l = line_of(line);
+    if (!l)
+        return -1;
+    l->ending = 2;
+    return 0;
+}
+
+/* Whether what comes first on a socket is text, such as a request of somebody who does not speak TLS. */
+int32_t bloodgate_tls_begins(int32_t fd) {
+    uint8_t first;
+    ssize_t n = recv(fd, &first, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR))
+        return BLOCKED;
+    return n <= 0 ? FAILED : first >= 'A' && first <= 'Z';
+}
+
 /* Gives a line back. The socket stays open. */
 int32_t bloodgate_tls_close(int32_t line) {
     struct line *l = line_of(line);

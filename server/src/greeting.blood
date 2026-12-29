@@ -1,0 +1,112 @@
+/// Visitors who come with TLS: how they are let in, and how bytes go to them and come from them.
+namespace bloodgate
+
+/// Goes on with the greeting of a visitor at a door for TLS.
+fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    if w.clients[i].line < 0 {
+        let kind = tls.Engine.begins(w.clients[i].fd)
+        if kind.to_i64() == tls.BLOCKED { return }
+        if kind == tls.TEXT {
+            // It gets an answer, but not one of the site.
+            w.has_greeted(i, mut s)
+            return
+        }
+        if kind == tls.NO_TEXT { w.clients[i].line = tls.Engine.open(w.setup.front, w.clients[i].fd, b"", b"") }
+        if w.clients[i].line < 0 {
+            w.close(i)
+            return
+        }
+    }
+    let line = w.clients[i].line
+    let wanted = tls.Engine.shake(line)
+    if wanted == tls.WANTS_SITE && w.choose(i) { wanted = tls.Engine.shake(line) }
+    if wanted == tls.DONE {
+        w.clients[i].came.is_tls = true
+        w.clients[i].came.is_resumed = tls.Engine.is_resumed(line) != 0
+        w.has_greeted(i, mut s)
+    } else if wanted == tls.WANTS_READ {
+        w.watch(i, R)
+    } else if wanted == tls.WANTS_WRITE {
+        w.watch(i, W)
+    } else {
+        // It has got an alert. If bytes that nobody has read were left here, the system would take that back.
+        let _ = tls.Engine.close(line)
+        w.clients[i].line = -1
+        end_sending(w.clients[i].fd)
+        w.clients[i].phase = .Lingering
+        w.watch(i, R)
+        w.limit(i, LINGER)
+    }
+}
+
+/// From now on requests come, and the first one is often here already.
+priv fn Worker.has_greeted(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    w.clients[i].phase = .Idle
+    w.watch(i, R)
+    w.limit(i, if w.is_leaving { MOMENT } else { w.clients[i].limits.first() })
+    w.take_in(i, mut s)
+}
+
+/// Finds the site whose certificate a visitor gets: the one with the name that it wants, or the first one here, which refuses its requests.
+priv fn Worker.choose(mut w: Worker, i: u64) -> bool needs { tls.Engine } {
+    let hosts: view config.Hosts = w.setup.config.listeners[w.clients[i].came.listener].hosts
+    let room: [u8; 256] = [0; 256]
+    let length = tls.Engine.fact(w.clients[i].line, tls.NAME, mut room)
+    if length < 0 { return false }
+    for at in 0..length.to_u64() { room[at] = http.small(room[at]) }
+    let found = if length == 0 { hosts.any() } else { hosts.find(w.setup.config.engines, room[0..length.to_u64()]) }
+    if found.is_none() { found = hosts.any() }
+    let .Some(target) = found else { return false }
+    w.clients[i].came.rules = w.setup.rules[target.site]
+    w.clients[i].limits = limits_of(w.setup.settings_of(w.setup.config.sites[target.site].area).times)
+    tls.Engine.choose(w.clients[i].line, w.setup.doors[target.site]) == 0
+}
+
+/// Notes what is known about the connection of a request, for the values that tell it.
+fn Worker.tell_facts(mut w: Worker, i: u64, mut visit: Visit) needs { tls.Engine } {
+    if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }
+    for which in 0..FACTS {
+        let length = tls.Engine.fact(w.clients[i].line, which, mut w.plain.slice_mut(0, MOST_OF_A_FACT))
+        if length > 0 { visit.secure.push_bytes(w.plain.view_of()[0..length.to_u64()]) }
+        visit.ends[which.to_u64()] = visit.secure.len().to_u16()
+    }
+}
+
+/// Names in certificates may be long.
+priv const MOST_OF_A_FACT: u64 = 4096
+
+/// Reads what a visitor with TLS has sent into `w.plain`.
+priv fn Worker.decrypt(mut w: Worker, i: u64) -> i64 needs { tls.Engine } {
+    if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }
+    tls.Engine.read(w.clients[i].line, mut w.plain)
+}
+
+/// Adds what a visitor has sent to `rx`, as [[receive]] does.
+fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+    if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut rx, CHUNK) }
+    let came = w.decrypt(i)
+    if came > 0 { rx.push_bytes(w.plain.view_of()[0..came.to_u64()]) }
+    came
+}
+
+/// Adds it to what it has sent before.
+fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.Engine } {
+    if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut w.clients[i].rx, CHUNK) }
+    let came = w.decrypt(i)
+    if came > 0 { w.clients[i].rx.push_bytes(w.plain.view_of()[0..came.to_u64()]) }
+    came
+}
+
+/// Sends both parts to a visitor, as [[send]] does.
+fn send_to(client: Client, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+    if client.line < 0 { send(client.fd, a, b) } else { tls.Engine.write(client.line, a, b) }
+}
+
+/// Sends a part of a file to a visitor.
+fn Worker.send_part_to(mut w: Worker, i: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine } {
+    if w.clients[i].line < 0 { return send_part(w.clients[i].fd, file, at, len) }
+    if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }
+    let count = sys.Linux.read_at(file, mut w.plain, at) ?? 0
+    if count <= 0 { return FAILED }
+    tls.Engine.write(w.clients[i].line, w.plain.view_of()[0..std.num.min(count.to_u64(), len)], b"")
+}

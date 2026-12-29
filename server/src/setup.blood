@@ -19,6 +19,12 @@ struct Setup {
     counting: Vec<std.crypto.SipKey> = []
     /// For each of the settings the side of [[tls.Engine]] that asks its application, or -1.
     sides: Vec<i32> = []
+    /// For each site the side that visitors with TLS get, or -1.
+    doors: Vec<i32> = []
+    /// For each site a number that all sites with the same rules for them share.
+    rules: Vec<u64> = []
+    /// The side that they come to first, or -1 if nobody listens for them.
+    front: i32 = -1
 }
 
 /// A header line whose value is known only when the answer is.

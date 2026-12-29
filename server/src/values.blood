@@ -493,9 +493,19 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .AppConnect => { if visit.reply.is_reached { push_seconds(visit.reply.connected, mut out) } }
         .AppHead => { if visit.reply.status > 0 { push_seconds(visit.reply.head, mut out) } }
         .AppSize => { if visit.reply.status > 0 { out.push_u64(visit.reply.size) } }
-        .TlsQuantum => { out.push_str("no") }
-        .Tls | .TlsCipher | .TlsName | .TlsGroup | .TlsResumed | .TlsEarly => ()
-        .TlsClient | .TlsClientName | .TlsClientIssuer | .TlsClientSerial | .TlsClientPrint | .Http2 => ()
+        .Tls => { out.push_bytes(visit.fact(tls.VERSION)) }
+        .TlsCipher => { out.push_bytes(visit.fact(tls.CIPHER)) }
+        .TlsName => { out.push_bytes(visit.fact(tls.NAME)) }
+        .TlsGroup => { out.push_bytes(visit.fact(tls.GROUP)) }
+        .TlsQuantum => { out.push_str(if visit.fact(tls.GROUP).eq(b"X25519MLKEM768") { "yes" } else { "no" }) }
+        .TlsResumed => { if visit.came.is_tls { out.push_byte(if visit.came.is_resumed { 'r' } else { '.' }) } }
+        .TlsClient => { if visit.came.is_tls { out.push_str(if visit.fact(tls.PRINT).is_empty() { "NONE" } else { "SUCCESS" }) } }
+        .TlsClientName => { out.push_bytes(visit.fact(tls.SUBJECT)) }
+        .TlsClientIssuer => { out.push_bytes(visit.fact(tls.ISSUER)) }
+        .TlsClientSerial => { out.push_bytes(visit.fact(tls.SERIAL)) }
+        .TlsClientPrint => { out.push_bytes(visit.fact(tls.PRINT)) }
+        // Nobody can send a request with the first bytes here, because somebody else could send them again.
+        .TlsEarly | .Http2 => ()
         .Version => { out.push_str(VERSION) }
         .Process => { out.push_u64(sys.Linux.process().to_u64()) }
     }

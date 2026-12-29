@@ -1,0 +1,236 @@
+/// The server and visitors who come with TLS, whom the test plays.
+namespace bloodgate
+
+priv fn rest_a_little() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+
+/// A visitor on one encrypted connection.
+priv struct Guest {
+    line: i32
+    socket: i32
+}
+
+/// Connects, and waits until the handshake is over. It may fail.
+priv fn come_with_tls(path: str, side: i32, name: str) -> Guest needs { std.sys.Unix, std.sys.Clock, tls.Engine } {
+    for _ in 0..200 {
+        match (try std.sys.Unix.connect(path)) {
+            .Ok(connection) => {
+                let socket = std.os.into_raw(move connection)
+                let guest = Guest { line: tls.Engine.open(side, socket, std.bytes.of_str(name), b"door"), socket }
+                for _ in 0..2000 {
+                    let wanted = tls.Engine.shake(guest.line)
+                    if wanted != tls.WANTS_READ && wanted != tls.WANTS_WRITE { break }
+                    rest_a_little()
+                }
+                return guest
+            }
+            .Err(_) => { std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 }) }
+        }
+    }
+    Guest { line: -1, socket: -1 }
+}
+
+priv fn Guest.goes(guest: Guest) needs { std.sys.Net, tls.Engine } {
+    let _ = tls.Engine.close(guest.line)
+    hang_up(guest.socket)
+}
+
+priv fn Guest.says(guest: Guest, text: str) needs { std.sys.Clock, tls.Engine } {
+    let at: u64 = 0
+    while at < text.len() {
+        let n = tls.Engine.write(guest.line, std.bytes.of_str(text)[at..], b"")
+        if n > 0 { at += n.to_u64() } else if n == tls.BLOCKED { rest_a_little() } else { return }
+    }
+}
+
+/// Reads until there is so much, or until the server ends it. The last word says how it has ended: 0 if it was said, -2 if it was not.
+priv fn Guest.hears(guest: Guest, most: u64) -> (str, i64) needs { std.sys.Clock, tls.Engine } {
+    let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
+    let all = std.bytes.Bytes.new()
+    let end: i64 = tls.BLOCKED
+    for _ in 0..5000 {
+        let n = tls.Engine.read(guest.line, mut room)
+        if n > 0 { all.push_bytes(room.view_of()[0..n.to_u64()]) } else if n == tls.BLOCKED { rest_a_little() } else {
+            end = n
+            break
+        }
+        if all.len() >= most { break }
+    }
+    (std.text.from_utf8_lossy(all.into_vec()), end)
+}
+
+/// One request on a connection of its own, and all of the answer.
+priv fn ask_with_tls(path: str, side: i32, name: str, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock, tls.Engine } {
+    let guest = come_with_tls(path, side, name)
+    defer { guest.goes() }
+    guest.says(request)
+    guest.hears(0xffff_ffff).0
+}
+
+priv fn body_after(answer: str) -> str {
+    let at = answer.find("\r\n\r\n") ?? return "no head: $answer"
+    answer[at + 4..answer.len()].clone()
+}
+
+priv fn page_from(path: str, host: str) -> str { "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n" }
+
+/// Plays an application: it says what it has got, or sends a lot, or turns into a tunnel that gives everything back.
+priv fn play_behind(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net } {
+    let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    while (try std.sys.Unix.accept(door)) is .Ok(connection) {
+        if (sys.Linux.fork() ?? -1) == 0 {
+            let all = std.bytes.Bytes.new()
+            let need = 0xffff_ffffu64
+            while all.len() < need && (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {
+                let text = std.text.from_utf8_lossy(all.view_of().to_vec())
+                let end = text.find("\r\n\r\n") ?? continue
+                let head = text[0..end].clone()
+                need = end + 4
+                for line in head.split("\r\n") {
+                    if (line.starts_with("content-length: ") || line.starts_with("Content-Length: ")) { need += std.num.parse_u64(line[16..line.len()]) ?? 0 }
+                }
+            }
+            let text = std.text.from_utf8_lossy(all.view_of().to_vec())
+            if text.contains("/tunnel ") {
+                std.sys.Net.send(connection, b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: own\r\n\r\n") ?? ()
+                let more = std.bytes.Bytes.new()
+                while (std.sys.Net.recv_upto(connection, mut more, 65536) ?? 0) > 0 {}
+                std.sys.Net.send(connection, std.bytes.of_str("back: ${std.text.from_utf8_lossy(more.into_vec())}")) ?? ()
+            } else if text.contains("/half ") {
+                std.sys.Net.send(connection, b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234") ?? ()
+            } else {
+                let body = if text.contains("/large ") { "0123456789".repeat(300_000) } else if text.contains("/count ") { "${all.len() - (text.find("\r\n\r\n") ?? 0) - 4}" } else { text.clone() }
+                std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")) ?? ()
+            }
+            let _ = std.sys.Net.shutdown_write(connection) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// The configuration of the test. `word` is in the answer to /facts.
+priv fn four_sites(place: str, all: str, word: str) -> str {
+    let (door, plain) = ("$place/door", "$place/plain")
+    let facts = "{tls} {tls.cipher} {tls.group} {tls.quantum} {tls.name} {tls.resumed} {tls.client} {scheme}"
+    let text = "workers 1\nuser root\ngroup app { unix:$place/app }\n"
+    text = "${text}site.test {\n listen unix:$door tls default\n certificate $all/site.pem $all/site.key\n header Strict-Transport-Security max-age=1\n"
+    text = "$text files www\n /facts respond 200 \"$word $facts\"\n /app/* app http://app\n /slow.txt {\n speed 2m\n files www\n }\n }\n"
+    text = "${text}same.test {\n listen unix:$door tls\n certificate $all/deep.pem $all/deep.key\n respond 200 same\n }\n"
+    text = "${text}safe.test {\n listen unix:$door tls\n certificate $all/site.pem $all/site.key\n tls quantum-safe\n respond 200 safe\n }\n"
+    text = "${text}known.test {\n listen unix:$door tls\n certificate $all/site.pem $all/site.key\n client-certificates $all/ca.pem\n"
+    "$text respond 200 \"{tls.client} {tls.client.name} {tls.client.issuer} {tls.client.serial} {tls.client.print}\"\n }\nhttp://bare.test {\n listen unix:$plain\n respond 200 \"$facts\"\n}\n"
+}
+
+test "visitors come with TLS" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let root = std.sys.Fs.read_link("/proc/self/cwd")?
+        let place = "$root/local/server-test-visitors"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/www")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, plain) = ("$place/door", "$place/plain")
+        let all = "$root/tls/tests"
+        let large = "0123456789abcdef".repeat(200_000)
+        std.sys.write_text("$place/www/large.txt", large)?
+        std.sys.write_text("$place/www/slow.txt", large[0..300_000].clone())?
+        std.sys.write_text("$place/a.conf", four_sites(place, all, "one"))?
+        let started: [i32; 2] = [0; 2]
+        defer { for at in 0u64..2 { if started[at] > 0 { let _ = sys.Linux.kill(started[at], sys.KILL) ?? 0 } } }
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play_behind("$place/app")
+            let _ = sys.Linux.leave(1)
+        }
+        started[0] = app
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        started[1] = keeper
+
+        let stranger = tls.Engine.side(0, tls.ANY, b"", b"", b"")
+        let checking = tls.Engine.side(0, tls.CHECKED, std.sys.Fs.read("$all/ca.pem")?, b"", b"")
+        let friend = tls.Engine.side(0, tls.ANY, b"", std.sys.Fs.read("$all/site.pem")?, std.sys.Fs.read("$all/site.key")?)
+
+        let said = body_after(ask_with_tls(door, checking, "site.test", page_from("/facts", "site.test")))
+        expect(said == "one TLSv1.3 TLS_AES_128_GCM_SHA256 X25519MLKEM768 yes site.test . NONE https", "the first: $said")?
+        said = body_after(ask_with_tls(door, checking, "SITE.test", page_from("/facts", "site.test")))
+        expect(said.contains(" yes SITE.test ") || said.contains(" yes site.test "), "a name in large letters: $said")?
+        said = body_after(ask_with_tls(door, checking, "site.test", page_from("/facts", "site.test")))
+        expect(said.contains(" site.test r NONE "), "a session goes on: $said")?
+        expect(body_after(talk(plain, page_from("/", "bare.test"))) == "   no    http", "without TLS")?
+
+        // All of this on one connection, and more than one request at once.
+        let guest = come_with_tls(door, checking, "site.test")
+        guest.says("GET /facts HTTP/1.1\r\nHost: site.test\r\n\r\nGET /facts HTTP/1.1\r\nHost: site.test\r\n\r\nGET /large.txt HTTP/1.1\r\nHost: site.test\r\n\r\n")
+        let (got, _) = guest.hears(large.len() + 500)
+        expect(got.contains(large) && got.split("HTTP/1.1 200 OK").len() == 4, "three answers: ${got.len()} ${if got.len() > 900 { "" } else { got.clone() }}")?
+        guest.says("GET /large.txt HTTP/1.1\r\nHost: site.test\r\nRange: bytes=100000-299999\r\n\r\n")
+        expect(guest.hears(200_100).0.ends_with(large[100_000..300_000].clone()), "a part of a file")?
+        guest.says("GET /app/large HTTP/1.1\r\nHost: site.test\r\n\r\n")
+        expect(guest.hears(3_000_100).0.ends_with("0123456789".repeat(300_000)), "a large answer of an application")?
+        let upload = "0123456789".repeat(100_000)
+        guest.says("POST /app/count HTTP/1.1\r\nHost: site.test\r\nContent-Length: ${upload.len()}\r\n\r\n$upload")
+        expect(guest.hears(1).0.ends_with("\r\n\r\n1000000"), "a large request")?
+        guest.says(page_from("/app/x", "site.test"))
+        let (last, end) = guest.hears(0xffff_ffff)
+        expect(last.contains("-Proto: https"), "the application knows how the visitor came: $last")?
+        expect(end == 0, "the server says that it is over: $end")?
+        guest.goes()
+
+        // An answer that breaks off must not look like a whole one.
+        guest = come_with_tls(door, checking, "site.test")
+        guest.says(page_from("/app/half", "site.test"))
+        let (half, cut) = guest.hears(0xffff_ffff)
+        expect(half.ends_with("01234") && cut == tls.FAILED, "half an answer: $cut $half")?
+        guest.goes()
+
+        expect(body_after(ask_with_tls(door, checking, "site.test", page_from("/slow.txt", "site.test"))) == large[0..300_000], "a file with a speed")?
+
+        guest = come_with_tls(door, checking, "site.test")
+        guest.says("GET /app/tunnel HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade\r\nUpgrade: own\r\n\r\n")
+        expect(guest.hears(1).0.starts_with("HTTP/1.1 101 "), "a tunnel")?
+        guest.says("over tls")
+        let _ = tls.Engine.end(guest.line)
+        expect(guest.hears(0xffff_ffff).0 == "back: over tls", "both ways, and one of them ends first")?
+        guest.goes()
+
+        // Each name has its rules, and nobody gets in through the door of another one.
+        expect(body_after(ask_with_tls(door, stranger, "same.test", page_from("/", "same.test"))) == "same", "another name")?
+        guest = come_with_tls(door, checking, "site.test")
+        guest.says("GET / HTTP/1.1\r\nHost: same.test\r\n\r\n")
+        expect(guest.hears(1).0.starts_with("HTTP/1.1 200 "), "a site with the same rules")?
+        for name in ["safe.test", "known.test", "nobody.test"] {
+            guest.says("GET / HTTP/1.1\r\nHost: $name\r\n\r\n")
+            expect(guest.hears(1).0.starts_with("HTTP/1.1 421 ") == (name != "nobody.test"), "the door of another site to $name")?
+        }
+        guest.goes()
+        expect(body_after(ask_with_tls(door, stranger, "safe.test", page_from("/", "safe.test"))) == "safe", "a safe key exchange")?
+        expect(ask_with_tls(door, stranger, "known.test", page_from("/", "known.test")) == "", "a stranger")?
+        said = body_after(ask_with_tls(door, friend, "known.test", page_from("/", "known.test")))
+        expect(said.starts_with("SUCCESS CN=site CN=Test authority 603EC8E661D46FB5DFBCD2E6A7C3DFD8AA6F6F2D ") && said.split(" ")[5].len() == 40, "a friend: $said")?
+
+        // Whoever does not speak TLS hears where to go, without what the site says about its answers.
+        let sent = talk(door, page_from("/a?b", "site.test"))
+        expect(sent.starts_with("HTTP/1.1 301 ") && sent.contains("\r\nlocation: https://site.test/a?b\r\n") && !sent.contains("rict-"), "plain HTTP: $sent")?
+        expect(talk(door, "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 308 "), "the same with a body")?
+        expect(talk(door, "\u{17}\u{3}\u{3}\u{0}\u{5}hello").starts_with("\u{15}"), "no greeting gets an alert")?
+
+        // A mistake changes nothing. The session goes on with the next configuration, and with another certificate.
+        std.sys.write_text("$place/a.conf", four_sites(place, all, "two").replace("$all/site.key", "$all/deep.key"))?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        expect(body_after(ask_with_tls(door, stranger, "site.test", page_from("/facts", "site.test"))).starts_with("one "), "a key of another certificate")?
+        std.sys.write_text("$place/a.conf", four_sites(place, all, "two").replace("$all/site.", "$all/self."))?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        for _ in 0..200 {
+            said = body_after(ask_with_tls(door, stranger, "site.test", page_from("/facts", "site.test")))
+            if said.starts_with("two ") { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+        }
+        expect(said.starts_with("two ") && said.contains(" site.test r NONE "), "after a change: $said")?
+        expect(ask_with_tls(door, checking, "same.test", page_from("/", "site.test")) == "", "the new certificate is shown")?
+    }
+}

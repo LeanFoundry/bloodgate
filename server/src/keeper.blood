@@ -9,6 +9,8 @@ priv const SOON: u64 = 5000
 priv const SHORT: u64 = 1000
 /// How long workers may take to end once they have to.
 priv const LAST: u64 = 1000
+/// In billionths of a second.
+priv const HOUR: u64 = 3_600_000_000_000
 
 /// A worker, as its keeper sees it.
 struct Mate {
@@ -63,7 +65,7 @@ fn folder_for(path: str) -> str needs { std.sys.Fs } {
 priv fn here() -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/self/cwd") ?? "." }
 
 /// Reads a configuration. It says everything that is wrong with it, or that this server cannot do.
-priv fn read_configuration(path: str) -> config.Config needs { std.sys.Fs } fails { Unfit } {
+priv fn read_configuration(path: str) -> (config.Config, config.Sources) needs { std.sys.Fs } fails { Unfit } {
     let checked = config.check(path, config.Options {})
     if !checked.is_fine() { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
     let .Some(model) = checked.config.clone() else { fail Unfit { why: std.text.trim_end(checked.report(path, false)) } }
@@ -73,7 +75,7 @@ priv fn read_configuration(path: str) -> config.Config needs { std.sys.Fs } fail
         for one in absent { text = "$text\n  $one" }
         fail Unfit { why: text }
     }
-    model
+    (model, checked.sources.clone())
 }
 
 priv fn open_logs(model: config.Config) -> Vec<Log> needs { sys.Linux } fails { Unfit } {
@@ -207,7 +209,7 @@ fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } 
 
 /// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was.
 priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
-    let model = read_configuration(k.path)?
+    let (model, sources) = read_configuration(k.path)?
     let said = if (model.workers ?? k.workers) != k.workers { "What stands behind \"workers\" counts from the next start on.\n" } else { "" }
     let logs = open_logs(model)?
     let doors = open_doors(model, k.doors, k.workers) catch { Shut { why } => {
@@ -216,6 +218,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.secure()?
+    setup.open_to_tls(sources)?
     setup.count_by(k.counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
@@ -360,7 +363,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     let signals = sys.Linux.signals() catch { std.os.Errno { code } => {
         fail Unfit { why: "the system does not hand over signals: ${said_by_system(code)}" }
     } }
-    let model = read_configuration(path)?
+    let (model, sources) = read_configuration(path)?
     let rights: Option<Rights> = .None
     if sys.Linux.user() == 0 {
         rights = find_rights(model.user, std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") catch { Unknown { why } => {
@@ -374,6 +377,7 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     if rights is .Some(own) { for line in own.complain(model) { announce(line) } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.secure()?
+    setup.open_to_tls(sources)?
     let counting = std.crypto.SipKey.random() catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     setup.count_by(counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
@@ -396,6 +400,11 @@ priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs
         for one in k.empty { if one.1 < (next ?? 0xffff_ffff_ffff_ffff) { next = .Some(one.1) } }
         let wait: Option<u64> = .None
         if next is .Some(next) { wait = .Some((if next > now { next - now } else { 0 }) * 1_000_000 + 1_000_000) }
+        if k.setup is .Some(setup) && setup.front >= 0 {
+            // The workers that start from now on get today's key for sessions, and nobody keeps an old one.
+            let _ = tls.Engine.renew(std.sys.Clock.wall().ns / 1_000_000_000)
+            if wait.is_none() { wait = .Some(HOUR) }
+        }
         events.clear()
         let _ = std.sys.Poll.wait(mut poll, mut events, wait)?
         while true {

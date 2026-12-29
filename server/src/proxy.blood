@@ -1034,7 +1034,7 @@ fn Worker.pass(mut w: Worker, i: u64, a: [u8], b: [u8]) -> bool needs { std.sys.
     if all == 0 { return true }
     let took: u64 = 0
     if w.clients[i].waits() == 0 && w.clients[i].pace.step == 0 {
-        let sent = send(w.clients[i].fd, a, b)
+        let sent = send_to(w.clients[i], a, b)
         if sent == FAILED { return false }
         if sent > 0 { took = sent.to_u64() }
         w.clients[i].due = NEVER
@@ -1498,7 +1498,7 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
             w.end_tunnel(j)
             return
         }
-        if w.clients[i].waits() == 0 { end_sending(w.clients[i].fd) }
+        if w.clients[i].waits() == 0 { end_sending_to(w.clients[i]) }
         w.limit(i, thousandths(w.setup.settings_of(w.jobs[j].area).times.half_closed).to_u64())
         w.tend(j)
         return
@@ -1573,7 +1573,7 @@ fn Worker.has_passed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std
     }
     w.clients[i].due = NEVER
     if w.jobs[j].rest is .Tunnel {
-        if w.jobs[j].app_done { end_sending(w.clients[i].fd) }
+        if w.jobs[j].app_done { end_sending_to(w.clients[i]) }
         w.limit(i, w.silence(j))
     }
     w.tend(j)
@@ -1622,7 +1622,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
     }
     if !w.jobs[j].reads() {
         // Its next requests have to wait for their turn.
-        let came = receive(w.clients[i].fd, mut w.clients[i].rx, CHUNK)
+        let came = w.receive_more(i)
         if came == FAILED {
             w.close(i)
             return
@@ -1636,7 +1636,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
         return
     }
     s.rx.clear()
-    let came = receive(w.clients[i].fd, mut s.rx, CHUNK)
+    let came = w.receive_from(i, mut s.rx)
     if came == BLOCKED { return }
     if came <= 0 {
         // Nobody can answer half a request.
@@ -1679,13 +1679,15 @@ priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sy
     let j = w.clients[i].job
     let u = w.jobs[j].up
     s.out.clear()
-    let came = receive(w.clients[i].fd, mut s.out, CHUNK)
+    let came = w.receive_from(i, mut s.out)
     if came == BLOCKED { return }
     if came > 0 {
         w.jobs[j].visit.body += came.to_u64()
         w.limit(i, w.silence(j))
         w.to_app(u, mut s)
-        return
+        // The end may have come with the last bytes, and nothing else will wake this worker for it.
+        if w.clients[i].job != j || w.clients[i].line < 0 || tls.Engine.is_over(w.clients[i].line) == 0 { return }
+        came = 0
     }
     w.jobs[j].visitor_done = true
     if came == FAILED || w.jobs[j].app_done {

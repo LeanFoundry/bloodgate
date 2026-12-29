@@ -14,7 +14,6 @@ priv fn miss_of(app: config.App, mut all: Vec<str>, title: str) {
 fn missing(model: config.Config) -> Vec<str> {
     let all: Vec<str> = []
     for listener in model.listeners {
-        if listener.tls { add(mut all, "TLS for visitors, at ${listener.address.written()}", "") }
         if listener.proxy { add(mut all, "the PROXY protocol, at ${listener.address.written()}", "") }
     }
     if !model.dns.is_empty() { add(mut all, "dns", "") }

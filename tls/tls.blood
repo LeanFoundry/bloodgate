@@ -20,6 +20,8 @@ pub extern service Engine {
     fn choose(line: i32, side: i32) -> i32 = "bloodgate_tls_choose"
     fn fact(line: i32, which: i32, mut into: [u8]) -> i32 = "bloodgate_tls_fact"
     fn renew(time: i64) -> i32 = "bloodgate_tls_renew"
+    fn begins(socket: i32) -> i32 = "bloodgate_tls_begins"
+    fn cut(line: i32) -> i32 = "bloodgate_tls_cut"
 }
 
 /// What [[Engine.shake]] says.
@@ -28,6 +30,10 @@ pub const WANTS_READ: i32 = 1
 pub const WANTS_WRITE: i32 = 2
 /// The visitor has said which name it wants, and [[Engine.choose]] has to say whose certificate it gets. Only on a side without one.
 pub const WANTS_SITE: i32 = 3
+
+/// What [[Engine.begins]] sees at a socket before anything is read: text, or something else, or nothing yet ([[BLOCKED]]), or the end ([[FAILED]]).
+pub const TEXT: i32 = 1
+pub const NO_TEXT: i32 = 0
 
 /// What [[Engine.fact]] tells about a line, as text. It gives the length, which is 0 if there is nothing to tell.
 pub const NAME: i32 = 0
