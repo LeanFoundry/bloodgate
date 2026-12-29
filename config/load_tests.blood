@@ -120,11 +120,17 @@ test "names of this machine have no certificate" {
     for address in ["127.0.0.1:3000", "[::1]:3000", "127.0.0.1:3001"] { assert own.contains(address) }
 }
 
+test "an address that somebody chose is not narrowed" {
+    assert good("localhost { listen [::1]:81; respond 200 }")?.listeners.all({ listener => !listener.is_narrowed })
+}
+
 test "only names of this machine keep others out" {
     let inside: Vec<str> = ["127.0.0.1:81", "[::1]:81"]
     let everybody: Vec<str> = ["0.0.0.0:81", "[::]:81"]
     for text in ["localhost:81 { respond 200 }", "a.localhost:81, *.localhost:81 { respond 200 }", "[::1]:81, 127.0.0.1:81 { respond 200 }"] {
-        assert addresses(good(text)?) == inside
+        let config = good(text)?
+        assert addresses(config) == inside
+        assert config.listeners.all({ listener => listener.is_narrowed })
     }
     for text in [
         // Others may come for one of the names.

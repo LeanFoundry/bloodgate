@@ -164,7 +164,7 @@ priv fn add_doors(model: config.Config, before: Vec<Door>, workers: u64, mut all
                 .Err(e) => {
                     // Many machines have no IPv6, and nobody has asked for it.
                     let is_any = one.is_v6() && one.ip() == std.sys.SocketAddr.unspecified_v6(0).ip()
-                    if is_any && (code_of(e) == std.os.EAFNOSUPPORT || code_of(e) == std.os.EADDRNOTAVAIL) { continue }
+                    if (is_any || one.is_v6() && model.listeners[listener].is_narrowed) && (code_of(e) == std.os.EAFNOSUPPORT || code_of(e) == std.os.EADDRNOTAVAIL) { continue }
                     fail shut(wanted, e, one.port())
                 }
             }

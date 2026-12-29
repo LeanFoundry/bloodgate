@@ -406,8 +406,11 @@ fn Loader.stay_inside(mut loader: Loader) {
         let are_ours = hosts.ends.all({ end => is_this_machine(end.0) }) && hosts.exact.keys().all({ host => is_this_machine(host) })
         let inside: Address = if ip is .V4(_) { .Ip(LOOPBACK, port) } else { .Ip(LOOPBACK_6, port) }
         let is_chosen = loader.chosen.contains(loader.config.listeners[i].address)
-        if are_ours && !is_chosen && !loader.ports.contains(inside) { loader.config.listeners[i].address = inside }
+        if are_ours && !is_chosen && !loader.ports.contains(inside) {
+            loader.config.listeners[i].address = inside
+            loader.config.listeners[i].is_narrowed = true
+        }
     }
 }
 
-const LOOPBACK_6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))
+pub const LOOPBACK_6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]))

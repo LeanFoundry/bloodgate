@@ -21,6 +21,37 @@ test "processors are counted, and folders found" {
     assert folder_of("a") == "."
 }
 
+/// The names of the doors that a configuration opens, or why it opens none.
+priv fn doors_of(text: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux } fails { std.sys.IoError } {
+    let checked = provide { std.sys.MemFs } {
+        std.sys.write_text("/x.conf", text)?
+        config.check("/x.conf", config.Options {})
+    }
+    let .Some(model) = checked.config.clone() else { return checked.report("/x.conf", false) }
+    match (try open_doors(model, [], 1)) {
+        .Ok(doors) => {
+            let names = ""
+            for door in doors {
+                names = "$names ${door.name}"
+                door.close()
+            }
+            names
+        }
+        .Err(shut) => shut.why.clone()
+    }
+}
+
+test "names of this machine do without IPv6, and an address that somebody asked for does not" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live } {
+        let has_v6 = (try open_one(std.sys.SocketAddr.from_ip(config.LOOPBACK_6, 38991), false))
+        let is_there = has_v6 is .Ok(_)
+        if has_v6 is .Ok(socket) { hang_up(socket) }
+        assert doors_of("localhost:38991 { respond 200 }")? == (if is_there { " 127.0.0.1:38991 [::1]:38991" } else { " 127.0.0.1:38991" })
+        let chosen = doors_of("localhost { listen [::1]:38991; respond 200 }")?
+        assert if is_there { chosen == " [::1]:38991" } else { chosen.starts_with("cannot listen on [::1]:38991") }
+    }
+}
+
 test "advice about a socket does not speak of ports" {
     for code in [std.os.EADDRINUSE, std.os.EACCES] {
         assert advice(code, 80).contains("ort") && !advice(code, 0).contains("ort")

@@ -42,6 +42,8 @@ pub struct Listener {
     /// Another server in front says who the client is, with the PROXY protocol.
     pub proxy: bool
     pub hosts: Hosts = Hosts {}
+    /// Nobody has written this address. It stands for all addresses, because the sites have names that only this machine can mean.
+    pub is_narrowed: bool = false
 }
 
 /// Which site belongs to a name.
