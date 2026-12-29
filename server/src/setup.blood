@@ -2,7 +2,7 @@
 /// A configuration with everything that is worth making once and not for each request.
 namespace bloodgate
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 struct Setup {
     config: config.Config
