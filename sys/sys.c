@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
@@ -390,6 +391,13 @@ static int32_t given_up(int line) {
 static int patience(int line, uint32_t seconds) {
     struct timeval time = {.tv_sec = seconds};
     return setsockopt(line, SOL_SOCKET, SO_RCVTIMEO, &time, sizeof time) | setsockopt(line, SOL_SOCKET, SO_SNDTIMEO, &time, sizeof time);
+}
+
+/* Confirms at once what has come. An application that writes in small pieces holds back the next one until then, and the kernel would
+   wait 40 ms for something to send along. */
+int32_t bloodgate_confirm(int32_t line) {
+    int yes = 1;
+    return setsockopt(line, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof yes);
 }
 
 /* Where a server hears what its operator wants. */

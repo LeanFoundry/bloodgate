@@ -54,6 +54,8 @@ pub extern service Linux {
     fn reach(path: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_reach"
     fn again(what: i32) -> i32 fails { std.os.Errno } = "bloodgate_again"
     fn only(keep: i32) -> i32 fails { std.os.Errno } = "bloodgate_only"
+    /// Tells the other end at once that all of it has come. Else it may wait for that with the rest.
+    fn confirm(line: i32) -> i32 = "bloodgate_confirm"
     fn office(name: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_office"
     fn caller(office: i32, seconds: u32) -> i32 fails { std.os.Errno } = "bloodgate_caller"
     fn call(name: [u8], process: i32, seconds: u32) -> i32 fails { std.os.Errno } = "bloodgate_call"

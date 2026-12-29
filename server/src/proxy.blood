@@ -1234,7 +1234,10 @@ priv fn Worker.read_up(mut w: Worker, u: u64, is_last: bool, mut s: Scratch) nee
         // The end came with it, and nobody will say so again.
         if w.ups[u].line >= 0 && tls.Engine.is_over(w.ups[u].line) != 0 { continue }
         // Less than what was asked for: there is nothing more at the moment.
-        if came.to_u64() < enough { break }
+        if came.to_u64() < enough {
+            if is_head && w.ups[u].fd >= 0 { let _ = sys.Linux.confirm(w.ups[u].fd) }
+            break
+        }
         if w.jobs[j].client != NONE && w.clients[w.jobs[j].client].waits() > w.jobs[j].ahead { break }
     }
     w.tend(j)

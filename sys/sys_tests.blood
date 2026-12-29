@@ -194,3 +194,15 @@ test "a file in memory is written and read" {
         let _ = Linux.close(file)
     }
 }
+
+test "what has come over TCP can be confirmed at once" {
+    provide { Linux, std.sys.Net.Live } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move door) }
+        let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?
+        let line = std.os.into_raw(move near)
+        assert Linux.confirm(line) == 0
+        let _ = Linux.close(line)
+        assert Linux.confirm(-1) == -1
+    }
+}
