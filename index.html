@@ -61,6 +61,8 @@
 <section id="memory">
   <h2 class="ts-title">Memory</h2>
   <div class="grid three"><article><h3>At rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:5.2%"></i><b>4.5 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:12.5%"></i><b>10.9 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:6.5%"></i><b>5.7 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>87.2 MB</b></dd></div></dl></article><article><h3>Streaming</h3><p>256 streams at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:3.8%"></i><b>6.4 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:9.8%"></i><b>16.3 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>9.9 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>167.1 MB</b></dd></div></dl></article><article><h3>API</h3><p>64 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:4.7%"></i><b>5.2 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:11.6%"></i><b>13.0 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>6.6 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>111.7 MB</b></dd></div></dl></article></div>
+  <p class="note" id="pod">In a Kubernetes pod, lighttpd needs a little less memory until many visitors come at once.</p>
+  <div class="grid three"><article><h3>Pod at rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.1 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:85.4%"></i><b>3.5 MB</b></dd></div></dl></article><article><h3>Pod with few visitors</h3><p>mixed load, 32 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.7 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:91.5%"></i><b>4.3 MB</b></dd></div></dl></article><article><h3>Pod with many visitors</h3><p>mixed load, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:55.6%"></i><b>6.5 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>11.7 MB</b></dd></div></dl></article></div>
 </section>
 
 <section id="method">
@@ -73,6 +75,7 @@
     <div><dt>Connections</dt><dd>64, where the chart names no other number. With HTTP/2, 10 requests at a time on each.</dd></div>
     <div><dt>Result</dt><dd>The median of 5 rounds of 2 seconds; 15 rounds for the style sheet that is not compressed, and 11 for HTTP/2. The slowest and fastest round of a server differ by up to 51%. No request failed.</dd></div>
     <div><dt>Memory</dt><dd>Proportional set size (PSS) of all processes of a server, at its highest</dd></div>
+    <div><dt>Pods</dt><dd>One container per server, limited to one core, on the same base image. The median of 5 new pods.</dd></div>
   </dl>
   <p class="note">We ran these tests ourselves, on one machine. Your files and hardware will give other numbers. <a href="https://github.com/LeanFoundry/bloodgate/tree/main/bench">Run them yourself</a>.</p>
 </section>
