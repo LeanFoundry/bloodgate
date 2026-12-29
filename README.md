@@ -16,21 +16,21 @@ jetgate's Rust. It is an independent project with fewer functions; see
 
 ## Speed and memory
 
-Static files from an app frontend, and an API behind the proxy. Every server ran
-with one worker on one core, with the same routes, headers, limits and access log.
+Static files, and an API behind the proxy. Every server ran with one worker on
+one core, with the same routes, headers, limits and access log.
 
-| | bloodgate | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
+| | bloodgate 0.1.1 | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
 | --- | ---: | ---: | ---: | ---: |
-| Style sheet, 53 KB, gzip file ready | 68,434/s | 20,549/s | 16,618/s | |
-| API answer, 1 KB of JSON | 16,124/s | 6,130/s | 8,558/s | 6,476/s |
-| Streamed answer, 256 at a time | 2,227/s | 1,889/s | 2,154/s | 1,982/s |
-| API, streams and files mixed | 9,838/s | 5,483/s | 6,553/s | |
-| Memory at rest | 4.4 MB | 27.2 MB | 6.3 MB | 88.0 MB |
+| API, streams and files mixed | 11,183/s | 9,875/s | 7,687/s | |
+| Style sheet, 53 KB, gzip file ready | 64,732/s | 38,755/s | 66,801/s | |
+| API answer, 1 KB of JSON | 19,088/s | 17,203/s | 10,852/s | 6,332/s |
+| Streamed answer, 256 at a time | 2,244/s | 2,212/s | 2,207/s | 2,049/s |
+| Memory at rest | 4.0 MB | 11.4 MB | 5.5 MB | 87.6 MB |
 
 AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-29, the best of 3 rounds of
 2 seconds, no failed requests. Traefik serves no files. The
 [website](https://leanfoundry.github.io/bloodgate/#benchmarks) has all loads,
-and how they were measured.
+and [bench](bench/README.md) has the scripts.
 
 ## Install
 
