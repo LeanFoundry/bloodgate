@@ -22,7 +22,7 @@
 <section class="open">
   <div class="offer">
     <h1 class="ts-title">A small, fast web server and reverse proxy</h1>
-    <p>One 4.7 MB program for Linux, written in <a href="https://blood-lang.org">Blood</a> and inspired by <a href="https://github.com/blackshrub/jetgate">jetgate</a>.</p>
+    <p>One 4.9 MB program for Linux, written in <a href="https://blood-lang.org">Blood</a> and inspired by <a href="https://github.com/blackshrub/jetgate">jetgate</a>.</p>
     <a class="button" href="https://github.com/LeanFoundry/bloodgate/releases/latest">Download bloodgate</a>
   </div>
   <figure>
@@ -149,7 +149,7 @@ BLOOD_CC=clang-16 ./build.sh</code></pre>
 <section id="jetgate">
   <h2 class="ts-title">Inspired by jetgate</h2>
   <p class="lead"><a href="https://github.com/blackshrub/jetgate">jetgate</a> is a web server in Rust, and it came first. bloodgate takes over its configuration language and its way to explain mistakes, and much of the code is translated from it. The server around that is a new design.</p>
-  <table><thead><tr><td></td><th scope="col">bloodgate</th><th scope="col">jetgate</th></tr></thead><tbody><tr><th scope="row">Code without tests</th><td>22,563 lines</td><td>66,798 lines</td></tr><tr><th scope="row">Program</th><td>4.7 MB</td><td>18.2 MB</td></tr><tr><th scope="row">Build from nothing</th><td>28 s, with BoringSSL</td><td>108 s</td></tr><tr><th scope="row">Build after changing one line</th><td>3.2 s</td><td>68 s</td></tr></tbody></table>
+  <table><thead><tr><td></td><th scope="col">bloodgate</th><th scope="col">jetgate</th></tr></thead><tbody><tr><th scope="row">Code without tests</th><td>22,562 lines</td><td>66,798 lines</td></tr><tr><th scope="row">Program</th><td>4.9 MB</td><td>18.2 MB</td></tr><tr><th scope="row">Build from nothing</th><td>28 s, with BoringSSL</td><td>108 s</td></tr><tr><th scope="row">Build after changing one line</th><td>3.2 s</td><td>68 s</td></tr></tbody></table>
   <p class="note">jetgate is larger because it does far more: automatic certificates, HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need those, <a href="https://jetgate.io">use jetgate</a>. Measured with 8 build jobs at jetgate’s commit 017d456 of 2026-12-28. We have not compared the speed of the two servers in these tests.</p>
   <p class="note">bloodgate is an independent project, not maintained or endorsed by jetgate’s authors. That commit was under the Apache License 2.0; nothing comes from later versions, which have another license.</p>
 </section>
