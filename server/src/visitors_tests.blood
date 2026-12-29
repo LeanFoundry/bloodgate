@@ -229,6 +229,10 @@ test "visitors come with TLS" {
         expect(talk(door, "POST / HTTP/1.1\r\nHost: site.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").starts_with("HTTP/1.1 308 "), "the same with a body")?
         expect(talk(door, "\u{17}\u{3}\u{3}\u{0}\u{5}hello").starts_with("\u{15}"), "no greeting gets an alert")?
 
+        // A connection that is encrypted cannot go to another worker. It has one more answer, as before the change.
+        let stays = come_with_tls(door, stranger, "site.test")
+        stays.says("GET /facts HTTP/1.1\r\nHost: site.test\r\n\r\n")
+        expect(stays.hears(1).0.contains("\r\n\r\none "), "it is kept")?
         // A mistake changes nothing. The session goes on with the next configuration, and with another certificate.
         std.sys.write_text("$place/a.conf", four_sites(place, all, "two").replace("$all/site.key", "$all/deep.key"))?
         let _ = sys.Linux.kill(keeper, sys.HUP)?
@@ -241,6 +245,10 @@ test "visitors come with TLS" {
             if said.starts_with("two ") { break }
             std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
         }
+        stays.says("GET /facts HTTP/1.1\r\nHost: site.test\r\n\r\n")
+        let (one_more, how) = stays.hears(0xffff_ffff)
+        expect(one_more.contains("\r\n\r\none ") && one_more.contains("onnection: close\r\n") && how == 0, "one more answer: $how $one_more")?
+        stays.goes()
         expect(said.starts_with("two ") && said.contains(" site.test r NONE "), "after a change: $said")?
         expect(ask_with_tls(door, checking, "same.test", page_from("/", "site.test")) == "", "the new certificate is shown")?
     }

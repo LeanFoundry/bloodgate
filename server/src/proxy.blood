@@ -1208,7 +1208,7 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
     w.clients[i].job = NONE
     w.free_job(j)
     if !is_in { w.clients[i].lingers = true }
-    if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving || w.clients[i].lingers { w.clients[i].is_last = true }
+    if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) || w.clients[i].lingers { w.clients[i].is_last = true }
     if given is .Drop {
         s.visit.ending = .Broken
         note(w.setup, mut w.logs, mut s.visit, w.now)
@@ -1533,7 +1533,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     }
     w.jobs[j].visit.count_status(w.setup)
     if !w.jobs[j].is_in { w.clients[i].lingers = true }
-    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving || w.clients[i].lingers || is_open && !is_new && pressed.length.is_none()
+    let is_last = !w.jobs[j].visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) || w.clients[i].lingers || is_open && !is_new && pressed.length.is_none()
     if is_tunnel {
         w.clients[i].is_last = true
         w.clients[i].lingers = false

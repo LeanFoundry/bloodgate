@@ -31,6 +31,8 @@ pub extern service Linux {
     fn line(mut one: i32, mut other: i32) -> i32 fails { std.os.Errno } = "bloodgate_line"
     fn tell(line: i32, word: u64, with: i32) -> i32 fails { std.os.Errno } = "bloodgate_tell"
     fn hear(line: i32, mut word: u64, mut with: i32) -> i32 fails { std.os.Errno } = "bloodgate_hear"
+    fn hand(line: i32, with: i32, bytes: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_hand"
+    fn take(line: i32, mut with: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "bloodgate_take"
     fn open(folder: i32, name: [u8], ways: u32) -> i32 fails { std.os.Errno } = "bloodgate_open"
     fn status(of: i32, mut to: Status) -> i32 fails { std.os.Errno } = "bloodgate_status"
     fn status_at(folder: i32, name: [u8], follows: i32, mut to: Status) -> i32 fails { std.os.Errno } = "bloodgate_status_at"

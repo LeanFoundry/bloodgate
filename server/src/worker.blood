@@ -9,6 +9,8 @@ priv const DOORS: u64 = 0xffff_ffff_0000
 priv const LINE: u64 = 0xffff_ffff_ffff
 /// Another worker has room for a request that waits here.
 priv const BELL: u64 = 0xffff_ffff_fffd
+/// A worker that leaves has a visitor for this one.
+priv const VISITORS: u64 = 0xffff_ffff_fffc
 /// So much is read at once.
 const CHUNK: u64 = 65536
 /// Answers to requests that came together leave together, until there is so much of them.
@@ -23,6 +25,8 @@ priv const DRAINED: u64 = 65536
 const LINGER: u64 = 2000
 /// How long somebody who has only just come may take to say something when the server ends.
 const MOMENT: u64 = 1000
+/// After a change, a visitor with TLS can still ask here for so long. Its keys cannot go to another worker.
+const STAYS: u64 = 5000
 /// So often in a second some of an answer with a speed leaves.
 const STEPS: u64 = 10
 /// What was asked for is written down at least this often.
@@ -38,12 +42,15 @@ priv const QUIET: u64 = 60_000
 priv const OFTEN: u64 = 5000
 
 /// Words of the keeper. The number of a log is added to the last one.
+/// Others have the new configuration.
 const LEAVE: u64 = 1
 const STOP: u64 = 2
 /// Somebody has paused an application.
 const PAUSES: u64 = 3
 /// All lines of the logs until now have to be written.
 const WRITTEN_DOWN: u64 = 4
+/// The server ends, so nobody goes on with the visitors.
+const END: u64 = 5
 const REOPEN: u64 = 0x1_0000
 
 @derive(Copy, Eq)
@@ -209,6 +216,10 @@ struct Worker {
     /// When memory went back last.
     trimmed: u64 = 0
     is_leaving: bool = false
+    /// The ends of a line through which visitors go from old workers to new ones: where to give them, and where to take them.
+    passage: (i32, i32)
+    /// Others go on with those who wait for nothing.
+    hands_on: bool = false
     /// An application was paused, and has to be let go.
     has_paused: bool = false
     /// Nobody comes in before this, or 0.
@@ -455,11 +466,13 @@ priv fn Worker.rest(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.
         return
     }
     // Whoever has said goodbye asks for nothing more.
-    if w.is_leaving || w.clients[i].line >= 0 && tls.Engine.is_over(w.clients[i].line) != 0 {
+    let is_over = w.clients[i].line >= 0 && tls.Engine.is_over(w.clients[i].line) != 0
+    if is_over || w.is_leaving && !w.hands_on {
         w.close(i)
         return
     }
-    let time = w.clients[i].limits.idle.to_u64()
+    if w.hand_on(i) { return }
+    let time = if w.is_leaving { STAYS } else { w.clients[i].limits.idle.to_u64() }
     w.limit(i, time)
     w.watch(i, R)
 }
@@ -566,7 +579,7 @@ priv fn Worker.answer_all(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys
         } else {
             at += s.visit.head.used
             at += w.skip_body(i, s.visit.head, s.rx.view_of()[at..])
-            if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.is_leaving { w.clients[i].is_last = true }
+            if !s.visit.head.keeps_alive || w.clients[i].limits.idle == 0 || w.lets_go(i) { w.clients[i].is_last = true }
         }
         if w.clients[i].lingers { w.clients[i].is_last = true }
         if given is .Drop {
@@ -814,11 +827,7 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
         let _ = sys.Linux.add(OPEN, 1)
         let _ = sys.Linux.add(CAME, 1)
         w.clients[i].came = came
-        let any = w.setup.config.listeners[listener].hosts.any()
-        if any is .Some(target) {
-            let area = w.setup.config.sites[target.site].area
-            w.clients[i].limits = limits_of(w.setup.settings_of(area).times)
-        }
+        w.clients[i].limits = w.limits_at(listener)
         w.meet(i)
         if w.setup.config.listeners[listener].proxy {
             w.clients[i].phase = .Unnamed
@@ -827,6 +836,13 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
         }
         if (try std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: i }, wants(R))) is .Err(_) { w.close(i) }
     }
+}
+
+/// How long whoever comes in there may take, until it says which site it wants.
+fn Worker.limits_at(w: Worker, listener: u64) -> Limits {
+    let any = w.setup.config.listeners[listener].hosts.any()
+    if any is .Some(target) { return limits_of(w.setup.settings_of(w.setup.config.sites[target.site].area).times) }
+    Limits {}
 }
 
 /// From now on, whatever comes is from the visitor.
@@ -888,10 +904,13 @@ priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, s
 }
 
 /// Nobody else comes in, and whoever has an answer leaves.
-priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
-    if w.is_leaving { return }
-    w.is_leaving = true
-    w.end_checks()
+priv fn Worker.leave(mut w: Worker, hands_on: bool) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    w.hands_on = hands_on
+    if !w.is_leaving {
+        w.is_leaving = true
+        w.end_checks()
+        std.sys.Poll.deregister(mut w.poll, w.passage.1) ?? ()
+    }
     for ear in w.ears {
         std.sys.Poll.deregister(mut w.poll, ear.descriptor) ?? ()
         hang_up(ear.descriptor)
@@ -900,7 +919,11 @@ priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Pol
     for i in 0..w.clients.len() {
         if w.clients[i].phase == .Greeting || w.clients[i].phase == .Unnamed { w.limit(i, MOMENT) }
         if w.clients[i].phase == .Carrying { w.leave_carrier(i) }
-        if w.clients[i].phase != .Idle { continue }
+        if w.clients[i].phase != .Idle || w.hand_on(i) { continue }
+        if hands_on {
+            w.limit(i, STAYS)
+            continue
+        }
         if w.clients[i].came.requests > 0 && w.clients[i].rx.is_empty() { w.close(i) } else if w.clients[i].came.requests == 0 { w.limit(i, MOMENT) }
     }
 }
@@ -916,10 +939,10 @@ priv fn Worker.listen(mut w: Worker) -> bool needs { std.sys.Net, std.sys.Fs, st
         } }
         // Without a keeper nobody would ever end this worker.
         if heard == 0 || word == STOP { return false }
-        if word == LEAVE && !w.is_leaving {
-            w.leave()
+        if word == LEAVE || word == END {
+            w.leave(word == LEAVE)
             // The keeper waits for this.
-            let _ = sys.Linux.tell(w.line, LEAVE, -1) ?? 0
+            let _ = sys.Linux.tell(w.line, word, -1) ?? 0
         }
         if word == PAUSES { w.has_paused = true }
         if word == WRITTEN_DOWN {
@@ -944,15 +967,16 @@ priv fn Worker.write_logs(mut w: Worker) needs { sys.Linux } {
 }
 
 /// Answers visitors until the keeper says that it is enough.
-fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32, place: u64, workers: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { std.sys.IoError } {
+fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32, passage: (i32, i32), place: u64, workers: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { std.sys.IoError } {
     let ups_of = Upstream.new(setup.config)
-    let w = Worker { setup, ups_of, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
+    let w = Worker { setup, ups_of, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, passage, logs, now: look(Moment {}) }
     // All workers of a configuration begin with the same keys, and would count the same numbers for requests out of them.
     w.setup.first = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
     w.setup.second = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
     w.begin_checks(place, workers)
     let s = Scratch { rx: std.bytes.Bytes.with_capacity(2 * CHUNK), out: std.bytes.Bytes.with_capacity(2 * CHUNK) }
     std.sys.Poll.register(mut w.poll, line, std.sys.Token { raw: LINE }, wants(R))?
+    std.sys.Poll.register(mut w.poll, passage.1, std.sys.Token { raw: VISITORS }, wants(R))?
     if sys.Linux.bell() >= 0 { std.sys.Poll.register(mut w.poll, sys.Linux.bell(), std.sys.Token { raw: BELL }, wants(R))? }
     for door in 0..w.ears.len() { std.sys.Poll.register(mut w.poll, w.ears[door].descriptor, std.sys.Token { raw: DOORS + door }, wants(R))? }
     let events: Vec<std.sys.PollEvent> = []
@@ -976,12 +1000,14 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32,
                 w.on_up(id - UPS, event, mut s)
             } else if id < DOORS {
                 w.on_probe(id - PROBES, mut s)
-            } else if id >= CHECKS && id < LOOKUP {
+            } else if id >= CHECKS && id < VISITORS {
                 w.hear_check(id - CHECKS, mut s)
             } else if id == BELL {
                 let count: [u8; 8] = [0; 8]
                 let _ = sys.Linux.read(sys.Linux.bell(), mut count) ?? 0
                 w.is_called = true
+            } else if id == VISITORS {
+                if !w.is_leaving { w.take_over() }
             } else if id == LOOKUP {
                 w.hear_names(mut s)
             } else if id == LINE {

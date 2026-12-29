@@ -71,7 +71,9 @@ test "whoever came first is next, and the others get 503" {
         expect(until_said(said, "listening on "), "it starts")?
         for _ in 0..500 { if std.sys.Fs.exists("$place/a") ?? false { break } else { rest_a_little() } }
 
-        let held = lines_up(door, "/hold")?
+        let held = std.sys.Unix.connect(door)?
+        defer { std.sys.Net.close_quiet(move held) }
+        std.sys.Net.send(held, b"GET /hold HTTP/1.1\r\nHost: a.test\r\n\r\n")?
         expect(until_said("$place/asked", "/hold "), "it is asked")?
         // Whoever leaves makes room for the next one.
         let _ = sys.Linux.close(lines_up(door, "/left")?)
@@ -94,8 +96,8 @@ test "whoever came first is next, and the others get 503" {
         expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
         for path in ["/6", "/7", "/8", "/9"] { waiting.push(lines_up(door, path)?) }
         std.sys.write_text("$place/go", "")?
-        let first = status_at(held)
-        expect(first == "200", "the first one has its answer: $first")?
+        let first = next_on(held, "\r\n\r\na")
+        expect(first.starts_with("HTTP/1.1 200 ") && !first.contains("lose"), "the first one has its answer, and its connection stays after the reload: $first")?
         let went = steady()
         for line in waiting {
             let status = status_at(line)
@@ -104,5 +106,16 @@ test "whoever came first is next, and the others get 503" {
         let asked = std.sys.Fs.read_text("$place/asked")?
         expect(asked == "/hold /5 /6 /7 /8 /9 ", "one after the other: $asked")?
         expect(steady() - went < 900, "nobody has slept until he looked again: ${steady() - went}")?
+        std.sys.Net.send(held, b"GET /10 HTTP/1.1\r\nHost: a.test\r\n\r\n")?
+        let tenth = next_on(held, "\r\n\r\na")
+        expect(tenth.starts_with("HTTP/1.1 200 "), "the same connection once more: $tenth")?
+        // Whoever was called has heard it, and is not called forever.
+        let children = std.text.trim(std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?).split(" ")
+        let before: u64 = 0
+        for child in children { before += work_of(child) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        let after: u64 = 0
+        for child in children { after += work_of(child) }
+        expect(after < before + 20, "nobody works for nothing: ${after - before} hundredths of a second")?
     }
 }

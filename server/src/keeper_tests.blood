@@ -347,3 +347,57 @@ priv fn gets_in(port: u16) -> bool needs { std.sys.Net } {
         .Err(_) => false
     }
 }
+
+/// The next answer on a connection that stays, or what came until its end.
+priv fn next_on(line: std.os.Fd, wanted: str) -> str needs { std.sys.Net } {
+    let all = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(all.view_of().to_vec()).contains(wanted) && (std.sys.Net.recv_upto(line, mut all, 65536) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(all.into_vec())
+}
+
+test "connections that wait stay when the configuration changes" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-passing"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let write: fn(str, str) -> str = { doors, word => "workers 2\nhttp://a.test {\n $doors\n respond 200 \"{connection.requests} $word\"\n}\n" }
+        let (one, two) = ("listen unix:$place/one", "listen unix:$place/two")
+        std.sys.write_text("$place/a.conf", write("$one\n $two", "first"))?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        for _ in 0..500 { if std.sys.Fs.exists("$place/two") ?? false { break } else { wait_a_moment() } }
+        let ask = b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n"
+        let used = std.sys.Unix.connect("$place/one")?
+        defer { std.sys.Net.close_quiet(move used) }
+        let silent = std.sys.Unix.connect("$place/one")?
+        defer { std.sys.Net.close_quiet(move silent) }
+        let slow = std.sys.Unix.connect("$place/one")?
+        defer { std.sys.Net.close_quiet(move slow) }
+        let other = std.sys.Unix.connect("$place/two")?
+        defer { std.sys.Net.close_quiet(move other) }
+        std.sys.Net.send(used, ask)?
+        expect(next_on(used, "first").ends_with("1 first"), "the first answer")?
+        std.sys.Net.send(slow, ask[0..20])?
+        for word in ["second", "third"] {
+            wait_a_moment()
+            std.sys.write_text("$place/a.conf", write("$one\n $two", word))?
+            expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
+        }
+        std.sys.write_text("$place/a.conf", write(one, "last"))?
+        expect(order("reload", .Some("$keeper"), "/").code == 0, "the last reload")?
+        std.sys.Net.send(used, ask)?
+        let next = next_on(used, "last")
+        expect(next.ends_with("2 last") && !next.contains("lose"), "the same connection has the new configuration: $next")?
+        std.sys.Net.send(silent, ask)?
+        expect(next_on(silent, "last").ends_with("1 last"), "one that has asked for nothing yet")?
+        std.sys.Net.send(slow, ask[20..])?
+        expect(next_on(slow, "last").ends_with("1 last"), "one whose head was under way")?
+        expect(next_on(other, "x") == "", "a door that is closed ends its connections")?
+        let how = order("status", .Some("$keeper"), "/").out
+        expect(how.contains("  Connections    3\n") && !how.contains("before this one"), "all of them are counted: $how")?
+        // Nobody goes on with them at the end.
+        expect(order("quit", .Some("$keeper"), "/").code == 0 && next_on(used, "x") == "", "the end")?
+    }
+}

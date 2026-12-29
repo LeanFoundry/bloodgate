@@ -1,0 +1,90 @@
+/// Visitors who wait for nothing when the configuration changes: a worker that leaves hands their connections to one that has just begun.
+namespace bloodgate
+
+/// More of a head that has begun does not go along.
+priv const MOST_OF_A_HEAD: u64 = 8192
+
+/// Whether the next answer has to be the last one here: this worker leaves, and nobody else can go on with the connection.
+fn Worker.lets_go(w: Worker, i: u64) -> bool { w.is_leaving && (!w.hands_on || w.clients[i].line >= 0 || w.clients[i].stream != 0) }
+
+/// Gives a connection without a request to a worker with the new configuration. False if it has to stay here.
+fn Worker.hand_on(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+    if !w.hands_on || w.clients[i].phase != .Idle || w.clients[i].fd < 0 || w.clients[i].line >= 0 { return false }
+    if w.clients[i].is_last || w.clients[i].rx.len() > MOST_OF_A_HEAD { return false }
+    let came = w.clients[i].came
+    let out = std.bytes.Bytes.new()
+    out.push_str(w.setup.config.listeners[came.listener].address.written())
+    out.push_byte('\n')
+    out.push_str("${came.from.text()} ${came.from_port} ${came.to.text()} ${came.to_port} ${came.told.text()} ${came.told_port} ${if came.is_told { "1" } else { "0" }} ${came.requests}\n")
+    out.push_bytes(w.clients[i].rx.view_of())
+    let given: std.Result<i32, std.os.Errno> = try sys.Linux.hand(w.passage.0, w.clients[i].fd, out.view_of())
+    if given is .Err(_) { return false }
+    // The other one has it too, so it would not go away here by itself.
+    std.sys.Poll.deregister(mut w.poll, w.clients[i].fd) ?? ()
+    let _ = sys.Linux.add(OPEN, -1)
+    hang_up(w.clients[i].fd)
+    w.clients[i] = Client {}
+    w.freed.push(i)
+    true
+}
+
+/// Goes on with visitors of workers that leave.
+fn Worker.take_over(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let room: Vec<u8> = Vec.filled(2 * MOST_OF_A_HEAD, 0)
+    // The others who have just begun get some too.
+    for _ in 0..8 {
+        let fd: i32 = -1
+        let length = sys.Linux.take(w.passage.1, mut fd, mut room) ?? 0
+        if length <= 0 { return }
+        if fd < 0 { continue }
+        let known = arrived(w.setup, room.view_of()[0..length.to_u64()])
+        if known.is_none() {
+            // Nobody listens there any more.
+            hang_up(fd)
+            continue
+        }
+        let (came, start) = known ?? (Came {}, 0)
+        let i = w.new_client()
+        w.connections += 1
+        came.number = w.connections
+        let _ = sys.Linux.add(OPEN, 1)
+        let limits = w.limits_at(came.listener)
+        w.clients[i].fd = fd
+        w.clients[i].came = came
+        w.clients[i].limits = limits
+        w.clients[i].phase = .Idle
+        w.limit(i, if came.requests == 0 { limits.first() } else { limits.idle.to_u64() })
+        if start < length.to_u64() {
+            w.clients[i].rx.push_bytes(room.view_of()[start..length.to_u64()])
+            w.again.push(i)
+        }
+        if (try std.sys.Poll.register(mut w.poll, fd, std.sys.Token { raw: i }, wants(R))) is .Err(_) { w.close(i) }
+    }
+}
+
+/// Who a visitor is of whom another worker has written this, and where the head begins of which a part is here. None if its door is closed.
+fn arrived(setup: Setup, bytes: [u8]) -> Option<(Came, u64)> {
+    let first = std.bytes.find_byte_opt(bytes, '\n') ?? return .None
+    let second = first + 1 + (std.bytes.find_byte_opt(bytes[first + 1..], '\n') ?? return .None)
+    let address = std.bytes.to_str(bytes[0..first]) ?? return .None
+    let words = (std.bytes.to_str(bytes[first + 1..second]) ?? return .None).split(" ")
+    if words.len() != 8 { return .None }
+    for number in 0..setup.config.listeners.len() {
+        let listener: view config.Listener = setup.config.listeners[number]
+        if listener.tls || listener.address.written() != address { continue }
+        let none = Came {}
+        let came = Came {
+            from: std.sys.IpAddr.parse(words[0]) ?? none.from
+            from_port: std.num.parse_u16(words[1]) ?? 0
+            to: std.sys.IpAddr.parse(words[2]) ?? none.to
+            to_port: std.num.parse_u16(words[3]) ?? 0
+            told: std.sys.IpAddr.parse(words[4]) ?? none.told
+            told_port: std.num.parse_u16(words[5]) ?? 0
+            is_told: words[6] == "1"
+            listener: number
+            requests: std.num.parse_u64(words[7]) ?? 0
+        }
+        return .Some((came, second + 1))
+    }
+    .None
+}

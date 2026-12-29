@@ -115,9 +115,9 @@ int32_t bloodgate_line(int32_t *one, int32_t *other) {
     return 0;
 }
 
-/* Sends a word, and a descriptor with it unless that is negative. */
-int32_t bloodgate_tell(int32_t line, uint64_t word, int32_t with) {
-    struct iovec part = {&word, sizeof word};
+/* Sends these bytes, and a descriptor with them unless that is negative. */
+int32_t bloodgate_hand(int32_t line, int32_t with, const uint8_t *bytes, uint64_t length) {
+    struct iovec part = {(void *)bytes, length};
     union {
         struct cmsghdr head;
         char room[CMSG_SPACE(sizeof(int))];
@@ -135,22 +135,31 @@ int32_t bloodgate_tell(int32_t line, uint64_t word, int32_t with) {
     return sendmsg(line, &message, MSG_NOSIGNAL) < 0 ? -1 : 0;
 }
 
-/* 1 with a word and perhaps a descriptor, 0 when the other end is gone. */
-int32_t bloodgate_hear(int32_t line, uint64_t *word, int32_t *with) {
-    struct iovec part = {word, sizeof *word};
+/* How many bytes have come, perhaps with a descriptor, or 0 when the other end is gone. */
+int64_t bloodgate_take(int32_t line, int32_t *with, uint8_t *room, uint64_t length) {
+    struct iovec part = {room, length};
     union {
         struct cmsghdr head;
         char room[CMSG_SPACE(sizeof(int))];
     } extra;
     struct msghdr message = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = extra.room, .msg_controllen = sizeof extra.room};
     *with = -1;
-    ssize_t length = recvmsg(line, &message, MSG_CMSG_CLOEXEC);
-    if (length < 0)
+    ssize_t came = recvmsg(line, &message, MSG_CMSG_CLOEXEC);
+    if (came < 0)
         return -1;
     struct cmsghdr *head = CMSG_FIRSTHDR(&message);
     if (head && head->cmsg_level == SOL_SOCKET && head->cmsg_type == SCM_RIGHTS)
         memcpy(with, CMSG_DATA(head), sizeof *with);
-    return length == sizeof *word;
+    return came;
+}
+
+/* Sends a word, and a descriptor with it unless that is negative. */
+int32_t bloodgate_tell(int32_t line, uint64_t word, int32_t with) { return bloodgate_hand(line, with, (const uint8_t *)&word, sizeof word); }
+
+/* 1 with a word and perhaps a descriptor, 0 when the other end is gone. */
+int32_t bloodgate_hear(int32_t line, uint64_t *word, int32_t *with) {
+    int64_t came = bloodgate_take(line, with, (uint8_t *)word, sizeof *word);
+    return came < 0 ? -1 : came == sizeof *word;
 }
 
 /* Opens a name in a folder. `ways` are the bits of `sys.Way`. */
