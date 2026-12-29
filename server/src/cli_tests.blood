@@ -74,7 +74,7 @@ test "wrong commands say so" {
             ("--force", "A start does not take --force. This belongs to \"bloodgate pause\"."),
             ("a.conf --all", "A start does not take --all. This belongs to \"bloodgate check\"."),
             ("a.conf check", "A start takes one path, so leave out \"check\"."),
-            ("words --json", "\"bloodgate words\" does not take --json. This belongs to \"bloodgate check\" and \"bloodgate apps\"."),
+            ("words --json", "\"bloodgate words\" does not take --json. This belongs to \"bloodgate check\", \"bloodgate apps\" and \"bloodgate ingress\"."),
             ("words -c a.conf", "\"bloodgate words\" does not take -c."),
             ("check a b", "\"bloodgate check\" has no use for \"b\"."),
             ("check a -c b", "\"bloodgate check\" has no use for \"b\"."),

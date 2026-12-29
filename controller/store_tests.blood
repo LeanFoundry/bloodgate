@@ -1,0 +1,95 @@
+/// What the API server of Kubernetes sends is written down here as it comes: lists in pages, and then one line for each change.
+namespace controller
+
+priv const ONE: str = "{\"kind\":\"ServiceList\",\"metadata\":{\"resourceVersion\":\"7\",\"continue\":\"abc\"},\"items\":[{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\",\"labels\":null},\"spec\":{\"ports\":[{\"port\":80}]}}]}"
+priv const TWO: str = "{\"metadata\":{\"resourceVersion\":\"7\"},\"items\":[{\"metadata\":{\"name\":\"b\",\"namespace\":\"n\"}}]}"
+
+test "a list comes in pages, and then takes the place of what was known" {
+    let cluster = Cluster {}
+    cluster.services.insert("n/old", Service {})
+    let list = List {}
+    assert (cluster.add_page(.Services, ONE, mut list) ?? false) == false
+    assert list.more == "abc" && cluster.services.contains("n/old")
+    assert (cluster.add_page(.Services, TWO, mut list) ?? false) == true
+    assert list.version == "7" && list.more == ""
+    let names = cluster.services.keys()
+    names.sort()
+    assert names == ["n/a", "n/b"]
+}
+
+test "a change is taken over, and says which version it is" {
+    let cluster = Cluster {}
+    let event: fn(str, str) -> str = { kind, version => "{\"type\":\"$kind\",\"object\":{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\",\"resourceVersion\":\"$version\"},\"spec\":{\"ports\":[{\"port\":$version}]}}}" }
+    assert (cluster.change(.Services, event("ADDED", "8")) ?? Change {}) == Change { version: "8", key: "n/a" }
+    assert (cluster.change(.Services, event("MODIFIED", "9")) ?? Change {}) == Change { version: "9", key: "n/a" }
+    assert (cluster.services.lookup("n/a") ?? Service {}).metadata.resource_version == "9"
+    // A bookmark only moves the version on.
+    assert (cluster.change(.Services, "{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Service\",\"metadata\":{\"resourceVersion\":\"12\",\"creationTimestamp\":null}}}") ?? Change {}) == Change { version: "12", key: "" }
+    assert cluster.services.len() == 1
+    assert (cluster.change(.Services, event("DELETED", "13")) ?? Change {}).key == "n/a"
+    assert cluster.services.is_empty()
+}
+
+test "an error in a watch and what cannot be read end it" {
+    let cluster = Cluster {}
+    for kind in [Kind.Services, .Ingresses, .Slices, .Secrets] {
+        for line in ["{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\",\"reason\":\"Expired\",\"code\":410}}", "{\"type\":\"ADDED\"", "no"] {
+            assert (try cluster.change(kind, line)).is_err()
+        }
+    }
+}
+
+test "requests say where a list goes on and where a watch begins" {
+    assert Kind.Services.path("", "", .None) == "/api/v1/services?limit=500"
+    assert Kind.Ingresses.path("shop", "a+b=", .None) == "/apis/networking.k8s.io/v1/namespaces/shop/ingresses?limit=500&continue=a%2Bb="
+    assert Kind.Secrets.path("shop", "", .Some("7")) == "/api/v1/namespaces/shop/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls&watch=true&allowWatchBookmarks=true&timeoutSeconds=240&resourceVersion=7"
+    assert Kind.Slices.path("", "", .None) == "/apis/discovery.k8s.io/v1/endpointslices?limit=500"
+}
+
+test "an answer is read however it comes in" {
+    let whole = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\none\ntw\r\n2\r\no\n\r\n0\r\n\r\n"
+    for size in 1..whole.len() {
+        let talk = Talk {}
+        let from: u64 = 0
+        let lines: Vec<str> = []
+        while from < whole.len() {
+            let to = std.num.min(from + size, whole.len())
+            talk.hear(std.bytes.of_str(whole)[from..to])
+            while talk.next_line() is .Some(line) { lines.push(line) }
+            from = to
+        }
+        assert talk.status == 200 && talk.is_over && !talk.is_bad && lines == ["one", "two"]
+    }
+    let sized = Talk {}
+    sized.hear(b"HTTP/1.1 410 Gone\r\nContent-Length: 3\r\n\r\nab")
+    assert sized.status == 410 && !sized.is_over
+    sized.hear(b"cd")
+    assert sized.is_over && sized.text() == "abc"
+    let open = Talk {}
+    open.hear(b"HTTP/1.1 200 OK\r\n\r\nab")
+    assert !open.is_over
+    open.end()
+    assert open.is_over && !open.is_bad && open.text() == "ab"
+    let cut = Talk {}
+    cut.hear(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab")
+    cut.end()
+    assert cut.is_bad
+    let odd = Talk {}
+    odd.hear(b"what\r\n\r\n")
+    assert odd.is_bad
+}
+
+test "the status of an Ingress is only written if it is another one" {
+    let cluster = Cluster {}
+    let one = std.json.decode<Ingress>("{\"metadata\":{\"name\":\"a\",\"namespace\":\"n\"},\"spec\":{\"ingressClassName\":\"bloodgate\"},\"status\":{\"loadBalancer\":{}}}") ?? Ingress {}
+    cluster.ingresses.insert("n/a", one.clone())
+    let other = one.clone()
+    other.spec = .Some(IngressSpec { ingress_class_name: .Some("traefik") })
+    cluster.ingresses.insert("n/b", other)
+    let points: Vec<Point> = [Point { ip: "10.0.0.9" }]
+    assert outdated(cluster, "bloodgate", points) == ["n/a"]
+    assert patch(points) == "{\"status\":{\"loadBalancer\":{\"ingress\":[{\"ip\":\"10.0.0.9\"}]}}}"
+    one.status = .Some(Status { load_balancer: .Some(Points { ingress: .Some(points.clone()) }) })
+    cluster.ingresses.insert("n/a", one)
+    assert outdated(cluster, "bloodgate", points).is_empty()
+}

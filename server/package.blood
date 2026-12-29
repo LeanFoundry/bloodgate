@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "compress" }
         Dep { name: "config", caps: [.Fs] }
+        Dep { name: "controller" }
         Dep { name: "http" }
         Dep { name: "http2" }
         Dep { name: "passwords" }

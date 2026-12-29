@@ -1,0 +1,141 @@
+/// Follows what a cluster has: first a list, then every change.
+namespace controller
+
+@derive(Copy, Eq)
+pub enum Kind { Ingresses, Services, Slices, Secrets }
+
+/// A list that is on its way.
+pub struct List {
+    /// Where the next page begins. Empty after the last one.
+    pub more: str = ""
+    /// Where a watch goes on.
+    pub version: str = ""
+    priv so_far: Cluster = Cluster {}
+}
+
+/// A list of which nothing has come.
+pub fn List.new() -> List { List {} }
+
+/// What a line of a watch has brought: the version, and what has changed.
+@derive(std.Eq, std.Default)
+pub struct Change {
+    pub version: str = ""
+    pub key: str = ""
+}
+
+/// It has to be listed again.
+pub struct Unread { pub why: str }
+
+@derive(std.Json, std.Default)
+priv struct About {
+    @std.Json(rename_all: "camelCase") resource_version: str = ""
+    @std.Json(rename: "continue") more: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Page<T> {
+    metadata: About = About {}
+    items: Option<Vec<T>> = .None
+}
+
+@derive(std.Json)
+priv struct Event<T> {
+    @std.Json(rename: "type") kind: str
+    object: T
+}
+
+/// The path of a request: for a page of a list, or for a watch from a version on.
+pub fn Kind.path(kind: Kind, space: str, more: str, version: Option<str>) -> str {
+    let (group, name) = match kind {
+        .Ingresses => ("/apis/networking.k8s.io/v1", "ingresses")
+        .Services => ("/api/v1", "services")
+        .Slices => ("/apis/discovery.k8s.io/v1", "endpointslices")
+        .Secrets => ("/api/v1", "secrets")
+    }
+    let path = "$group${if space == "" { "" } else { "/namespaces/$space" }}/$name?"
+    // All other Secrets stay where they are.
+    if kind == .Secrets { path = "${path}fieldSelector=type%3Dkubernetes.io%2Ftls&" }
+    if version is .Some(version) { return "${path}watch=true&allowWatchBookmarks=true&timeoutSeconds=240&resourceVersion=${escaped(version)}" }
+    "${path}limit=500${if more == "" { "" } else { "&continue=${escaped(more)}" }}"
+}
+
+priv fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    http.escape(std.bytes.of_str(text), true, mut out)
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn read_page<T: std.Json + Clone>(text: str, mut to: Map<str, T>, meta: fn(T) -> Meta, mut list: List) fails { Unread } {
+    let page = std.json.decode<Page<T>>(text) catch { std.json.Bad { .. } => { fail Unread { why: "the list cannot be read" } } }
+    list.version = page.metadata.resource_version.clone()
+    list.more = page.metadata.more ?? ""
+    for one in page.items ?? [] { to.insert(meta(one).key(), one.clone()) }
+}
+
+/// Adds a page. The last one makes the list that is known, and returns true.
+pub fn Cluster.add_page(mut cluster: Cluster, kind: Kind, text: str, mut list: List) -> bool fails { Unread } {
+    match kind {
+        .Ingresses => {
+            let all = std.mem.take(mut list.so_far.ingresses)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.ingresses = all } else { list.so_far.ingresses = all }
+        }
+        .Services => {
+            let all = std.mem.take(mut list.so_far.services)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.services = all } else { list.so_far.services = all }
+        }
+        .Slices => {
+            let all = std.mem.take(mut list.so_far.slices)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.slices = all } else { list.so_far.slices = all }
+        }
+        .Secrets => {
+            let all = std.mem.take(mut list.so_far.secrets)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.secrets = all } else { list.so_far.secrets = all }
+        }
+    }
+    list.more == ""
+}
+
+priv fn take<T: std.Json + Clone>(text: str, mut to: Map<str, T>, meta: fn(T) -> Meta) -> Change fails { Unread } {
+    let event = std.json.decode<Event<T>>(text) catch { std.json.Bad { .. } => { fail Unread { why: "a change cannot be read" } } }
+    if event.kind == "ERROR" { fail Unread { why: "the watch has ended" } }
+    let about = meta(event.object)
+    if event.kind == "BOOKMARK" { return Change { version: about.resource_version } }
+    let key = about.key()
+    if event.kind == "DELETED" { let _ = to.remove(key) } else { to.insert(key.clone(), event.object.clone()) }
+    Change { version: about.resource_version, key }
+}
+
+/// Takes over a line of a watch.
+pub fn Cluster.change(mut cluster: Cluster, kind: Kind, text: str) -> Change fails { Unread } {
+    match kind {
+        .Ingresses => take(text, mut cluster.ingresses, { one => one.metadata.clone() })?
+        .Services => take(text, mut cluster.services, { one => one.metadata.clone() })?
+        .Slices => take(text, mut cluster.slices, { one => one.metadata.clone() })?
+        .Secrets => take(text, mut cluster.secrets, { one => one.metadata.clone() })?
+    }
+}
+
+/// The Ingresses of a class whose status does not say where they are reached.
+pub fn outdated(cluster: Cluster, class: str, points: Vec<Point>) -> Vec<str> {
+    let found: Vec<str> = []
+    for one in cluster.ingresses.values_view() {
+        if !one.is_of(class) { continue }
+        let known: Vec<Point> = []
+        if one.status is .Some(status) && status.load_balancer is .Some(all) { known = all.ingress.clone() ?? [] }
+        if known != points { found.push(one.metadata.key()) }
+    }
+    found.sort()
+    found
+}
+
+@derive(std.Json)
+priv struct Patch { status: Status }
+
+/// What is sent to write a status.
+pub fn patch(points: Vec<Point>) -> str {
+    std.json.encode(Patch { status: Status { load_balancer: .Some(Points { ingress: .Some(points.clone()) }) } })
+}

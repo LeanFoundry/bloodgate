@@ -31,6 +31,15 @@ bloodgate COMMAND
   reopen [PATH]                   Opens the logs again under their names, after somebody has moved the files away.
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
+  ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--address ADDRESS]
+          [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--once] [--json]
+                                  Follows the Ingresses of a Kubernetes cluster. It writes routes.conf and the certificates into a folder,
+                                  /run/bloodgate, for a configuration that includes that file, and has the server beside it take over
+                                  every change. --class says whose Ingresses count, usually bloodgate. --certificate names a Secret for
+                                  hosts without a certificate of their own. --address or --publish-service say what the status of the
+                                  Ingresses shows. It listens on 8000 and 8443 without other numbers. --server is the configuration of the server if there are several. --once ends after
+                                  the first time, before a server starts. --api is where kubectl proxy listens, for a
+                                  start outside of a cluster.
   version                         Shows the version of this program.
   help [COMMAND]                  Shows this list, or only what it says about one command.
 
@@ -39,7 +48,7 @@ says the same as PATH.
 "
 
 /// Every command, how many words can follow it, and its options.
-const COMMANDS: [(str, u64, str); 15] = [
+const COMMANDS: [(str, u64, str); 16] = [
     ("check", 1, "--all --json -c"),
     ("explain", 2, "-c"),
     ("words", 1, ""),
@@ -53,6 +62,7 @@ const COMMANDS: [(str, u64, str); 15] = [
     ("reopen", 1, "-c"),
     ("quit", 1, "-c"),
     ("stop", 1, "-c"),
+    ("ingress", 0, "--class --namespace --folder --server --certificate --address --publish-service --http-port --https-port --api --once --json"),
     ("version", 0, ""),
     ("help", 1, ""),
 ]

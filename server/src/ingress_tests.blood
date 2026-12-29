@@ -1,0 +1,159 @@
+/// Plays the API server of a cluster and a pod with both parts: the server, and the one that follows the Ingresses.
+namespace bloodgate
+
+test "what follows the Ingresses says what it does not understand" {
+    let why: fn([str]) -> str = { args => match (try followed_by(args)) { .Ok(_) => "", .Err(e) => e.why } }
+    assert why(["--class", "x", "--once", "--address", "10.0.0.1", "--address", "a.test", "--publish-service", "a/b", "--certificate", "a/b"]) == ""
+    assert why(["--clas", "x"]) == "\"bloodgate ingress\" has no use for \"--clas\". See: bloodgate help ingress"
+    assert why(["--class"]).starts_with("--class needs a value") && why(["--class", "--once"]).starts_with("--class needs a value")
+    assert why(["--certificate", "b"]) == "--certificate needs a namespace and a name: --certificate web/b"
+    assert why(["--http-port", "0"]).ends_with("from 1 to 65535") && why(["--https-port", "x"]).ends_with("from 1 to 65535")
+    assert why(["--folder", "a"]).contains("whole path") && why(["--folder", "/a b"]).contains("without spaces")
+}
+
+/// What there is of each kind at first. What is written into the file with the name of the kind is told as a change.
+priv fn first_of(path: str) -> (str, str) {
+    if path.contains("/ingresses") { return ("ingresses", "{\"metadata\":{\"name\":\"i\",\"namespace\":\"n\",\"resourceVersion\":\"4\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"rules\":[{\"host\":\"a.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}}]}}") }
+    if path.contains("/services") { return ("services", "{\"metadata\":{\"name\":\"s\",\"namespace\":\"n\"},\"spec\":{\"ports\":[{\"port\":80}]}}") }
+    if path.contains("/endpointslices") { return ("endpointslices", "") }
+    ("secrets", "")
+}
+
+priv fn answers(place: str, raw: i32) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let connection: std.os.Fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move connection) }
+    let all = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(all.view_of().to_vec()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(connection, mut all, 65536)? == 0 { return } }
+    let request = std.text.from_utf8_lossy(all.into_vec())
+    let path = request.split(" ")[1].clone()
+    if request.starts_with("PATCH ") {
+        while !request.ends_with("}") {
+            let more = std.bytes.Bytes.new()
+            if std.sys.Net.recv_upto(connection, mut more, 65536)? == 0 { break }
+            request = "$request${std.text.from_utf8_lossy(more.into_vec())}"
+        }
+        std.sys.write_text("$place/patched", request) ?? ()
+        std.sys.Net.send(connection, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")?
+        return
+    }
+    let (name, one) = first_of(path)
+    if !path.contains("watch=true") {
+        let body = "{\"metadata\":{\"resourceVersion\":\"5\"},\"items\":[$one]}"
+        std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+        return
+    }
+    std.sys.Net.send(connection, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    // It ends with the one who plays the cluster, or with the one who listens. Otherwise it would take a change that others wait for.
+    let owner = sys.Linux.parent()
+    let into: Vec<u8> = Vec.filled(16, 0)
+    while sys.Linux.parent() == owner && sys.Linux.look(raw, mut into[0..16]) == -1 {
+        let line = std.sys.Fs.read_text("$place/$name") ?? ""
+        if line != "" {
+            std.sys.Fs.remove("$place/$name")?
+            std.sys.Net.send(connection, std.bytes.of_str("${std.text.fmt_hex_u64(line.len() + 1, 4)}\r\n$line\n\r\n"))?
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+priv fn play_cluster(place: str) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:38986")?, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move door) }
+    while true {
+        let connection = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => { break } }
+        let raw = std.os.into_raw(move connection)
+        let child = sys.Linux.fork() ?? -1
+        if child == 0 {
+            answers(place, raw) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        hang_up(raw)
+    }
+}
+
+/// Writes what the cluster tells next, in one piece.
+priv fn tell_change(place: str, name: str, kind: str, object: str) needs { std.sys.Fs } {
+    std.sys.write_text("$place/half", "{\"type\":\"$kind\",\"object\":$object}") ?? ()
+    std.sys.Fs.rename("$place/half", "$place/$name") ?? ()
+}
+
+priv fn pods(version: str, addresses: str) -> str {
+    "{\"metadata\":{\"name\":\"s-1\",\"namespace\":\"n\",\"resourceVersion\":\"$version\",\"labels\":{\"kubernetes.io/service-name\":\"s\"}},\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[$addresses],\"conditions\":{\"ready\":true}}],\"ports\":[{\"name\":\"\",\"port\":38987}]}"
+}
+
+test "what changes in a cluster arrives at the server beside it" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-ingress"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all("$place/run")?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let cluster = sys.Linux.fork()?
+        if cluster == 0 {
+            play_cluster(place) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
+        // The first configuration is there before the server.
+        let first = sys.Linux.fork()?
+        let args: Vec<str> = ["--folder", "$place/run", "--api", "http://127.0.0.1:38986", "--address", "10.9.9.9", "--server", "$place/a.conf", "--http-port", "38988"]
+        if first == 0 {
+            args.push("--once")
+            let _ = sys.Linux.leave(follow(args).to_i32())
+        }
+        expect(ends_well(first), "the first configuration")?
+        expect((std.sys.Fs.read_text("$place/run/routes.conf")?).contains("/* respond 503"), "nobody answers for the service yet")?
+        let text = "workers 1\nhttp://b.test {\n listen unix:$place/door\n respond 200 \"b\"\n}\nhttp://*:38987 {\n respond 200 \"from the pod\"\n}\ninclude run/routes.conf\n"
+        std.sys.write_text("$place/a.conf", text)?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        let _ = talk("$place/door", "GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
+        let follower = sys.Linux.fork()?
+        if follower == 0 { let _ = sys.Linux.leave(follow(args).to_i32()) }
+        defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
+        expect(asks_ingress("a.test", " 503 "), "503 at first")?
+        expect(is_written("$place/patched", "\"ip\":\"10.9.9.9\""), "the status")?
+        expect((std.sys.Fs.read_text("$place/patched")?).starts_with("PATCH /apis/networking.k8s.io/v1/namespaces/n/ingresses/i/status "), "where the status goes")?
+        tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\""))
+        expect(asks_ingress("a.test", "from the pod"), "a pod is there")?
+        // A certificate that is no certificate costs nothing but itself.
+        tell_change(place, "secrets", "ADDED", "{\"metadata\":{\"name\":\"c\",\"namespace\":\"n\",\"resourceVersion\":\"7\"},\"data\":{\"tls.crt\":\"eA==\",\"tls.key\":\"eA==\"}}")
+        tell_change(place, "endpointslices", "DELETED", pods("8", ""))
+        expect(asks_ingress("a.test", " 503 "), "the pod is gone")?
+        let _ = sys.Linux.kill(follower, sys.TERM)?
+        expect(ends_well(follower), "it ends when it is asked to")?
+    }
+}
+
+priv fn asks_ingress(host: str, part: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 38988)
+    for _ in 0..300 {
+        if (try std.sys.Net.connect(address, .None)) is .Ok(connection) {
+            std.sys.Net.send(connection, std.bytes.of_str("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n")) ?? ()
+            let all = std.bytes.Bytes.new()
+            while (std.sys.Net.recv_upto(connection, mut all, 65536) ?? 0) > 0 {}
+            std.sys.Net.close_quiet(move connection)
+            if std.text.from_utf8_lossy(all.into_vec()).contains(part) { return true }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+priv fn is_written(path: str, part: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..300 {
+        if (std.sys.Fs.read_text(path) ?? "").contains(part) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+/// Waits for the end of a process, and says whether all was well.
+priv fn ends_well(process: i32) -> bool needs { sys.Linux, std.sys.Clock } {
+    let status = 0i32
+    for _ in 0..200 {
+        if (sys.Linux.ended_one(process, mut status) ?? -1) != 0 { return status == 0 }
+        wait_a_moment()
+    }
+    false
+}

@@ -5,6 +5,8 @@ namespace bloodgate
 /// How many seconds a server waits for a command that has begun, and a command for a server to say which one it is.
 priv const FOR_A_COMMAND: u32 = 1
 priv const FOR_A_NAME: u32 = 10
+/// How long somebody who has more to do waits for a server to take over its configuration.
+priv const FOR_A_RELOAD: u32 = 60
 /// What a command says to find out which server this is.
 priv const WHO: str = "who"
 
@@ -51,8 +53,11 @@ fn reply(line: i32, is_done: bool, text: str) needs { sys.Linux } {
 
 /// Says a word to a server, and returns whether it did it, and what it says about it.
 priv fn say_to(process: str, word: str, seconds: u32) -> (bool, str) needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
-    let number = (std.num.parse_i32(process)) ?? 0
-    let line = sys.Linux.call(std.bytes.of_str(office_of(process)).view_of(), number, seconds)?
+    say_at(office_of(process), (std.num.parse_i32(process)) ?? 0, word, seconds)?
+}
+
+priv fn say_at(office: str, number: i32, word: str, seconds: u32) -> (bool, str) needs { sys.Linux } fails { std.os.Errno } {
+    let line = sys.Linux.call(std.bytes.of_str(office).view_of(), number, seconds)?
     write_all(line, std.bytes.of_str("$word\n").view_of())
     let all = all_from(line, false) catch { std.os.Errno { code } => {
         let _ = sys.Linux.close(line)
@@ -84,6 +89,30 @@ priv fn servers() -> Vec<(str, str)> needs { std.sys.Fs, sys.Linux } {
         if heard is .Some(heard) && heard.0 { found.push(("$process", std.text.trim(heard.1))) }
     }
     found
+}
+
+/// Has the server with this configuration, or the only one, take over what has changed, also if it is in another container of the same pod.
+/// None if there is no such server now.
+fn reload_beside(path: str) -> Option<(bool, str)> needs { std.sys.Fs, sys.Linux } {
+    let home = office_of("")
+    let meant: Vec<(str, i32)> = []
+    for line in (std.sys.Fs.read_text("/proc/net/unix") ?? "").lines() {
+        let words = line.split(" ")
+        let name = words[words.len() - 1].clone()
+        let parts = name.split("/")
+        if parts.len() != 3 || parts[0] != "@bloodgate" { continue }
+        let office = name[1..name.len()].clone()
+        // The number of a process in another container means nothing here, and the system gives 0 instead.
+        let process = if "bloodgate//${parts[2]}" == home { (std.num.parse_i32(parts[1])) ?? 0 } else { 0 }
+        let is_known = false
+        for one in meant { if one.0 == office { is_known = true } }
+        if is_known { continue }
+        let heard: Option<(bool, str)> = try say_at(office, process, WHO, FOR_A_NAME)
+        if heard is .Some(heard) && heard.0 && (path == "" || std.text.trim(heard.1) == path) { meant.push((office, process)) }
+    }
+    if meant.is_empty() { return .None }
+    if meant.len() > 1 { return .Some((false, "several servers run here. Say which one is meant with: --server PATH")) }
+    try say_at(meant[0].0, meant[0].1, "reload", FOR_A_RELOAD)
 }
 
 /// Why no server is found.

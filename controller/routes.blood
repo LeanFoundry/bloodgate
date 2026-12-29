@@ -102,6 +102,7 @@ priv fn Maker.add(mut m: Maker, cluster: Cluster, one: Ingress, key: str) {
         }
         if name != "" && m.hosts[place].files == "" { m.hosts[place].files = m.files_for(cluster, one, spec, name) }
         let .Some(http) = rule.http else { continue }
+        let asked = if name == "" { "*" } else { name.clone() }
         for path in http.paths ?? [] {
             let is_exact = path.path_type == "Exact"
             let written = if path.path == "" { "/" } else { path.path.clone() }
@@ -111,7 +112,7 @@ priv fn Maker.add(mut m: Maker, cluster: Cluster, one: Ingress, key: str) {
             }
             // "/foo" and "/foo/" are the same prefix.
             if !is_exact && written.ends_with("/") { written = written[0..written.len() - 1].clone() }
-            let shown = "\"${if name == "" { "*" } else { name.clone() }}${if written == "" { "/" } else { written.clone() }}\""
+            let shown = "\"$asked${if written == "" { "/" } else { written.clone() }}\""
             let older = ""
             for way in m.hosts[place].ways { if way.is_exact == is_exact && way.path == written { older = way.from.clone() } }
             if older != "" {

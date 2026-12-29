@@ -1,0 +1,531 @@
+/// Follows a Kubernetes cluster, writes the configuration that its Ingresses ask for, and has the server take it over.
+namespace bloodgate
+
+/// Where Kubernetes puts what a pod may know about its cluster.
+priv const OF_THE_POD: str = "/var/run/secrets/kubernetes.io/serviceaccount"
+/// Changes that come together are taken over together: so long after the last, and at most so long after the first, in thousandths of a second.
+priv const SETTLED: u64 = 100
+priv const AT_MOST: u64 = 1000
+/// How long a request may take.
+priv const FOR_AN_ANSWER: u64 = 30_000
+/// A watch that says nothing for so long is begun again. The API server sends a word about once a minute.
+priv const NO_WORD: u64 = 150_000
+/// The place of the caller that writes, after those that follow.
+priv const WRITER: u64 = 4
+priv const SIGNALS: u64 = 5
+priv const NAME: str = "routes.conf"
+
+struct Followed {
+    options: controller.Options = controller.Options { folder: "/run/bloodgate" }
+    /// The only namespace that is followed, or empty.
+    space: str = ""
+    /// The configuration of the server that is meant, or empty if there is only one.
+    server: str = ""
+    /// Where the API server is, if it is not the one of this pod.
+    api: str = ""
+    /// Where visitors reach the server: addresses, or a service that has them.
+    points: Vec<controller.Point> = []
+    service: str = ""
+    is_once: bool = false
+    is_json: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Calling { Resting, Connecting, Shaking, Talking }
+
+priv struct Caller {
+    kind: controller.Kind
+    stage: Calling = .Resting
+    fd: i32 = -1
+    line: i32 = -1
+    interest: u8 = 0
+    /// When the next request begins, and until when this one has to go on.
+    next: u64 = 0
+    until: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    talk: controller.Talk = controller.Talk.new()
+    list: controller.List = controller.List.new()
+    /// The last version that is known. None before there is a list.
+    version: Option<str> = .None
+    is_watching: bool = false
+    failures: u64 = 0
+}
+
+priv struct Follower {
+    wanted: Followed
+    poll: std.sys.Poller
+    address: std.sys.SocketAddr
+    host: str
+    is_secure: bool
+    cluster: controller.Cluster = controller.Cluster {}
+    callers: Vec<Caller> = []
+    /// The Ingress whose status is being written, those that follow, and the versions that have been written to.
+    writing: str = ""
+    to_write: Vec<str> = []
+    written: Map<str, str> = Map.new()
+    /// When to make the configuration, and when the first change came that is not in it.
+    due: Option<u64> = .None
+    since: u64 = 0
+    /// What the file holds, and whether the server has it.
+    text: str = ""
+    is_told: bool = false
+    is_alone: bool = false
+    refused: str = ""
+    said: Vec<str> = []
+    room: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// What `bloodgate ingress` means, or why it cannot be meant.
+fn followed_by(args: [str]) -> Followed fails { Unfit } {
+    let to = Followed {}
+    let at: u64 = 0
+    while at < args.len() {
+        let option = args[at].clone()
+        at += 1
+        if option == "--once" {
+            to.is_once = true
+            continue
+        }
+        if option == "--json" {
+            to.is_json = true
+            continue
+        }
+        let is_known = false
+        for one in ["--class", "--namespace", "--folder", "--server", "--api", "--certificate", "--address", "--publish-service", "--http-port", "--https-port"] { if one == option { is_known = true } }
+        if !is_known { fail Unfit { why: "\"bloodgate ingress\" has no use for \"$option\". See: bloodgate help ingress" } }
+        if at == args.len() || args[at] == "" || args[at].starts_with("-") { fail Unfit { why: "$option needs a value. See: bloodgate help ingress" } }
+        let value = args[at].clone()
+        at += 1
+        match option {
+            "--class" => { to.options.class = value }
+            "--namespace" => { to.space = value }
+            "--folder" => { to.options.folder = value }
+            "--server" => { to.server = value }
+            "--api" => { to.api = value }
+            "--address" => { to.points.push(if (try std.sys.IpAddr.parse(value)).is_ok() { controller.Point { ip: value } } else { controller.Point { hostname: value } }) }
+            "--http-port" | "--https-port" => {
+                let number = number_in(value) ?? 0
+                if number == 0 || number > 65535 { fail Unfit { why: "$option needs a number from 1 to 65535" } }
+                if option == "--http-port" { to.options.http_port = number.to_u16() } else { to.options.https_port = number.to_u16() }
+            }
+            _ => {
+                let parts = value.split("/")
+                if parts.len() != 2 || parts[0] == "" || parts[1] == "" { fail Unfit { why: "$option needs a namespace and a name: $option web/$value" } }
+                if option == "--certificate" { to.options.certificate = value } else { to.service = value }
+            }
+        }
+    }
+    if !to.options.folder.starts_with("/") { fail Unfit { why: "--folder needs a whole path, because the configuration names files in it" } }
+    // The path becomes a word of the configuration.
+    for c in std.bytes.of_str(to.options.folder) { if c <= ' ' || c == '"' || c == '{' || c == '}' || c == ';' { fail Unfit { why: "--folder needs a path without spaces, quotation marks, braces and semicolons" } } }
+    to
+}
+
+/// Follows the cluster until somebody ends it. Returns what the program leaves behind.
+fn follow(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine } {
+    let wanted = followed_by(args) catch { Unfit { why } => {
+        announce(why)
+        return 2
+    } }
+    let is_json = wanted.is_json
+    let f = begin_following(wanted) catch { Unfit { why } => {
+        report(is_json, .Error, why)
+        return 1
+    } }
+    f.stay() catch { std.sys.IoError { kind, .. } => {
+        report(is_json, .Error, "it cannot go on: ${kind.message()}")
+        return 1
+    } }
+}
+
+priv fn begin_following(wanted: Followed) -> Follower needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Env } fails { Unfit } {
+    let place = wanted.api.clone()
+    let is_secure = place == ""
+    if is_secure {
+        let host = std.sys.Env.var("KUBERNETES_SERVICE_HOST") ?? ""
+        if host == "" { fail Unfit { why: "this is no pod of a cluster. To follow one from outside, start \"kubectl proxy\" and add: --api http://127.0.0.1:8001" } }
+        place = "${if host.contains(":") { "[$host]" } else { host.clone() }}:${std.sys.Env.var("KUBERNETES_SERVICE_PORT") ?? "443"}"
+    } else if place.starts_with("http://") {
+        place = place[7..place.len()].clone()
+        if place.ends_with("/") { place = place[0..place.len() - 1].clone() }
+    } else { fail Unfit { why: "--api needs an address like http://127.0.0.1:8001" } }
+    let address = std.sys.SocketAddr.parse(place) catch { _ => { fail Unfit { why: "$place is no address with a port, like 127.0.0.1:8001" } } }
+    let folder = wanted.options.folder.clone()
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => { fail Unfit { why: "the folder $folder cannot be made: ${kind.message()}" } } }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { fail Unfit { why: kind.message() } } }
+    let f = Follower { wanted: wanted.clone(), poll: move poll, address, host: place, is_secure }
+    f.text = std.sys.Fs.read_text("$folder/$NAME") ?? ""
+    for kind in [controller.Kind.Ingresses, .Services, .Slices, .Secrets, .Ingresses] { f.callers.push(Caller { kind }) }
+    f
+}
+
+priv fn Follower.say(f: Follower, level: Level, line: str) needs { std.sys.Clock, sys.Linux } { report(f.wanted.is_json, level, line) }
+
+priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } fails { std.sys.IoError } {
+    // The first process of a container ends by no signal that it does not ask for.
+    let signals = sys.Linux.signals() catch { std.os.Errno { code } => { fail std.sys.io_of(code, "") } }
+    std.sys.Poll.register(mut f.poll, signals, std.sys.Token { raw: SIGNALS }, wants(R))?
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let now = steady()
+        for n in 0..f.callers.len() {
+            let is_wanted = n != WRITER || f.writing != ""
+            if f.callers[n].stage == .Resting {
+                if is_wanted && now >= f.callers[n].next { f.begin(n) }
+            } else if now >= f.callers[n].until {
+                if f.callers[n].is_watching { f.rest(n, 0) } else { f.fails(n, "there is no answer") }
+            }
+        }
+        if f.due is .Some(due) && now >= due && f.is_synced() {
+            f.due = .None
+            f.make()
+            if f.wanted.is_once { return 0 }
+        }
+        let until = now + 60_000
+        for n in 0..f.callers.len() {
+            if n == WRITER && f.writing == "" { continue }
+            until = std.num.min(until, if f.callers[n].stage == .Resting { f.callers[n].next } else { f.callers[n].until })
+        }
+        if f.is_synced() && f.due is .Some(due) { until = std.num.min(until, due) }
+        let later = steady()
+        let _ = std.sys.Poll.wait(mut f.poll, mut events, .Some((if until > later { until - later } else { 0 }) * 1_000_000 + 500_000))?
+        for event in events {
+            let n = event.token.raw
+            if n == SIGNALS {
+                let signal = sys.Linux.signal(signals) ?? 0
+                if signal == sys.TERM || signal == sys.INT || signal == sys.QUIT { return 0 }
+            } else if n < f.callers.len() { f.go_on(n) }
+        }
+    }
+    0
+}
+
+/// Whether everything has been listed once. Before that, a configuration would leave out what is there.
+priv fn Follower.is_synced(f: Follower) -> bool {
+    for n in 0..WRITER { if f.callers[n].version.is_none() { return false } }
+    true
+}
+
+priv fn Follower.changed(mut f: Follower) needs { std.sys.Clock } {
+    let now = steady()
+    if f.due.is_none() { f.since = now }
+    f.due = .Some(std.num.min(now + SETTLED, f.since + AT_MOST))
+}
+
+/// Ends a connection. The next one begins after so many thousandths of a second.
+priv fn Follower.rest(mut f: Follower, n: u64, pause: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Engine } {
+    if f.callers[n].line >= 0 { let _ = tls.Engine.close(f.callers[n].line) }
+    if f.callers[n].fd >= 0 {
+        std.sys.Poll.deregister(mut f.poll, f.callers[n].fd) ?? ()
+        hang_up(f.callers[n].fd)
+    }
+    f.callers[n].line = -1
+    f.callers[n].fd = -1
+    f.callers[n].stage = .Resting
+    f.callers[n].is_watching = false
+    f.callers[n].next = steady() + pause
+}
+
+priv fn Follower.fails(mut f: Follower, n: u64, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    let failures = f.callers[n].failures + 1
+    f.callers[n].failures = failures
+    let what = if n == WRITER { "the status of the Ingress ${f.writing} cannot be written" } else { "the API server at ${f.host} does not tell the ${called(f.callers[n].kind)}" }
+    // Once at first, and then ever less often.
+    if failures & (failures - 1) == 0 { f.say(.Error, "$what: $why${if failures > 1 { " ($failures times now)" } else { "" }}") }
+    // A list that is broken off begins again.
+    f.callers[n].list = controller.List.new()
+    if n == WRITER { f.writes_next() }
+    f.rest(n, std.num.min(500 << std.num.min(failures, 6), 30_000))
+}
+
+priv fn called(kind: controller.Kind) -> str { match kind { .Ingresses => "Ingresses", .Services => "Services", .Slices => "EndpointSlices", .Secrets => "Secrets" } }
+
+priv fn Follower.begin(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    let (kind, now) = (f.callers[n].kind, steady())
+    let request = "GET ${kind.path(f.wanted.space, f.callers[n].list.more, f.callers[n].version)} HTTP/1.1\r\n"
+    let body = ""
+    if n == WRITER {
+        let parts = f.writing.split("/")
+        body = controller.patch(f.points())
+        request = "PATCH /apis/networking.k8s.io/v1/namespaces/${parts[0]}/ingresses/${parts[1]}/status HTTP/1.1\r\ncontent-type: application/merge-patch+json\r\ncontent-length: ${body.len()}\r\n"
+    }
+    f.callers[n].is_watching = n != WRITER && f.callers[n].version.is_some()
+    f.callers[n].until = now + FOR_AN_ANSWER
+    if f.is_secure {
+        // It gets a new one long before the old one is of no use any more.
+        let token = std.text.trim(std.sys.Fs.read_text("$OF_THE_POD/token") ?? "")
+        if token == "" {
+            f.fails(n, "there is no token in $OF_THE_POD. The pod needs a service account")
+            return
+        }
+        request = "${request}authorization: Bearer $token\r\n"
+    }
+    f.callers[n].talk = controller.Talk.new()
+    f.callers[n].out = std.bytes.Bytes.new()
+    f.callers[n].out.push_str("${request}host: ${f.host}\r\nuser-agent: bloodgate/$VERSION\r\naccept: application/json\r\nconnection: close\r\n\r\n$body")
+    match (try std.sys.Net.connect_start(f.address)) {
+        .Ok(.Connected { fd }) => { f.callers[n].fd = std.os.into_raw(move fd) }
+        .Ok(.InProgress { fd }) => { f.callers[n].fd = std.os.into_raw(move fd) }
+        .Err(e) => {
+            f.fails(n, said_by_system(failure_code(e)))
+            return
+        }
+    }
+    f.callers[n].stage = .Connecting
+    f.callers[n].interest = W
+    if (try std.sys.Poll.register(mut f.poll, f.callers[n].fd, std.sys.Token { raw: n }, wants(W))) is .Err(e) { f.fails(n, e.kind.message()) }
+}
+
+priv fn Follower.watch(mut f: Follower, n: u64, bits: u8) needs { std.sys.Poll } {
+    if f.callers[n].interest == bits { return }
+    f.callers[n].interest = bits
+    std.sys.Poll.modify(mut f.poll, f.callers[n].fd, std.sys.Token { raw: n }, wants(bits)) ?? ()
+}
+
+/// Something has happened on a connection.
+priv fn Follower.go_on(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    if f.callers[n].stage == .Connecting {
+        let code = connected(f.callers[n].fd)
+        if code == std.os.EAGAIN || code == std.os.EINPROGRESS { return }
+        if code != 0 {
+            f.fails(n, said_by_system(code))
+            return
+        }
+        f.callers[n].stage = .Talking
+        if f.is_secure {
+            let authority = std.sys.Fs.read("$OF_THE_POD/ca.crt") ?? []
+            let side = tls.Engine.side(0, tls.CHECKED, authority, b"", b"")
+            if side < 0 {
+                f.fails(n, "$OF_THE_POD/ca.crt: ${tls.trouble_of(side)}")
+                return
+            }
+            let host = if f.host.starts_with("[") { f.host.split("]")[0].replace("[", "") } else { f.host.split(":")[0].clone() }
+            f.callers[n].line = tls.Engine.open(side, f.callers[n].fd, std.bytes.of_str(host), b"")
+            // The connection keeps it as long as it needs it.
+            let _ = tls.Engine.forget(side)
+            f.callers[n].stage = .Shaking
+        }
+    }
+    if f.callers[n].stage == .Shaking {
+        let line = f.callers[n].line
+        match tls.Engine.shake(line) {
+            tls.DONE => { f.callers[n].stage = .Talking }
+            tls.WANTS_READ => {
+                f.watch(n, R)
+                return
+            }
+            tls.WANTS_WRITE => {
+                f.watch(n, W)
+                return
+            }
+            _ => {
+                f.fails(n, insecure(tls.Engine.why(line), f.host))
+                return
+            }
+        }
+    }
+    if f.callers[n].stage == .Talking { f.talks(n) }
+}
+
+priv fn Follower.talks(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    let (fd, line) = (f.callers[n].fd, f.callers[n].line)
+    while !f.callers[n].out.is_empty() {
+        let sent = if line < 0 { send(fd, f.callers[n].out.view_of(), b"") } else { tls.Engine.write(line, f.callers[n].out.view_of(), b"") }
+        if sent == BLOCKED {
+            f.watch(n, R | W)
+            break
+        }
+        if sent <= 0 {
+            f.fails(n, "it has closed the connection")
+            return
+        }
+        f.callers[n].out.consume(sent.to_u64())
+    }
+    if f.callers[n].out.is_empty() { f.watch(n, R) }
+    while f.callers[n].stage == .Talking {
+        let count: i64 = 0
+        if line < 0 {
+            f.room.clear()
+            count = receive(fd, mut f.room, tls.ROOM)
+            if count > 0 { f.callers[n].talk.hear(f.room.view_of()) }
+        } else {
+            let into: Vec<u8> = Vec.filled(tls.ROOM, 0)
+            count = tls.Engine.read(line, mut into[0..tls.ROOM])
+            if count > 0 { f.callers[n].talk.hear(into[0..count.to_u64()]) }
+        }
+        if count == BLOCKED { return }
+        if count <= 0 { f.callers[n].talk.end() }
+        f.hears(n)
+    }
+}
+
+/// Takes what an answer has said so far.
+priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+    let status = f.callers[n].talk.status
+    let (is_over, is_bad, kind) = (f.callers[n].talk.is_over, f.callers[n].talk.is_bad, f.callers[n].kind)
+    if f.callers[n].is_watching && status == 200 {
+        f.callers[n].until = steady() + NO_WORD
+        while f.callers[n].talk.next_line() is .Some(text) {
+            let change = f.cluster.change(kind, text) catch { controller.Unread { .. } => {
+                // What is known may be too old to go on from, so everything is listed again. Until then it stays in use.
+                f.callers[n].version = .None
+                f.rest(n, 1000)
+                return
+            } }
+            f.callers[n].failures = 0
+            f.callers[n].version = .Some(change.version.clone())
+            if change.key != "" {
+                if kind == .Secrets { f.look_at(change.key) }
+                f.changed()
+            }
+        }
+        // A watch ends after some minutes. Broken off, it goes on where it was, but not in a hurry.
+        if is_over || is_bad { f.rest(n, if is_bad { 1000 } else { 100 }) }
+        return
+    }
+    if is_bad {
+        f.fails(n, if status == 0 { "it closed the connection without an answer, or its answer is not HTTP" } else { "its answer breaks off" })
+        return
+    }
+    if !is_over { return }
+    if status == 410 {
+        // Too much time has passed since the version that it should go on from.
+        f.callers[n].version = .None
+        f.callers[n].list = controller.List.new()
+        f.rest(n, 1000)
+        return
+    }
+    if n == WRITER && (status == 404 || status == 409) { status = 200 }
+    if status != 200 {
+        let more = if status == 403 { ". The role of the service account does not allow it" } else if status == 401 { ". It does not accept the token" } else { "" }
+        f.fails(n, "it answers with $status$more")
+        return
+    }
+    f.callers[n].failures = 0
+    if n == WRITER {
+        f.writes_next()
+        f.rest(n, 0)
+        return
+    }
+    let text = f.callers[n].talk.text()
+    let list = std.mem.replace(mut f.callers[n].list, controller.List.new())
+    let is_whole = f.cluster.add_page(kind, text, mut list) catch { controller.Unread { why } => {
+        f.fails(n, why)
+        return
+    } }
+    f.rest(n, 0)
+    if !is_whole {
+        f.callers[n].list = move list
+        return
+    }
+    f.callers[n].version = .Some(list.version.clone())
+    if kind == .Secrets {
+        f.cluster.refused = Map.new()
+        for key in f.cluster.secrets.keys() { f.look_at(key) }
+    }
+    f.changed()
+}
+
+/// Finds out whether a certificate can be used, so that a wrong one costs only its own host.
+priv fn Follower.look_at(mut f: Follower, key: str) needs { tls.Engine } {
+    let _ = f.cluster.refused.remove(key)
+    let .Some(secret) = f.cluster.secrets.get_view(key) else { return }
+    let .Some((chain, private)) = secret.pair() else { return }
+    let side = tls.Engine.side(1, tls.ANY, b"", chain, private)
+    if side < 0 { f.cluster.refused.insert(key.clone(), tls.trouble_of(side)) } else { let _ = tls.Engine.forget(side) }
+}
+
+/// Where the server is reached, for the status of an Ingress.
+priv fn Follower.points(f: Follower) -> Vec<controller.Point> {
+    if f.wanted.service == "" { return f.wanted.points.clone() }
+    if f.cluster.services.get_view(f.wanted.service) is .Some(service) && service.status is .Some(status) && status.load_balancer is .Some(all) { return all.ingress.clone() ?? [] }
+    []
+}
+
+/// Makes the configuration, and has it taken over if it is another one.
+priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+    let made = controller.routes(f.cluster, f.wanted.options)
+    for line in made.said { if !f.said.contains(line) { f.say(.Warning, line) } }
+    f.said = made.said.clone()
+    if made.text != f.refused {
+        f.take_over(made)
+    }
+    let points = f.points()
+    if points.is_empty() || f.wanted.is_once { return }
+    for key in controller.outdated(f.cluster, f.wanted.options.class, points) {
+        let version = (f.cluster.ingresses.lookup(key) ?? controller.Ingress {}).metadata.resource_version.clone()
+        if f.written.lookup(key) is .Some(known) && known == version { continue }
+        f.written.insert(key.clone(), version)
+        f.to_write.push(key.clone())
+    }
+    if f.writing == "" { f.writes_next() }
+}
+
+priv fn Follower.writes_next(mut f: Follower) { f.writing = f.to_write.remove(0) ?? "" }
+
+priv fn Follower.take_over(mut f: Follower, made: controller.Routes) needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+    let folder = f.wanted.options.folder.clone()
+    let before = f.text.clone()
+    if made.text != f.text || !(std.sys.Fs.exists("$folder/$NAME") ?? false) {
+        write_all_of(folder, made) catch { std.sys.IoError { kind, path } => {
+            f.say(.Error, "$path cannot be written: ${kind.message()}")
+            f.due = .Some(steady() + 5000)
+            return
+        } }
+        f.text = made.text.clone()
+        f.is_told = false
+    }
+    if f.is_told || f.wanted.is_once { return }
+    let began = steady()
+    let .Some((is_done, said)) = reload_beside(f.wanted.server) else {
+        // It reads the file when it starts. Until it is known to have it, it is told again.
+        if !f.is_alone { f.say(.Warning, "no server is found here that has to take over the configuration. It is looked for every second") }
+        f.is_alone = true
+        f.due = .Some(steady() + 1000)
+        f.since = steady()
+        return
+    }
+    f.is_told = true
+    f.is_alone = false
+    if is_done {
+        f.refused = ""
+        f.say(.Info, "the server has a new configuration, after ${steady() - began} ms")
+        remove_others(folder, made)
+        return
+    }
+    f.say(.Error, "the server does not take over the new configuration and goes on as before: ${std.text.trim(said)}")
+    f.refused = made.text.clone()
+    f.text = before
+    // It would not start with this one either.
+    put_file(folder, NAME, std.bytes.of_str(f.text), 0o644) ?? ()
+}
+
+/// Writes a file so that nobody ever sees half of it.
+priv fn put_file(folder: str, name: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let half = "$folder/.$name.new"
+    std.sys.Fs.remove(half) ?? ()
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(half), .CreateNew, mode)?
+    let written: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(file, bytes)
+    std.sys.Fs.close(move file) ?? ()
+    if written is .Err(e) { fail std.sys.IoError { kind: e.kind, path: half } }
+    std.sys.Fs.rename(half, "$folder/$name")?
+}
+
+priv fn write_all_of(folder: str, made: controller.Routes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in made.files {
+        // The name says what is in it.
+        if !std.sys.Fs.exists("$folder/${file.name}.key")? { put_file(folder, "${file.name}.key", file.key, 0o600)? }
+        if !std.sys.Fs.exists("$folder/${file.name}.pem")? { put_file(folder, "${file.name}.pem", file.chain, 0o644)? }
+    }
+    put_file(folder, NAME, std.bytes.of_str(made.text), 0o644)?
+}
+
+/// Removes the certificates that nothing names any more.
+priv fn remove_others(folder: str, made: controller.Routes) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if !entry.name.ends_with(".pem") && !entry.name.ends_with(".key") { continue }
+        let is_used = false
+        for file in made.files { if entry.name == "${file.name}.pem" || entry.name == "${file.name}.key" { is_used = true } }
+        if !is_used { std.sys.Fs.remove("$folder/${entry.name}") ?? () }
+    }
+}

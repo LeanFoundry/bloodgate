@@ -1,0 +1,85 @@
+/// Reads one answer of the API server, which may go on for minutes.
+namespace controller
+
+/// More than this belongs to no answer that makes sense here.
+priv const MOST: u64 = 256 * 1024 * 1024
+
+pub struct Talk {
+    /// 0 until the head is there.
+    pub status: u16 = 0
+    pub is_over: bool = false
+    pub is_bad: bool = false
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv chunks: http.Chunks = http.Chunks.new()
+    priv way: http.Body = .UntilClose
+    /// So far, the body has no end of a line.
+    priv seen: u64 = 0
+}
+
+/// An answer of which nothing has come.
+pub fn Talk.new() -> Talk { Talk {} }
+
+pub fn Talk.hear(mut t: Talk, bytes: [u8]) {
+    if t.is_over || t.is_bad { return }
+    if t.status != 0 {
+        t.take(bytes)
+        return
+    }
+    t.head.push_bytes(bytes)
+    let head = http.Head.new()
+    head.read_answer(t.head.view_of(), false)
+    if head.state == .Bad || head.state == .Partial && t.head.len() > 65536 { t.is_bad = true }
+    if head.state != .Whole { return }
+    t.status = head.status
+    t.way = head.body
+    let rest = t.head.view_of()[head.used..].to_vec()
+    t.head = std.bytes.Bytes.new()
+    t.take(rest)
+}
+
+priv fn Talk.take(mut t: Talk, bytes: [u8]) {
+    match t.way {
+        .UntilClose => { t.body.push_bytes(bytes) }
+        .Length(left) => {
+            let count = std.num.min(left, bytes.len())
+            t.body.push_bytes(bytes[0..count])
+            t.way = .Length(left - count)
+            t.is_over = left == count
+        }
+        .Chunked => {
+            let at: u64 = 0
+            while at < bytes.len() && !t.chunks.is_done() && !t.chunks.is_bad() {
+                let run = t.chunks.next(bytes, at)
+                t.body.push_bytes(bytes[run.from..run.to])
+                at = run.next
+            }
+            t.is_over = t.chunks.is_done()
+            t.is_bad = t.chunks.is_bad()
+        }
+    }
+    if t.body.len() > MOST { t.is_bad = true }
+}
+
+/// The other side has closed the connection.
+pub fn Talk.end(mut t: Talk) {
+    if t.is_over { return }
+    if t.status != 0 && t.way == .UntilClose { t.is_over = true } else { t.is_bad = true }
+}
+
+/// The next whole line of the body, which is then gone.
+pub fn Talk.next_line(mut t: Talk) -> Option<str> {
+    let all = t.body.view_of()
+    let at = t.seen
+    while at < all.len() && all[at] != '\n' { at += 1 }
+    if at == all.len() {
+        t.seen = at
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(all[0..at].to_vec())
+    t.body.consume(at + 1)
+    t.seen = 0
+    .Some(line)
+}
+
+pub fn Talk.text(t: Talk) -> str { std.text.from_utf8_lossy(t.body.view_of().to_vec()) }
