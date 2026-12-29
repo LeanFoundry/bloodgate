@@ -1,0 +1,135 @@
+// Translated from jetgate (Apache-2.0).
+/// Visitors who stay with the application that answered them first. A cookie says which one it was, as a hash that only this server can
+/// make, so nobody learns an address from it or can try whether a guess is right.
+namespace bloodgate
+
+priv const STICKY_FILE: str = "sticky.key"
+priv const LONG_ENOUGH: u64 = 32
+
+/// Prepares the cookies of all groups that want them. `key` is the one of this server, or empty as long as nobody has needed it.
+fn Setup.know_visitors(mut setup: Setup, mut key: Vec<u8>) needs { std.sys.Env, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+    let all: Vec<Vec<str>> = []
+    for group in setup.config.groups {
+        let values: Vec<str> = []
+        if group.sticky.is_some() {
+            if key.is_empty() { key = sticky_key()? }
+            for member in group.members {
+                let tag = std.crypto.hmac_sha256(key, std.bytes.of_str(member.address.written()))
+                let value = ""
+                std.enc.push_hex_in(mut value, tag, 8, .Lower)
+                values.push(value)
+            }
+        }
+        all.push(values)
+    }
+    setup.values = all
+}
+
+/// The key of this server. It is in a file, so the next start has it too.
+priv fn sticky_key() -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Random, sys.Linux } fails { std.os.Errno } {
+    let new = std.sys.Random.bytes(LONG_ENOUGH)?
+    let path = "${state_folder()}/$STICKY_FILE"
+    let kept: std.Result<Vec<u8>, std.sys.IoError> = try kept_key(path, new)
+    match kept {
+        .Ok(key) if key.len() == LONG_ENOUGH => { return key.clone() }
+        .Ok(_) => { complain_of_key(path, "there is something else in it. Take the file away, and there will be a new one") }
+        .Err(e) => { complain_of_key(path, e.kind.message()) }
+    }
+    new
+}
+
+priv fn complain_of_key(path: str, why: str) needs { sys.Linux } {
+    announce("After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies cannot be kept in $path: $why. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own.")
+}
+
+/// What is in this file. If there is none yet, `new` is put there.
+priv fn kept_key(path: str, new: [u8]) -> Vec<u8> needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+    let first: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match first {
+        .Ok(key) => { return key.clone() }
+        .Err(e) => { if !(e.kind is .NotFound) { fail std.sys.IoError { kind: e.kind, path: path.clone() } } }
+    }
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    // Nobody ever sees half a key, and of two servers that start together, one makes it for both.
+    let half = "$path.new-${sys.Linux.process()}"
+    std.sys.Fs.remove(half) ?? ()
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(half), .CreateNew, 0o600)?
+    let written: std.Result<(), std.sys.IoError> = try put_key(file, new)
+    std.sys.Fs.close(move file) ?? ()
+    let made: std.Result<(), std.sys.IoError> = if written is .Ok(_) { try std.sys.Fs.link_os(std.path.OsPath.from_str(half), std.path.OsPath.from_str(path)) } else { written }
+    std.sys.Fs.remove(half) ?? ()
+    if made is .Err(e) { if !(e.kind is .Exists) { fail std.sys.IoError { kind: e.kind, path: path.clone() } } }
+    std.sys.Fs.read(path)?
+}
+
+priv fn put_key(file: std.os.Fd, new: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(file, new)?
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// The member of this group that has answered the visitor before.
+fn Setup.own_of(setup: Setup, party: u64, visit: Visit) -> Option<u64> {
+    let .Some(name) = setup.sticky_name(party) else { return .None }
+    let value = visit.cookie(name)
+    if value.is_empty() { return .None }
+    for n in 0..setup.values[party].len() { if std.bytes.of_str(setup.values[party][n]).view_of().eq(value) { return .Some(n) } }
+    .None
+}
+
+/// The name of the cookie of a group, if it has one.
+priv fn Setup.sticky_name(setup: Setup, party: u64) -> Option<str> {
+    if party >= setup.values.len() { return .None }
+    if setup.config.groups[party].sticky is .Some((name, _)) { .Some(name.clone()) } else { .None }
+}
+
+/// The line that lets a visitor stay with the member that answers. They have none if `own` is that one.
+fn Setup.push_sticky(setup: Setup, party: u64, member: u64, own: Option<u64>, visit: Visit, mut out: std.bytes.Bytes) {
+    let .Some(name) = setup.sticky_name(party) else { return }
+    let value: view str = setup.values[party][member]
+    if own is .Some(n) { if setup.values[party][n] == value { return } }
+    out.push_str("set-cookie: $name=$value; Path=/; HttpOnly; SameSite=Lax")
+    if setup.config.groups[party].sticky is .Some((_, .Some(time))) { out.push_str("; Max-Age=${milliseconds(time) / 1000}") }
+    out.push_str(if visit.came.is_tls { "; Secure\r\n" } else { "\r\n" })
+}
+
+/// The name of the cookie that the application of a block does not get, because nobody but this server can use it.
+fn Setup.hidden_cookie(setup: Setup, area: u64, is_other: bool) -> Option<str> {
+    let .Some(app) = setup.app_of(area, is_other) else { return .None }
+    if app.to is .Group(number) { setup.sticky_name(number) } else { .None }
+}
+
+/// Writes a line with cookies as it came, but for the one with this name.
+fn push_other_cookies(line: [u8], name: str, mut out: std.bytes.Bytes) {
+    let others = std.bytes.Bytes.new()
+    let start: u64 = 0
+    while start < line.len() {
+        let end = std.bytes.find_byte(line, start, line.len(), ';')
+        let (one, other) = http.trimmed(line, start, end)
+        let pair = line[one..other]
+        let is_ours = pair.len() > name.len() && pair[name.len()] == '=' && std.bytes.starts_with(pair, name)
+        if !pair.is_empty() && !is_ours {
+            if !others.is_empty() { others.push_str("; ") }
+            others.push_bytes(pair)
+        }
+        start = end + 1
+    }
+    if !others.is_empty() { push_field("cookie", others.view_of(), mut out) }
+}
+
+/// Whether a cache on the way may give this answer to others.
+fn is_shared(head: http.Head, all: [u8]) -> bool {
+    let from: u64 = 0
+    while head.find(all, "cache-control", from) is .Some(at) {
+        let line = head.value(all, at)
+        let start: u64 = 0
+        while start < line.len() {
+            let end = std.bytes.find_byte(line, start, line.len(), ',')
+            let (one, other) = http.trimmed(line, start, end)
+            let word = line[one..other]
+            if http.same(word, "public") || word.len() >= 9 && http.same(word[0..9], "s-maxage=") { return true }
+            start = end + 1
+        }
+        from = at + 1
+    }
+    false
+}

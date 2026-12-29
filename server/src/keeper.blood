@@ -39,6 +39,8 @@ struct Keeper {
     signals: i32
     /// Turns what is counted into numbers, for all configurations alike.
     counting: std.crypto.SipKey
+    /// The key for the cookies of those who stay with an application. Empty as long as no group wants them.
+    visitors: Vec<u8>
     pid_file: Option<str> = .None
     /// When everybody has to be gone, if the server ends.
     is_ending: bool = false
@@ -242,6 +244,7 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     setup.count_by(k.counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
+    setup.know_visitors(mut k.visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     said.push(k.keep_paused(setup.config))
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
@@ -405,11 +408,13 @@ priv fn begin_keeper(path: str) -> Keeper needs { std.sys.Net, std.sys.Unix, std
     setup.count_by(counting)
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
+    let visitors: Vec<u8> = []
+    setup.know_visitors(mut visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
     let office = open_office() catch { std.os.Errno { code } => {
         announce("commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
-    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office }
+    let k = Keeper { path: path.clone(), folder, setup: .Some(move setup), workers, rights, doors, logs, signals, counting, office, visitors }
     k.remember_paused()
     k
 }

@@ -1,0 +1,173 @@
+/// Visitors stay with the application that answered them first.
+namespace bloodgate
+
+/// An application that answers with its name and the cookies that it got. `/hold` takes until there is a file that allows it.
+priv fn play_named(place: str, name: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode("$place/$name", 64, 0o666) catch { std.sys.IoError { .. } => { return } }
+    while true {
+        let connection = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => { break } }
+        let child = sys.Linux.fork() ?? -1
+        if child == 0 {
+            let request = std.bytes.Bytes.new()
+            while !std.text.from_utf8_lossy(request.view_of().to_vec()).contains("\r\n\r\n") {
+                if (std.sys.Net.recv_upto(connection, mut request, 65536) ?? 0) == 0 { let _ = sys.Linux.leave(0) }
+            }
+            let text = std.text.from_utf8_lossy(request.into_vec())
+            if text.starts_with("GET /hold ") { std.sys.write_text("$place/held", "") ?? () }
+            while text.starts_with("GET /hold ") && !(std.sys.Fs.exists("$place/go") ?? false) { rest_a_little() }
+            let cookies = ""
+            for line in text.split("\r\n") { if line.starts_with("cookie: ") { cookies = line[8..line.len()].clone() } }
+            let more = if text.starts_with("GET /shared ") { "Cache-Control: max-age=60, public\r\n" } else { "" }
+            let body = "$name $cookies"
+            std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 OK\r\n${more}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+priv fn starts_asking(door: str, path: str, cookies: str) -> i32 needs { sys.Linux, std.sys.Unix } fails { std.sys.IoError } {
+    let visitor = std.os.into_raw(std.sys.Unix.connect(door)?)
+    let more = if cookies == "" { "" } else { "cookie: $cookies\r\n" }
+    let _ = sys.Linux.write(visitor, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: a.test\r\n${more}Connection: close\r\n\r\n")) ?? 0
+    visitor
+}
+
+/// Who has answered and what cookies they got, and the line with a new cookie.
+priv fn answer_at(line: i32) -> (str, str) needs { sys.Linux } {
+    let all = std.bytes.Bytes.new()
+    let into: [u8; 1024] = [0; 1024]
+    while true {
+        let n = sys.Linux.read(line, mut into) ?? 0
+        if n <= 0 { break }
+        all.push_bytes(into[0..n.to_u64()])
+    }
+    let _ = sys.Linux.close(line)
+    let text = std.text.from_utf8_lossy(all.into_vec())
+    let new = ""
+    for one in text.split("\r\n") { if one.starts_with("set-cookie: ") { new = one[12..one.len()].clone() } }
+    let parts = text.split("\r\n\r\n")
+    (if parts.len() < 2 { text.clone() } else { parts[1].clone() }, new)
+}
+
+priv fn visits(door: str, path: str, cookies: str) -> (str, str) needs { sys.Linux, std.sys.Unix } fails { std.sys.IoError } {
+    answer_at(starts_asking(door, path, cookies)?)
+}
+
+/// Starts a server whose messages go to a file.
+priv fn keeps(place: str) -> i32 needs { sys.Linux, tls.Engine, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.os.Errno, std.Malformed } {
+    let keeper = sys.Linux.fork()?
+    if keeper == 0 {
+        let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str("$place/said"), sys.TO_ADD)?, 2)?
+        let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODGATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
+    }
+    keeper
+}
+
+test "a visitor stays with the one that has answered first, also when it is paused or has no room" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-sticky"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, said) = ("$place/door", "$place/said")
+        std.sys.write_text(said, "")?
+        let config = "workers 3\ngroup shop {\n unix:$place/one\n unix:$place/two\n sticky shop-server 1h\n}\nhttp://a.test {\n listen unix:$door\n app shop\n}\n"
+        std.sys.write_text("$place/a.conf", config)?
+        let apps: Vec<i32> = []
+        for name in ["one", "two"] {
+            let app = sys.Linux.fork()?
+            if app == 0 {
+                play_named(place, name)
+                let _ = sys.Linux.leave(1)
+            }
+            apps.push(app)
+        }
+        defer { for n in 0..2 { let _ = sys.Linux.kill(apps[n], sys.KILL) ?? 0 } }
+        let keeper = keeps(place)?
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(until_said(said, "listening on "), "it starts")?
+        for name in ["one", "two"] { for _ in 0..500 { if std.sys.Fs.exists("$place/$name") ?? false { break } else { rest_a_little() } } }
+
+        // Somebody who is new gets a cookie for whoever answers.
+        let cookie = ""
+        for _ in 0..20 {
+            let (who, new) = visits(door, "/", "")?
+            expect(new.ends_with("; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600") && new.starts_with("shop-server="), "a cookie: $new")?
+            if who == "one " { cookie = new.split(";")[0].clone() }
+        }
+        expect(cookie.len() == 28, "the name and 16 signs: $cookie")?
+        for _ in 0..10 {
+            let (who, new) = visits(door, "/", "a=1; $cookie; b=2")?
+            expect(who == "one a=1; b=2" && new == "", "the visitor stays, and nobody else learns of the cookie: $who, $new")?
+        }
+        expect(visits(door, "/", "shop-server=0123456789abcdef")?.1 != "", "one that nobody has made says nothing")?
+        expect(visits(door, "/shared", "")?.1 == "", "an answer for everybody has none")?
+
+        // One that is paused keeps those who are there.
+        expect(order("pause unix:$place/one", .Some("$keeper"), "/").code == 0, "a pause")?
+        for _ in 0..4 {
+            expect(visits(door, "/", cookie)? == ("one ", ""), "it stays")?
+            expect(visits(door, "/", "")?.0 == "two ", "nobody new comes")?
+        }
+        expect(order("resume unix:$place/one", .Some("$keeper"), "/").code == 0, "the end of it")?
+
+        // Without room it is the other one for once. With a queue the visitor waits, and nobody waits for them.
+        for (queue, waits) in [("", false), (" queue 9 1m\n", true)] {
+            std.sys.Fs.remove("$place/go") ?? ()
+            std.sys.Fs.remove("$place/held") ?? ()
+            std.sys.write_text("$place/a.conf", config.replace("/one\n", "/one limit 1\n").replace(" sticky", "$queue sticky"))?
+            expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
+            let held = starts_asking(door, "/hold", cookie)?
+            for _ in 0..500 { if std.sys.Fs.exists("$place/held") ?? false { break } else { rest_a_little() } }
+            let own = starts_asking(door, "/", cookie)?
+            if waits {
+                std.sys.Clock.sleep(std.time.Duration { ns: 60_000_000 })
+                for _ in 0..3 { expect(visits(door, "/", "")?.0 == "two ", "others go on")? }
+                std.sys.write_text("$place/go", "")?
+            }
+            let (who, new) = answer_at(own)
+            expect(who == (if waits { "one " } else { "two " }) && new == "", "$queue: $who, $new")?
+            std.sys.write_text("$place/go", "")?
+            expect(answer_at(held).0 == "one ", "the first one has its answer")?
+        }
+
+        // One that is gone has no visitors.
+        let _ = sys.Linux.kill(apps[0], sys.KILL)?
+        std.sys.Fs.remove("$place/one")?
+        let (who, new) = visits(door, "/", cookie)?
+        expect(who == "two " && new.starts_with("shop-server=") && !new.starts_with(cookie), "another one, and another cookie: $who, $new")?
+    }
+}
+
+test "the key for cookies is kept, and nobody else reads it" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Random.Live } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-sticky-key"
+        std.sys.Fs.remove_tree(place) ?? ()
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let new = std.sys.Random.bytes(32)?
+        let other = std.sys.Random.bytes(32)?
+        expect(kept_key("$place/state/sticky.key", new)? == new, "a new one")?
+        expect(kept_key("$place/state/sticky.key", other)? == new, "the one that is there")?
+        expect(std.sys.Fs.stat_os(std.path.OsPath.from_str("$place/state/sticky.key"))?.mode & 0o777 == 0o600, "only for its owner")?
+        expect((try kept_key("/proc/none/sticky.key", new)) is .Err(_), "no place for it")?
+    }
+}
+
+test "the application gets the other cookies" {
+    provide { sys.Linux } {
+        let cases: [(str, str); 5] = [
+            ("shop=1", ""),
+            ("a=1; shop=1;b=2", "cookie: a=1; b=2\r\n"),
+            ("shopping=1; shop=2; shop=3", "cookie: shopping=1\r\n"),
+            ("a=shop=1", "cookie: a=shop=1\r\n"),
+            ("; a=1 ;", "cookie: a=1\r\n"),
+        ]
+        for (line, wanted) in cases {
+            let out = std.bytes.Bytes.new()
+            push_other_cookies(std.bytes.of_str(line), "shop", mut out)
+            expect(std.text.from_utf8_lossy(out.into_vec()) == wanted, line)?
+        }
+    }
+}

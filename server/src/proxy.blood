@@ -6,8 +6,6 @@ namespace bloodgate
 const UPS: u64 = 0x100_0000_0000
 /// Those who stand in a line look so often, although nobody has called them.
 priv const LOOKS_AGAIN: u64 = 250
-/// So long the first one in a line has time to take the room that it was called for.
-priv const FIRST_TAKES: u64 = 50
 /// There is nothing to wait for.
 const NEVER: u64 = 0xffff_ffff_ffff_ffff
 /// The head of an answer has to fit into this.
@@ -111,6 +109,8 @@ struct Job {
     is_counted: bool = false
     /// What decides who gets it, if something does.
     key: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The member that has answered this visitor before.
+    own: Option<u64> = .None
     /// One bit for each member that has failed with it.
     tried: u64 = 0
     tries: u64 = 0
@@ -121,8 +121,8 @@ struct Job {
     /// Its place in the line of a group, or 0, and how long it stands there.
     ticket: u64 = 0
     stands_until: u64 = 0
-    /// There was room for it when it looked last, although somebody stands in front.
-    saw_room: bool = false
+    /// Who was first in the line when it looked last and there was room for it, or 0.
+    was_first: u64 = 0
     /// It waits until somebody knows where the application is.
     is_nameless: bool = false
     /// When the first was asked, and when this one was.
@@ -565,6 +565,7 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
             w.tend(j)
             return
         }
+        if choice is .Full { choice = w.choose_elsewhere(j) }
         w.go_to(j, choice, mut s)
         return
     }
@@ -573,17 +574,32 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
 
 priv fn Worker.choose_for(mut w: Worker, j: u64, is_late: bool) -> Choice needs { sys.Linux } {
     let party = w.jobs[j].party
-    w.ups_of.parties[party].choose_in_line(w.jobs[j].ticket, is_late, w.jobs[j].key.view_of(), w.jobs[j].tried, w.now.steady, w.setup.first)
+    let own = w.own_now(j)
+    w.ups_of.parties[party].choose_in_line(w.jobs[j].ticket, is_late, own, w.jobs[j].key.view_of(), w.jobs[j].tried, w.now.steady, w.setup.first)
+}
+
+/// The member where the visitor stays, if it still answers them.
+priv fn Worker.own_now(w: Worker, j: u64) -> Option<u64> needs { sys.Linux } {
+    let .Some(own) = w.jobs[j].own else { return .None }
+    if w.ups_of.parties[w.jobs[j].party].answers_its_own(own, w.jobs[j].tried, w.now.steady) { .Some(own) } else { .None }
+}
+
+/// Chooses another one for a visitor who cannot wait any longer for their own.
+priv fn Worker.choose_elsewhere(mut w: Worker, j: u64) -> Choice needs { sys.Linux } {
+    let party = w.jobs[j].party
+    if w.ups_of.parties[party].line == 0 || w.own_now(j).is_none() { return .Full }
+    w.step_out(j)
+    w.ups_of.parties[party].choose_in_line(0, false, .None, w.jobs[j].key.view_of(), w.jobs[j].tried, w.now.steady, w.setup.first)
 }
 
 /// Goes to the end of the line of its group. False if there is none, or if enough others wait.
 priv fn Worker.line_up(mut w: Worker, j: u64) -> bool needs { sys.Linux } {
     let party: view Party = w.ups_of.parties[w.jobs[j].party]
     if party.line == 0 { return false }
-    let ticket = sys.Linux.line_up(party.line, 0, party.most_waiting)
+    let ticket = sys.Linux.line_up(party.line, party.number_of(w.own_now(j)), party.most_waiting)
     if ticket == 0 { return false }
     w.jobs[j].ticket = ticket
-    w.jobs[j].saw_room = false
+    w.jobs[j].was_first = 0
     w.jobs[j].stands_until = w.now.steady + party.patience
     w.standing.push((j, ticket))
     w.look_by(w.jobs[j].stands_until)
@@ -614,18 +630,22 @@ fn Worker.look_along(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys
     for (j, ticket) in all {
         if w.jobs[j].ticket != ticket { continue }
         let party = w.jobs[j].party
+        let own = w.own_now(j)
         let choice: Choice = if !is_late && closed.contains(party) { .Full } else { w.choose_for(j, false) }
         if choice is .Full && is_late {
-            let has_room = w.ups_of.parties[party].has_more(w.jobs[j].tried)
-            if has_room && w.jobs[j].saw_room { choice = w.choose_for(j, true) } else if has_room { w.look_by(w.now.steady + FIRST_TAKES) }
-            w.jobs[j].saw_room = has_room
+            let has_room = if own is .Some(n) { w.ups_of.parties[party].has_room_at(n) } else { w.ups_of.parties[party].has_more(w.jobs[j].tried) }
+            // As long as the line moves, the first one is on the way to that room.
+            let first = if has_room { sys.Linux.fact(w.ups_of.parties[party].line, FOREMOST) } else { 0 }
+            if first > 0 && w.jobs[j].was_first == first { choice = w.choose_for(j, true) }
+            w.jobs[j].was_first = first
         }
         if choice is .Full && w.now.steady < w.jobs[j].stands_until {
-            if !closed.contains(party) { closed.push(party) }
+            if own.is_none() && !closed.contains(party) { closed.push(party) }
             if is_late { w.look_by(w.jobs[j].stands_until) }
             left.push((j, ticket))
             continue
         }
+        if choice is .Full { choice = w.choose_elsewhere(j) }
         w.go_to(j, choice, mut s)
     }
     let new = std.mem.take(mut w.standing)
@@ -724,9 +744,11 @@ priv fn Worker.find_party(mut w: Worker, j: u64) -> u16 needs { std.sys.Fs, sys.
     if app.is_grpc && !w.jobs[j].visit.came.is_http2 { return 505 }
     w.jobs[j].side_of_tls = if app.tls { w.setup.side_of(area, app.is_grpc) } else { -1 }
     w.jobs[j].name = ""
+    w.jobs[j].own = .None
     match app.to {
         .Group(number) => {
             w.jobs[j].party = number
+            w.jobs[j].own = w.setup.own_of(number, w.jobs[j].visit)
             if app.tls { w.jobs[j].name = name_of(w.setup.config.groups[number]) }
         }
         .Text(text) => {
@@ -1492,7 +1514,11 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
     let pressed = if i == NONE || w.jobs[j].is_call { Pressed {} } else { w.press(j, s.head, all) }
     w.jobs[j].in_chunks = i != NONE && !w.jobs[j].is_pressed && (is_open && is_new && !is_tunnel || w.jobs[j].encoder != NONE)
     w.jobs[j].visit.starts_at = 0
+    let cookie = std.bytes.Bytes.new()
+    // What others may get as well says nothing about this visitor. Whose own one only has no room at the moment comes back to it.
+    if w.own_now(j).is_none() && !is_shared(s.head, all) { w.setup.push_sticky(w.jobs[j].party, w.jobs[j].member, w.jobs[j].own, w.jobs[j].visit, mut cookie) }
     let told = Told {
+        cookie
         area: w.jobs[j].area
         is_other: w.jobs[j].is_other
         member: w.ups_of.parties[w.jobs[j].party].members[w.jobs[j].member].name.clone()

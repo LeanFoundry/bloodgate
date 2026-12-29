@@ -259,6 +259,8 @@ priv fn Member.expected(m: Member, now: u64) -> Option<f64> {
 
 /// The fact about a line that says how many wait there.
 const STANDING: u32 = 1
+/// The one that says which place is the first.
+const FOREMOST: u32 = 2
 
 priv fn is_tried(tried: u64, n: u64) -> bool { n < 64 && tried >> n.to_u32() & 1 == 1 }
 
@@ -287,12 +289,46 @@ fn Party.is_paused(party: Party) -> bool needs { sys.Linux } {
     has_paused
 }
 
-/// Chooses who gets a request that has this ticket for its place in the line, or none. Nobody overtakes those who wait, unless `is_late`: then
-/// those in front had their chance, and have no use for the room.
-fn Party.choose_in_line(mut party: Party, ticket: u64, is_late: bool, key: [u8], tried: u64, now: u64, chance: std.crypto.SipKey) -> Choice needs { sys.Linux } {
-    if party.line == 0 || ticket == 0 && sys.Linux.fact(party.line, STANDING) == 0 { return party.choose(key, tried, now, chance) }
-    if sys.Linux.ahead(party.line, ticket, 0, []) & sys.TAKES_ANY != 0 && !is_late { return .Full }
-    party.choose(key, tried, now, chance)
+/// Whether a member still answers its own visitors. One that is paused does, until they are done or somebody ends that.
+fn Party.answers_its_own(party: Party, own: u64, tried: u64, now: u64) -> bool needs { sys.Linux } {
+    let m: view Member = party.members[own]
+    !m.is_down && !m.health.is(ENDED) && !is_tried(tried, own) && m.health.is_open(now)
+}
+
+/// Whether there is room at the one that the visitor waits for.
+fn Party.has_room_at(party: Party, own: u64) -> bool needs { sys.Linux } { party.members[own].has_room() }
+
+/// Counts one more request of its own visitors, if it has room.
+priv fn Member.takes_own(mut m: Member, now: u64) -> bool needs { sys.Linux } {
+    if sys.Linux.begin(m.health.slot, m.limit) == 0 { return false }
+    m.busy += 1
+    if m.health.takes(now, m.pause) { return true }
+    m.gives_back()
+    false
+}
+
+/// The number of a member in the line, for those who wait for it alone. 0 for those who take any.
+fn Party.number_of(party: Party, own: Option<u64>) -> i32 { if own is .Some(n) { party.members[n].health.slot } else { 0 } }
+
+/// Chooses who gets a request that has this ticket for its place in the line, or none. `own` is the one where the visitor stays, if it answers
+/// them. Nobody overtakes those who wait for the same, unless `is_late`: then those in front had their chance, and have no use for the room.
+fn Party.choose_in_line(mut party: Party, ticket: u64, is_late: bool, own: Option<u64>, key: [u8], tried: u64, now: u64, chance: std.crypto.SipKey) -> Choice needs { sys.Linux } {
+    let ahead: u64 = 0
+    if party.line > 0 && (ticket > 0 || sys.Linux.fact(party.line, STANDING) > 0) {
+        let numbers: Vec<i32> = []
+        for m in party.members { numbers.push(m.health.slot) }
+        ahead = sys.Linux.ahead(party.line, ticket, party.number_of(own), numbers)
+    }
+    let is_open = is_late || ahead & sys.TAKES_ANY == 0
+    let wanted = ahead & (sys.TAKES_ANY - 1)
+    if own is .Some(n) {
+        if is_open && (is_late || !is_tried(wanted, n)) && party.members[n].takes_own(now) { return .Is(n) }
+        if party.line > 0 { return .Full }
+    }
+    if !is_open { return .Full }
+    // The others leave those alone that somebody in front waits for.
+    let choice = party.choose(key, tried | wanted, now, chance)
+    if choice is .Nobody && wanted > 0 { .Full } else { choice }
 }
 
 /// Chooses who gets a request, and counts it there. `tried` has one bit for each that has failed with it.

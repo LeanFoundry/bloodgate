@@ -33,6 +33,7 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         if names.is_empty() { out.push_str("host: \r\n") } else { push_field("host", http.bare_host(std.bytes.of_str(names[0])), mut out) }
     }
     let upgrade = visit.wanted_upgrade(ready)
+    let hidden = setup.hidden_cookie(area, is_other)
     for number in 0..visit.head.fields.len() {
         let field = visit.head.fields[number]
         // Programs mix up the names that are odd with those that this server writes.
@@ -42,6 +43,10 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
         // An application knows the names that it has given.
         if (name.len() == 8 && http.same(name, "if-match") || name.len() == 13 && http.same(name, "if-none-match")) {
             push_own_names(name, visit.head.value(all, number), mut out)
+            continue
+        }
+        if hidden is .Some(own) && http.same(name, "cookie") {
+            push_other_cookies(visit.head.value(all, number), own, mut out)
             continue
         }
         push_kept(all, field, mut out)
@@ -133,6 +138,8 @@ struct Told {
     /// The visitor gets the body in chunks.
     in_chunks: bool
     pressed: Pressed
+    /// The line with a cookie, if the visitor gets one.
+    cookie: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// Writes the head of an answer as the visitor gets it, but for the lines about the connection.
@@ -206,6 +213,7 @@ fn push_answer(setup: Setup, mut visit: Visit, told: Told, head: http.Head, all:
     if told.pressed.length is .Some(length) { out.push_str("content-length: $length\r\n") }
     if told.pressed.coding is .Some(coding) { push_field("content-encoding", std.bytes.of_str(name_of_coding(coding)), mut out) }
     if told.pressed.is_text && !tells_vary { out.push_str("vary: accept-encoding\r\n") }
+    out.push_bytes(told.cookie.view_of())
     if !visit.extra.is_empty() { out.push_bytes(visit.extra.view_of()) }
     push_lines(setup, mut visit, status, false, mut out)
 }

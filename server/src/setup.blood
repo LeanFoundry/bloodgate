@@ -29,6 +29,8 @@ struct Setup {
     rules: Vec<u64> = []
     /// The side that they come to first, or -1 if nobody listens for them.
     front: i32 = -1
+    /// For each group what the cookie says for each of its members, if it has one.
+    values: Vec<Vec<str>> = []
 }
 
 /// A header line whose value is known only when the answer is.
