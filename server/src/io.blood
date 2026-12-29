@@ -3,6 +3,7 @@ namespace bloodgate
 
 const BLOCKED: i64 = -1
 const FAILED: i64 = -2
+const NO_ROOM: i64 = -3
 
 priv fn failure(e: std.sys.IoError) -> i64 {
     match e.kind {
@@ -54,12 +55,20 @@ fn hang_up(raw: i32) needs { std.sys.Net } {
     if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 }
 
-/// The next connection, which never blocks.
+/// Whether the system has no room for another connection now.
+priv fn is_no_room(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM
+        _ => false
+    }
+}
+
+/// The next connection, which never blocks. [[NO_ROOM]] if whoever waits has to wait longer.
 fn accept(listener: i32) -> i64 needs { std.sys.Net } {
     let l: std.os.Fd = std.os.from_raw(listener)
     defer { let _ = std.os.into_raw(move l) }
     match (try std.sys.Net.accept_nonblocking(l)) {
         .Ok(fd) => std.os.into_raw(move fd).to_i64()
-        .Err(e) => failure(e)
+        .Err(e) => if is_no_room(e) { NO_ROOM } else { failure(e) }
     }
 }

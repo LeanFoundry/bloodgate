@@ -27,6 +27,8 @@ const STEPS: u64 = 10
 priv const WRITTEN: u64 = 1000
 /// Times are kept at most so much longer.
 priv const GRAIN: u64 = 10
+/// Nobody comes in for so long when there is no room for another connection.
+priv const REST: u64 = 100
 /// Without anything to wait for, the loop still looks around so often.
 priv const QUIET: u64 = 60_000
 
@@ -172,6 +174,10 @@ struct Worker {
     seen: u64 = 0
     is_trimmed: bool = false
     is_leaving: bool = false
+    /// Nobody comes in before this, or 0.
+    rests: u64 = 0
+    /// The next time to say so.
+    says_so: u64 = 0
     /// Room for what comes encrypted and goes out so, once there is something.
     plain: Vec<u8> = []
     /// Memory for a request whose answer takes longer.
@@ -693,6 +699,7 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
     let listener = w.ears[door].listener
     for _ in 0..64 {
         let fd = accept(w.ears[door].descriptor)
+        if fd == NO_ROOM { w.close_doors() }
         if fd < 0 { return }
         let raw = fd.to_i32()
         let i: u64 = w.free.pop() ?? NONE
@@ -724,9 +731,34 @@ priv fn Worker.welcome(mut w: Worker, door: u64) needs { std.sys.Net, std.sys.Fs
     }
 }
 
+/// Whoever waits outside would wake this worker again and again, so it does not look there for a moment.
+priv fn Worker.close_doors(mut w: Worker) needs { std.sys.Poll } {
+    if w.rests > 0 { return }
+    w.rests = w.now.steady + REST
+    if w.rests < w.soonest { w.soonest = w.rests }
+    w.look_outside(0)
+    if w.now.steady < w.says_so { return }
+    w.says_so = w.now.steady + QUIET
+    let line = std.bytes.Bytes.new()
+    line.push_str("there are too many open files or connections, so new visitors wait until others have gone. Allow this program more open files, as with \"ulimit -n\" or LimitNOFILE")
+    w.desk.said.note(w.setup, line)
+}
+
+priv fn Worker.look_outside(mut w: Worker, bits: u8) needs { std.sys.Poll } {
+    for door in 0..w.ears.len() {
+        std.sys.Poll.modify(mut w.poll, w.ears[door].descriptor, std.sys.Token { raw: DOORS + door }, wants(bits)) ?? ()
+    }
+}
+
 /// Does something about everybody who has taken too long, and finds out who is next.
 priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     w.soonest = 0xffff_ffff_ffff_ffff
+    if w.rests > w.now.steady {
+        w.soonest = w.rests
+    } else if w.rests > 0 {
+        w.rests = 0
+        w.look_outside(R)
+    }
     for i in 0..w.clients.len() {
         if w.clients[i].phase == .Free { continue }
         if w.clients[i].due > w.now.steady {

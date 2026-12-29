@@ -170,3 +170,43 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         expect((std.sys.Fs.read_text("$place/number") ?? "gone") == "gone", "the number is gone")?
     }
 }
+
+/// How long a process has worked so far, in hundredths of a second.
+priv fn work_of(process: str) -> u64 needs { std.sys.Fs } {
+    let words = (std.sys.Fs.read_text("/proc/$process/stat") ?? "").split(" ")
+    if words.len() < 15 { return 0 }
+    (std.num.parse_u64(words[13]) ?? 0) + (std.num.parse_u64(words[14]) ?? 0)
+}
+
+/// From now on a process can have so many open files.
+priv fn allow(process: str, files: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run_status(std.sys.argv_command(["prlimit", "--pid", process.clone(), "--nofile=$files:"]))?
+}
+
+test "a worker rests while there are too many open files, and goes on afterwards" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-jam"
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let door = "$place/door"
+        std.sys.write_text("$place/a.conf", "workers 1\nhttp://a.test {\n listen unix:$door\n respond 200 here\n}\n")?
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 { let _ = sys.Linux.leave(keep("$place/a.conf").to_i32()) }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(talk(door, LAST_ONE).ends_with("here"), "an answer")?
+        let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
+        let worker = std.text.trim(children).clone()
+        allow(worker, 3)?
+        let waiting = std.sys.Unix.connect(door)?
+        defer { std.sys.Net.close_quiet(move waiting) }
+        std.sys.Net.send(waiting, std.bytes.of_str(LAST_ONE))?
+        let before = work_of(worker)
+        for _ in 0..10 { wait_a_moment() }
+        let work = work_of(worker) - before
+        allow(worker, 1000)?
+        expect(work < 10, "a rest, not $work")?
+        let answer = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(waiting, mut answer, 65536)? > 0 {}
+        expect(std.text.from_utf8_lossy(answer.into_vec()).ends_with("here"), "whoever waited gets an answer")?
+    }
+}
