@@ -82,7 +82,7 @@ bloodgate words                                        # lists every line of the
   session resumption, X25519MLKEM768.
 - Access: address lists, htpasswd logins, signed links, questions to a login
   service, limits for requests and connections.
-- Groups of applications: health checks, limits per application, and `bloodgate apps`,
+- Groups of applications: health checks, limits per application, queues, and `bloodgate apps`,
   `pause` and `resume` to take one out while visitors go on with the others.
 - Operation: own access log formats, reload without dropping running requests,
   graceful stop.

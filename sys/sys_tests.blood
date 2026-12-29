@@ -206,3 +206,44 @@ test "what has come over TCP can be confirmed at once" {
         assert Linux.confirm(-1) == -1
     }
 }
+
+priv fn rings(bell: i32) -> bool needs { Linux } {
+    let into: [u8; 8] = [0; 8]
+    (Linux.read(bell, mut into) ?? 0) == 8
+}
+
+test "whoever came first is next, unless it waits for somebody else" {
+    provide { Linux } {
+        let _ = Linux.slots()?
+        let _ = Linux.sit(0)
+        let _ = Linux.bells(1)?
+        let bell = Linux.bell()
+        let (line, a, b) = (Linux.slot(0x5101), Linux.slot(0x5102), Linux.slot(0x5103))
+        assert Linux.ahead(line, 0, 0, [a, b]) == 0
+        let first = Linux.line_up(line, a, 3)
+        let second = Linux.line_up(line, 0, 3)
+        let third = Linux.line_up(line, b, 3)
+        assert first > 0 && second > 0 && third > 0 && Linux.line_up(line, 0, 3) == 0
+        assert Linux.fact(line, 1) == 3
+        assert Linux.ahead(line, first, a, [a, b]) == 0
+        // Room at the other one is for the second.
+        assert Linux.ahead(line, second, 0, [a, b]) == 1
+        assert Linux.ahead(line, third, b, [a, b]) == TAKES_ANY | 1
+        assert !rings(bell)
+        let _ = Linux.next_please(line, a)
+        assert rings(bell) && !rings(bell)
+        let _ = Linux.step_out(third)
+        assert !rings(bell)
+        let _ = Linux.step_out(first)
+        assert rings(bell)
+        assert Linux.ahead(line, second, 0, [a, b]) == 0
+        // An old ticket is worth nothing.
+        let _ = Linux.step_out(first)
+        assert Linux.fact(line, 1) == 1
+        // The places of a worker that has died are free.
+        let _ = Linux.vacate(0)
+        assert Linux.fact(line, 1) == 0
+        let _ = Linux.next_please(line, a)
+        assert !rings(bell)
+    }
+}

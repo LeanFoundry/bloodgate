@@ -1,0 +1,108 @@
+/// Requests wait in a line while an application has as much to do as it may.
+namespace bloodgate
+
+/// An application that writes down what it is asked for, and answers `/hold` once there is a file that allows it.
+priv fn play_slow(place: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode("$place/a", 64, 0o666) catch { std.sys.IoError { .. } => { return } }
+    while true {
+        let connection = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => { break } }
+        let child = sys.Linux.fork() ?? -1
+        if child == 0 {
+            let request = std.bytes.Bytes.new()
+            while !std.text.from_utf8_lossy(request.view_of().to_vec()).contains("\r\n\r\n") {
+                if (std.sys.Net.recv_upto(connection, mut request, 65536) ?? 0) == 0 { let _ = sys.Linux.leave(0) }
+            }
+            let text = std.text.from_utf8_lossy(request.into_vec())
+            let asked = sys.Linux.open(sys.HERE, std.bytes.of_str("$place/asked"), sys.TO_ADD) ?? -1
+            let _ = sys.Linux.write(asked, std.bytes.of_str("${text.split(" ")[1]} ")) ?? 0
+            while text.starts_with("GET /hold ") && !(std.sys.Fs.exists("$place/go") ?? false) { rest_a_little() }
+            std.sys.Net.send(connection, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\na")) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Asks for this on a connection of its own, and gives the request time to line up.
+priv fn lines_up(door: str, path: str) -> i32 needs { sys.Linux, std.sys.Unix, std.sys.Clock } fails { std.sys.IoError } {
+    let visitor = std.os.into_raw(std.sys.Unix.connect(door)?)
+    let _ = sys.Linux.write(visitor, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")) ?? 0
+    std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000 })
+    visitor
+}
+
+priv fn status_at(line: i32) -> str needs { sys.Linux } {
+    let all = std.bytes.Bytes.new()
+    let into: [u8; 1024] = [0; 1024]
+    while true {
+        let n = sys.Linux.read(line, mut into) ?? 0
+        if n <= 0 { break }
+        all.push_bytes(into[0..n.to_u64()])
+    }
+    let _ = sys.Linux.close(line)
+    let text = std.text.from_utf8_lossy(all.into_vec())
+    if text.len() < 12 { "nothing" } else { text[9..12].clone() }
+}
+
+test "whoever came first is next, and the others get 503" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-queue"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, said) = ("$place/door", "$place/said")
+        std.sys.write_text(said, "")?
+        std.sys.write_text("$place/asked", "")?
+        let config = "workers 3\ngroup shop {\n unix:$place/a limit 1\n queue 3 1s\n}\nhttp://a.test {\n listen unix:$door\n app shop\n}\n"
+        std.sys.write_text("$place/a.conf", config)?
+        let app = sys.Linux.fork()?
+        if app == 0 {
+            play_slow(place)
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(app, sys.KILL) ?? 0 }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 {
+            let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str(said), sys.TO_ADD)?, 2)?
+            let _ = sys.Linux.leave(keep("$place/a.conf").to_i32())
+        }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+        expect(until_said(said, "listening on "), "it starts")?
+        for _ in 0..500 { if std.sys.Fs.exists("$place/a") ?? false { break } else { rest_a_little() } }
+
+        let held = lines_up(door, "/hold")?
+        expect(until_said("$place/asked", "/hold "), "it is asked")?
+        // Whoever leaves makes room for the next one.
+        let _ = sys.Linux.close(lines_up(door, "/left")?)
+        let start = steady()
+        let waiting: Vec<i32> = []
+        for path in ["/1", "/2", "/3"] { waiting.push(lines_up(door, path)?) }
+        let fourth = status_at(lines_up(door, "/4")?)
+        expect(fourth == "503" && steady() - start < 900, "nobody else may wait: $fourth")?
+        for line in waiting {
+            let status = status_at(line)
+            expect(status == "503", "it has waited for too long: $status")?
+        }
+        expect(steady() - start >= 1000, "they had their time")?
+        expect(until_said(said, "$place/a: it has as many requests as its limit allows, and nobody else could wait, or wait any longer (GET a.test/"), "the log says so")?
+
+        // More of them may wait after a reload, and with those of before.
+        waiting.clear()
+        waiting.push(lines_up(door, "/5")?)
+        std.sys.write_text("$place/a.conf", config.replace("queue 3 1s", "queue 30 1m"))?
+        expect(order("reload", .Some("$keeper"), "/").code == 0, "a reload")?
+        for path in ["/6", "/7", "/8", "/9"] { waiting.push(lines_up(door, path)?) }
+        std.sys.write_text("$place/go", "")?
+        let first = status_at(held)
+        expect(first == "200", "the first one has its answer: $first")?
+        let went = steady()
+        for line in waiting {
+            let status = status_at(line)
+            expect(status == "200", "it had its turn: $status")?
+        }
+        let asked = std.sys.Fs.read_text("$place/asked")?
+        expect(asked == "/hold /5 /6 /7 /8 /9 ", "one after the other: $asked")?
+        expect(steady() - went < 900, "nobody has slept until he looked again: ${steady() - went}")?
+    }
+}

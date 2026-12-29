@@ -139,6 +139,8 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     let own: i32 = -1
     let other: i32 = -1
     let _ = sys.Linux.line(mut own, mut other)?
+    // Those that leave after a reload still have theirs, so there are twice as many.
+    let _ = sys.Linux.bells(2 * k.workers.to_u32())?
     let seat = k.free_seat()
     let process = sys.Linux.fork() catch { std.os.Errno { code } => {
         let _ = sys.Linux.close(own)

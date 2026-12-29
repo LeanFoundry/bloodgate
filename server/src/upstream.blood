@@ -28,6 +28,8 @@ struct Member {
     slow_start: u64 = 0
     credit: i64 = 0
     health: Health = Health {}
+    /// The line of its group, or 0.
+    line: i32 = 0
     /// Requests of this worker that it works on.
     busy: u32 = 0
     /// How long it takes to begin an answer, how often that was measured, and when.
@@ -46,6 +48,10 @@ struct Party {
     keep: u64 = 0
     keep_time: u64 = 60_000
     turn: u64 = 0
+    /// The line of [[sys.Linux]] for those who wait while all are at their limit, how many may, and for how long. Without a line nobody does.
+    line: i32 = 0
+    most_waiting: u64 = 0
+    patience: u64 = 0
 }
 
 /// A name, and the addresses that it had when somebody last looked.
@@ -85,6 +91,7 @@ priv fn Upstream.name(mut all: Upstream, name: str) -> u64 {
 fn Upstream.new(model: config.Config) -> Upstream needs { sys.Linux } {
     let all = Upstream {}
     for group in model.groups {
+        let line = if group.queue.is_some() { line_of(group.name) } else { 0 }
         let members: Vec<Member> = []
         for member in group.members {
             let place: Whereabouts = match member.address {
@@ -104,9 +111,11 @@ fn Upstream.new(model: config.Config) -> Upstream needs { sys.Linux } {
                 pause: milliseconds(member.pause)
                 limit: member.limit
                 slow_start: milliseconds(member.slow_start)
+                line
             })
         }
-        all.parties.push(Party { members, pick: group.pick.clone(), keep: group.keep, keep_time: milliseconds(group.keep_time) })
+        let (most_waiting, patience): (u64, u64) = if group.queue is .Some((most, time)) { (most, milliseconds(time)) } else { (0, 0) }
+        all.parties.push(Party { members, pick: group.pick.clone(), keep: group.keep, keep_time: milliseconds(group.keep_time), line, most_waiting, patience })
     }
     all
 }
@@ -248,6 +257,9 @@ priv fn Member.expected(m: Member, now: u64) -> Option<f64> {
     .Some(m.usual * (-(now.saturating_sub(m.measured).to_f64()) / FORGETS).exp())
 }
 
+/// The fact about a line that says how many wait there.
+const STANDING: u32 = 1
+
 priv fn is_tried(tried: u64, n: u64) -> bool { n < 64 && tried >> n.to_u32() & 1 == 1 }
 
 /// Whether there is somebody who was not asked yet, and who has room.
@@ -273,6 +285,14 @@ fn Party.is_paused(party: Party) -> bool needs { sys.Linux } {
         if !m.is_down { has_paused = true }
     }
     has_paused
+}
+
+/// Chooses who gets a request that has this ticket for its place in the line, or none. Nobody overtakes those who wait, unless `is_late`: then
+/// those in front had their chance, and have no use for the room.
+fn Party.choose_in_line(mut party: Party, ticket: u64, is_late: bool, key: [u8], tried: u64, now: u64, chance: std.crypto.SipKey) -> Choice needs { sys.Linux } {
+    if party.line == 0 || ticket == 0 && sys.Linux.fact(party.line, STANDING) == 0 { return party.choose(key, tried, now, chance) }
+    if sys.Linux.ahead(party.line, ticket, 0, []) & sys.TAKES_ANY != 0 && !is_late { return .Full }
+    party.choose(key, tried, now, chance)
 }
 
 /// Chooses who gets a request, and counts it there. `tried` has one bit for each that has failed with it.
@@ -388,6 +408,7 @@ fn Upstream.free(mut all: Upstream, party: u64, member: u64) needs { sys.Linux }
 fn Member.gives_back(mut m: Member) needs { sys.Linux } {
     m.busy = m.busy.saturating_sub(1)
     let _ = sys.Linux.finish(m.health.slot)
+    if m.line > 0 { let _ = sys.Linux.next_please(m.line, m.health.slot) }
 }
 
 /// It has begun an answer, after so many thousandths of a second.

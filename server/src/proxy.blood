@@ -4,6 +4,10 @@ namespace bloodgate
 
 /// From here on, tokens of `epoll` are connections to applications.
 const UPS: u64 = 0x100_0000_0000
+/// Those who stand in a line look so often, although nobody has called them.
+priv const LOOKS_AGAIN: u64 = 250
+/// So long the first one in a line has time to take the room that it was called for.
+priv const FIRST_TAKES: u64 = 50
 /// There is nothing to wait for.
 const NEVER: u64 = 0xffff_ffff_ffff_ffff
 /// The head of an answer has to fit into this.
@@ -114,6 +118,11 @@ struct Job {
     dials: u64 = 0
     /// A connection that was open before has failed, so there has to be a new one.
     is_again: bool = false
+    /// Its place in the line of a group, or 0, and how long it stands there.
+    ticket: u64 = 0
+    stands_until: u64 = 0
+    /// There was room for it when it looked last, although somebody stands in front.
+    saw_room: bool = false
     /// It waits until somebody knows where the application is.
     is_nameless: bool = false
     /// When the first was asked, and when this one was.
@@ -183,6 +192,7 @@ fn Worker.new_job(mut w: Worker) -> u64 {
 
 /// Gives back everything that a request has, but for its visitor.
 fn Worker.free_job(mut w: Worker, j: u64) needs { sys.Linux } {
+    w.step_out(j)
     if w.jobs[j].file >= 0 { let _ = sys.Linux.close(w.jobs[j].file) }
     w.drop_encoder(j)
     if w.jobs[j].side is .Copies(bytes) {
@@ -200,6 +210,7 @@ fn Worker.free_job(mut w: Worker, j: u64) needs { sys.Linux } {
 
 /// Who works on it has one request less.
 fn Worker.uncount(mut w: Worker, j: u64) needs { sys.Linux } {
+    w.step_out(j)
     if !w.jobs[j].is_counted { return }
     w.jobs[j].is_counted = false
     w.ups_of.free(w.jobs[j].party, w.jobs[j].member)
@@ -547,35 +558,119 @@ fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sy
     }
     let party = w.jobs[j].party
     if !w.jobs[j].is_again {
-        let choice = w.ups_of.parties[party].choose(w.jobs[j].key.view_of(), w.jobs[j].tried, w.now.steady, w.setup.first)
-        match choice {
-            .Is(member) => {
-                w.jobs[j].member = member
-                w.jobs[j].is_counted = true
-                w.jobs[j].dials = w.ups_of.addresses(party, member)
-                w.jobs[j].visit.reply.address = w.ups_of.parties[party].members[member].name.clone()
-            }
-            .Full => {
-                let names: Vec<str> = []
-                for member in w.ups_of.parties[party].members { names.push(member.name.clone()) }
-                let all = if names.len() == 1 { "it has as many requests as its" } else { "all of them have as many requests as their" }
-                w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all limit allows")
-                w.settle(j, .Refuse(503), mut s)
-                return
-            }
-            .Nobody => {
-                if w.jobs[j].tries == 0 && w.ups_of.parties[party].is_paused() {
-                    let names: Vec<str> = []
-                    for member in w.ups_of.parties[party].members { if member.health.is(PAUSED) { names.push(member.name.clone()) } }
-                    let all = if names.len() == 1 { "it is" } else { "all of them are" }
-                    w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all paused, so nobody answers. To send requests again: bloodgate resume ${names[0]}")
-                }
-                w.settle(j, .Refuse(503), mut s)
-                return
-            }
+        let choice = w.choose_for(j, false)
+        // Whoever ends between this look and the last one has called nobody. That is why it looks again once it can be called.
+        if choice is .Full && w.line_up(j) { choice = w.choose_for(j, false) }
+        if choice is .Full && w.jobs[j].ticket > 0 {
+            w.tend(j)
+            return
         }
-        w.jobs[j].tries += 1
+        w.go_to(j, choice, mut s)
+        return
     }
+    w.go_there(j, mut s)
+}
+
+priv fn Worker.choose_for(mut w: Worker, j: u64, is_late: bool) -> Choice needs { sys.Linux } {
+    let party = w.jobs[j].party
+    w.ups_of.parties[party].choose_in_line(w.jobs[j].ticket, is_late, w.jobs[j].key.view_of(), w.jobs[j].tried, w.now.steady, w.setup.first)
+}
+
+/// Goes to the end of the line of its group. False if there is none, or if enough others wait.
+priv fn Worker.line_up(mut w: Worker, j: u64) -> bool needs { sys.Linux } {
+    let party: view Party = w.ups_of.parties[w.jobs[j].party]
+    if party.line == 0 { return false }
+    let ticket = sys.Linux.line_up(party.line, 0, party.most_waiting)
+    if ticket == 0 { return false }
+    w.jobs[j].ticket = ticket
+    w.jobs[j].saw_room = false
+    w.jobs[j].stands_until = w.now.steady + party.patience
+    w.standing.push((j, ticket))
+    w.look_by(w.jobs[j].stands_until)
+    true
+}
+
+priv fn Worker.look_by(mut w: Worker, until: u64) {
+    let next = std.num.min(until, w.now.steady + LOOKS_AGAIN)
+    if next < w.next_look { w.next_look = next }
+}
+
+priv fn Worker.step_out(mut w: Worker, j: u64) needs { sys.Linux } {
+    if w.jobs[j].ticket == 0 { return }
+    let _ = sys.Linux.step_out(w.jobs[j].ticket)
+    w.jobs[j].ticket = 0
+}
+
+/// Sends those on their way who stand in a line and have their turn, and those away who have waited for too long.
+fn Worker.look_along(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    // The first one may wait for another application than the rest, or an application may have room without a request that ends there.
+    let is_late = w.next_look <= w.now.steady
+    w.is_called = false
+    if is_late { w.next_look = NEVER }
+    let all = std.mem.take(mut w.standing)
+    let left: Vec<(u64, u64)> = []
+    // Nobody behind the first one gets on who has not got on there.
+    let closed: Vec<u64> = []
+    for (j, ticket) in all {
+        if w.jobs[j].ticket != ticket { continue }
+        let party = w.jobs[j].party
+        let choice: Choice = if !is_late && closed.contains(party) { .Full } else { w.choose_for(j, false) }
+        if choice is .Full && is_late {
+            let has_room = w.ups_of.parties[party].has_more(w.jobs[j].tried)
+            if has_room && w.jobs[j].saw_room { choice = w.choose_for(j, true) } else if has_room { w.look_by(w.now.steady + FIRST_TAKES) }
+            w.jobs[j].saw_room = has_room
+        }
+        if choice is .Full && w.now.steady < w.jobs[j].stands_until {
+            if !closed.contains(party) { closed.push(party) }
+            if is_late { w.look_by(w.jobs[j].stands_until) }
+            left.push((j, ticket))
+            continue
+        }
+        w.go_to(j, choice, mut s)
+    }
+    let new = std.mem.take(mut w.standing)
+    left.append_move(move new)
+    w.standing = left
+}
+
+/// Sends a request to the one who was chosen for it.
+priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let party = w.jobs[j].party
+    w.step_out(j)
+    match choice {
+        .Is(member) => {
+            w.jobs[j].member = member
+            w.jobs[j].is_counted = true
+            w.jobs[j].dials = w.ups_of.addresses(party, member)
+            w.jobs[j].visit.reply.address = w.ups_of.parties[party].members[member].name.clone()
+        }
+        .Full => {
+            let names: Vec<str> = []
+            for member in w.ups_of.parties[party].members { names.push(member.name.clone()) }
+            let all = if names.len() == 1 { "it has as many requests as its" } else { "all of them have as many requests as their" }
+            let more = if w.ups_of.parties[party].line > 0 { ", and nobody else could wait, or wait any longer" } else { "" }
+            w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all limit allows$more")
+            w.settle(j, .Refuse(503), mut s)
+            return
+        }
+        .Nobody => {
+            if w.jobs[j].tries == 0 && w.ups_of.parties[party].is_paused() {
+                let names: Vec<str> = []
+                for member in w.ups_of.parties[party].members { if member.health.is(PAUSED) { names.push(member.name.clone()) } }
+                let all = if names.len() == 1 { "it is" } else { "all of them are" }
+                w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all paused, so nobody answers. To send requests again: bloodgate resume ${names[0]}")
+            }
+            w.settle(j, .Refuse(503), mut s)
+            return
+        }
+    }
+    w.jobs[j].tries += 1
+    w.go_there(j, mut s)
+}
+
+/// The same once it is clear who that is.
+priv fn Worker.go_there(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+    let party = w.jobs[j].party
     w.jobs[j].asked = w.now.steady
     w.blame(j, CALL_AWAY, false)
     w.jobs[j].is_refused = false

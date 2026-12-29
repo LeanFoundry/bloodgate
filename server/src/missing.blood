@@ -11,7 +11,6 @@ fn missing(model: config.Config) -> Vec<str> {
     let all: Vec<str> = []
     if !model.dns.is_empty() { add(mut all, "dns", "") }
     for group in model.groups {
-        if group.queue.is_some() { add(mut all, "queue", group.name) }
         if group.sticky.is_some() { add(mut all, "sticky", group.name) }
     }
     for area in model.areas {

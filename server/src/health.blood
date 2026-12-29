@@ -47,6 +47,7 @@ enum State {
 fn Setup.share_health(setup: Setup, now: u64) needs { sys.Linux } fails { std.os.Errno } {
     let _ = sys.Linux.slots()?
     for group in setup.config.groups {
+        if group.queue.is_some() { let _ = line_of(group.name) }
         for member in group.members {
             let .Some(health) = health_of(group.name, member.address.written()) else { fail std.os.Errno { code: std.os.ENOMEM } }
             health.expect_checks(group.check.is_some(), now)
@@ -59,6 +60,12 @@ fn health_of(group: str, address: str) -> Option<Health> needs { sys.Linux } {
     let key = std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("$group\n$address")), 0) | 1
     let slot = sys.Linux.slot(key)
     if slot > 0 { .Some(Health { slot }) } else { .None }
+}
+
+/// The line in which requests for this group wait, also since the configuration before this one. 0 if there are too many.
+fn line_of(group: str) -> i32 needs { sys.Linux } {
+    let slot = sys.Linux.slot(std.bytes.load_u64_le(std.crypto.sha256(std.bytes.of_str("$group\n")), 0) | 1)
+    if slot > 0 { slot } else { 0 }
 }
 
 fn Health.fact(h: Health, which: u32) -> u64 needs { sys.Linux } { sys.Linux.fact(h.slot, which) }

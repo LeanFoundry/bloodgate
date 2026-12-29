@@ -79,6 +79,12 @@ pub extern service Linux {
     fn begin(slot: i32, most: u32) -> i32 = "bloodgate_begin"
     fn finish(slot: i32) -> i32 = "bloodgate_finish"
     fn vacate(seat: i32) -> i32 = "bloodgate_vacate"
+    fn bells(count: u32) -> i32 fails { std.os.Errno } = "bloodgate_bells"
+    fn bell() -> i32 = "bloodgate_bell"
+    fn line_up(line: i32, own: i32, most: u64) -> u64 = "bloodgate_line_up"
+    fn ahead(line: i32, ticket: u64, own: i32, members: [i32]) -> u64 = "bloodgate_ahead"
+    fn step_out(ticket: u64) -> i32 = "bloodgate_step_out"
+    fn next_please(line: i32, member: i32) -> i32 = "bloodgate_next_please"
     fn note(slot: i32, text: [u8]) -> i32 = "bloodgate_note"
     fn noted(slot: i32, mut into: [u8]) -> i64 = "bloodgate_noted"
 }
@@ -92,6 +98,9 @@ pub const USR1: i32 = 10
 pub const USR2: i32 = 12
 pub const TERM: i32 = 15
 pub const CHLD: i32 = 17
+
+/// What [[Linux.ahead]] says if somebody in front takes any application.
+pub const TAKES_ANY: u64 = 0x8000_0000_0000_0000
 
 /// Where a name begins that no folder is given for.
 pub const HERE: i32 = -1

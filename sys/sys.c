@@ -15,6 +15,7 @@
 #endif
 #include <string.h>
 #include <netdb.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -640,12 +641,229 @@ static void loose(uint32_t *lock) { __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 
 static struct slot *slot_at(int32_t number) { return slots && number > 0 && number < SLOTS ? &slots[number] : 0; }
 
+/* Requests that wait while all applications of a group are at their limit. The slot of the group says how many there are, who is first and
+ * who is last. All lines have the same lock, which is held for a few steps. */
+#define LENGTH KEPT
+#define FIRST 2
+#define LAST 3
+#define PLACES 65536
+#define ANY (1ull << 63)
+struct waiting {
+    uint64_t ticket;
+    /* `own` is the slot of the only application that it waits for. With 0 it takes any. */
+    int32_t line, own;
+    uint32_t seat, before, next;
+};
+static struct lines {
+    uint32_t holder, used, vacant;
+    uint64_t last;
+    struct waiting all[PLACES];
+} *lines;
+/* Wakes the worker with this seat. */
+static int bells[SEATS];
+static uint32_t bell_count;
+
+static void hold_lines(void) {
+    uint32_t own = (uint32_t)getpid();
+    for (uint32_t n = 1;; n++) {
+        uint32_t holder = 0;
+        if (__atomic_compare_exchange_n(&lines->holder, &holder, own, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+        if (n > 20)
+            sched_yield();
+        if (n % 1000 || holder == 0 || !(kill((pid_t)holder, 0) < 0 && errno == ESRCH))
+            continue;
+        /* It has died in the middle of a change. Whoever waits begins again. */
+        if (__atomic_compare_exchange_n(&lines->holder, &holder, own, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            for (uint32_t at = 1; at <= lines->used; at++) {
+                if (lines->all[at].ticket)
+                    memset(&slots[lines->all[at].line].facts[LENGTH], 0, 3 * sizeof(uint64_t));
+                lines->all[at].ticket = 0;
+            }
+            lines->used = lines->vacant = 0;
+            return;
+        }
+    }
+}
+
+static void loose_lines(void) { __atomic_store_n(&lines->holder, 0, __ATOMIC_RELEASE); }
+
+static void ring(uint32_t seat) {
+    uint64_t one = 1;
+    if (seat < bell_count && write(bells[seat], &one, sizeof one) < 0) {
+        /* It rings already. */
+    }
+}
+
+static struct waiting *place_with(uint64_t ticket) {
+    struct waiting *w = &lines->all[ticket % PLACES];
+    return ticket && w->ticket == ticket ? w : 0;
+}
+
+/* What is wanted by those from the first one up to this place. */
+struct front {
+    uint32_t count;
+    int32_t takes_any, wanted[64];
+};
+
+static int wants(const struct front *front, int32_t own) {
+    for (uint32_t n = 0; n < front->count; n++)
+        if (front->wanted[n] == own)
+            return 1;
+    return front->count == 64;
+}
+
+/* Whether nobody there would take the room that this one waits for. */
+static int leaves(const struct front *front, int32_t own) { return !front->takes_any && !(own && wants(front, own)); }
+
+static void add_to(struct front *front, int32_t own) {
+    if (!own)
+        front->takes_any = 1;
+    else if (!wants(front, own))
+        front->wanted[front->count++] = own;
+}
+
+static void front_of(struct front *front, int32_t line, const struct waiting *end) {
+    front->count = 0;
+    front->takes_any = 0;
+    for (uint32_t at = (uint32_t)slots[line].facts[FIRST]; at && &lines->all[at] != end && !front->takes_any; at = lines->all[at].next)
+        add_to(front, lines->all[at].own);
+}
+
+/* So many workers can be woken by all that are forked from now on. */
+int32_t bloodgate_bells(uint32_t count) {
+    for (; bell_count < count && bell_count < SEATS; bell_count++) {
+        int bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (bell < 0)
+            return -1;
+        bells[bell_count] = bell;
+    }
+    return 0;
+}
+
+/* The bell of this worker, or -1. */
+int32_t bloodgate_bell(void) { return (uint32_t)own_seat < bell_count ? bells[own_seat] : -1; }
+
+/* Goes to the end of a line. The ticket for the place, or 0 if `most` wait already. */
+uint64_t bloodgate_line_up(int32_t line, int32_t own, uint64_t most) {
+    struct slot *s = slot_at(line);
+    if (!s)
+        return 0;
+    uint64_t ticket = 0;
+    hold_lines();
+    uint32_t at = lines->vacant;
+    if (s->facts[LENGTH] < most && (at || lines->used + 1 < PLACES)) {
+        if (at)
+            lines->vacant = lines->all[at].next;
+        else
+            at = ++lines->used;
+        ticket = ++lines->last * PLACES + at;
+        uint32_t last = (uint32_t)s->facts[LAST];
+        lines->all[at] = (struct waiting){.ticket = ticket, .line = line, .own = own > 0 ? own : 0, .seat = (uint32_t)own_seat, .before = last};
+        if (last)
+            lines->all[last].next = at;
+        else
+            s->facts[FIRST] = at;
+        s->facts[LAST] = at;
+        __atomic_add_fetch(&s->facts[LENGTH], 1, __ATOMIC_SEQ_CST);
+    }
+    loose_lines();
+    return ticket;
+}
+
+/* What those wait for who are in front of this place, or in the whole line without a ticket: a bit for each of these applications, and the
+ * highest one if somebody takes any. From now on the place waits for `own`. */
+uint64_t bloodgate_ahead(int32_t line, uint64_t ticket, int32_t own, const int32_t *members, uint64_t count) {
+    struct slot *s = slot_at(line);
+    if (!s || !__atomic_load_n(&s->facts[LENGTH], __ATOMIC_SEQ_CST))
+        return 0;
+    struct front front = {0};
+    hold_lines();
+    struct waiting *place = place_with(ticket);
+    if (place)
+        place->own = own > 0 ? own : 0;
+    if (place || !ticket)
+        front_of(&front, line, place);
+    loose_lines();
+    uint64_t found = front.takes_any ? ANY : 0;
+    for (uint64_t n = 0; n < count && n < 63 && front.count; n++)
+        if (members[n] > 0 && wants(&front, members[n]))
+            found |= 1ull << n;
+    return found;
+}
+
+static void remove_place(struct waiting *w) {
+    struct slot *s = &slots[w->line];
+    if (w->before)
+        lines->all[w->before].next = w->next;
+    else
+        s->facts[FIRST] = w->next;
+    if (w->next)
+        lines->all[w->next].before = w->before;
+    else
+        s->facts[LAST] = w->before;
+    __atomic_sub_fetch(&s->facts[LENGTH], 1, __ATOMIC_SEQ_CST);
+    w->ticket = 0;
+    w->next = lines->vacant;
+    lines->vacant = (uint32_t)(w - lines->all);
+}
+
+/* Gives a place back. */
+int32_t bloodgate_step_out(uint64_t ticket) {
+    if (!lines)
+        return 0;
+    struct front front;
+    uint32_t called[65], count = 0;
+    hold_lines();
+    struct waiting *place = place_with(ticket);
+    if (place) {
+        int32_t line = place->line, own = place->own;
+        front_of(&front, line, place);
+        int was_first = leaves(&front, own);
+        remove_place(place);
+        /* It may have been called for room that it does not need, and there may be more room than for one. So everybody looks who has
+           nobody in front for the same. */
+        front.count = 0;
+        front.takes_any = 0;
+        for (uint32_t at = was_first ? (uint32_t)slots[line].facts[FIRST] : 0; at && !front.takes_any && count < 65; at = lines->all[at].next) {
+            if (leaves(&front, lines->all[at].own))
+                called[count++] = lines->all[at].seat;
+            add_to(&front, lines->all[at].own);
+        }
+    }
+    loose_lines();
+    for (uint32_t n = 0; n < count; n++)
+        ring(called[n]);
+    return 0;
+}
+
+/* Has the first one look who can use room at this application. */
+int32_t bloodgate_next_please(int32_t line, int32_t member) {
+    struct slot *s = slot_at(line);
+    if (!s || !__atomic_load_n(&s->facts[LENGTH], __ATOMIC_SEQ_CST))
+        return 0;
+    uint32_t seat = SEATS;
+    hold_lines();
+    for (uint32_t at = (uint32_t)s->facts[FIRST]; at && seat == SEATS; at = lines->all[at].next)
+        if (!lines->all[at].own || lines->all[at].own == member)
+            seat = lines->all[at].seat;
+    loose_lines();
+    ring(seat);
+    return 0;
+}
+
 /* Another configuration begins. Processes that are forked later share all that is noted. */
 int32_t bloodgate_slots(void) {
     if (!slots) {
         void *all = mmap(0, SLOTS * sizeof(struct slot), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (all == MAP_FAILED)
             return -1;
+        void *places = mmap(0, sizeof(struct lines), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (places == MAP_FAILED) {
+            munmap(all, SLOTS * sizeof(struct slot));
+            return -1;
+        }
+        lines = places;
         slots = all;
         slots[0].facts[0] = 1;
     }
@@ -747,6 +965,11 @@ int32_t bloodgate_vacate(int32_t seat) {
             __atomic_sub_fetch(&slots[n].facts[BUSY], busy, __ATOMIC_SEQ_CST);
         left += (int32_t)busy;
     }
+    hold_lines();
+    for (uint32_t at = 1; at <= lines->used; at++)
+        if (lines->all[at].ticket && lines->all[at].seat == (uint32_t)seat)
+            remove_place(&lines->all[at]);
+    loose_lines();
     return left;
 }
 
