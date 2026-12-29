@@ -34,6 +34,7 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
     }
     let upgrade = visit.wanted_upgrade(ready)
     let hidden = setup.hidden_cookie(area, is_other)
+    let cookies = std.bytes.Bytes.new()
     for number in 0..visit.head.fields.len() {
         let field = visit.head.fields[number]
         // Programs mix up the names that are odd with those that this server writes.
@@ -47,11 +48,12 @@ fn push_request(setup: Setup, mut visit: Visit, area: u64, is_other: bool, frami
             continue
         }
         if hidden is .Some(own) && http.same(name, "cookie") {
-            push_other_cookies(visit.head.value(all, number), own, mut out)
+            push_other_cookies(visit.head.value(all, number), own, mut cookies)
             continue
         }
         push_kept(all, field, mut out)
     }
+    if !cookies.is_empty() { push_field("cookie", cookies.view_of(), mut out) }
     match framing {
         .AsIs => ()
         .Sized(length) => { out.push_str("content-length: $length\r\n") }

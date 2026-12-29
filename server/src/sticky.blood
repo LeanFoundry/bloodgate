@@ -98,9 +98,8 @@ fn Setup.hidden_cookie(setup: Setup, area: u64, is_other: bool) -> Option<str> {
     if app.to is .Group(number) { setup.sticky_name(number) } else { .None }
 }
 
-/// Writes a line with cookies as it came, but for the one with this name.
-fn push_other_cookies(line: [u8], name: str, mut out: std.bytes.Bytes) {
-    let others = std.bytes.Bytes.new()
+/// Adds the cookies of a line to the others, but for the one with this name.
+fn push_other_cookies(line: [u8], name: str, mut others: std.bytes.Bytes) {
     let start: u64 = 0
     while start < line.len() {
         let end = std.bytes.find_byte(line, start, line.len(), ';')
@@ -113,7 +112,6 @@ fn push_other_cookies(line: [u8], name: str, mut out: std.bytes.Bytes) {
         }
         start = end + 1
     }
-    if !others.is_empty() { push_field("cookie", others.view_of(), mut out) }
 }
 
 /// Whether a cache on the way may give this answer to others.

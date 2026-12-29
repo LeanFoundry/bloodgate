@@ -101,6 +101,8 @@ test "a visitor stays with the one that has answered first, also when it is paus
         for _ in 0..10 {
             let (who, new) = visits(door, "/", "a=1; $cookie; b=2")?
             expect(who == "one a=1; b=2" && new == "", "the visitor stays, and nobody else learns of the cookie: $who, $new")?
+            let (one, _) = visits(door, "/", "a=1\r\ncookie: $cookie; b=2\r\ncookie: c=3")?
+            expect(one == "one a=1; b=2; c=3", "several lines become one: $one")?
         }
         expect(visits(door, "/", "shop-server=0123456789abcdef")?.1 != "", "one that nobody has made says nothing")?
         expect(visits(door, "/shared", "")?.1 == "", "an answer for everybody has none")?
@@ -159,10 +161,10 @@ test "the application gets the other cookies" {
     provide { sys.Linux } {
         let cases: [(str, str); 5] = [
             ("shop=1", ""),
-            ("a=1; shop=1;b=2", "cookie: a=1; b=2\r\n"),
-            ("shopping=1; shop=2; shop=3", "cookie: shopping=1\r\n"),
-            ("a=shop=1", "cookie: a=shop=1\r\n"),
-            ("; a=1 ;", "cookie: a=1\r\n"),
+            ("a=1; shop=1;b=2", "a=1; b=2"),
+            ("shopping=1; shop=2; shop=3", "shopping=1"),
+            ("a=shop=1", "a=shop=1"),
+            ("; a=1 ;", "a=1"),
         ]
         for (line, wanted) in cases {
             let out = std.bytes.Bytes.new()
