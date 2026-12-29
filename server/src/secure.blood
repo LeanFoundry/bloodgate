@@ -22,6 +22,7 @@ fn Setup.secure(mut setup: Setup) needs { std.sys.Fs, std.sys.Env, tls.Engine } 
     let ways: Vec<Way> = []
     setup.sides = setup.secure_for(false, mut ways)?
     setup.sides_of_calls = setup.secure_for(true, mut ways)?
+    setup.secure_checks()?
 }
 
 priv fn Setup.secure_for(setup: Setup, is_call: bool, mut ways: Vec<Way>) -> Vec<i32> needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
@@ -105,6 +106,7 @@ priv fn version_of(version: config.Version) -> i32 { match version { .V12 => 12,
 fn Setup.forget_sides(setup: Setup) needs { tls.Engine } {
     for side in setup.sides { let _ = tls.Engine.forget(side) }
     for side in setup.sides_of_calls { let _ = tls.Engine.forget(side) }
+    for (side, _) in setup.sides_of_checks { let _ = tls.Engine.forget(side) }
     for side in setup.doors { let _ = tls.Engine.forget(side) }
     let _ = tls.Engine.forget(setup.front)
 }
@@ -114,7 +116,7 @@ priv fn Setup.asks_with_tls(setup: Setup, area: u64, is_call: bool) -> bool {
     false
 }
 
-priv fn side_for(settings: config.Settings, is_call: bool) -> i32 needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+fn side_for(settings: config.Settings, is_call: bool) -> i32 needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
     let place = ""
     let checks = tls.CHECKED
     match settings.app_certificate {

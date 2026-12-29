@@ -172,6 +172,9 @@ struct Worker {
     ups_of: Upstream
     lookup: Lookup = Lookup {}
     checks: Vec<Check> = []
+    /// Members of groups that this worker checks, and when to look at them again.
+    probes: Vec<Probe> = []
+    next_probe: u64 = 0
     /// Copies of requests that are on their way, and the bytes of their bodies.
     copies: u64 = 0
     copied: u64 = 0
@@ -873,6 +876,7 @@ priv fn Worker.look_around(mut w: Worker, mut s: Scratch) needs { std.sys.Net, s
 priv fn Worker.leave(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
     if w.is_leaving { return }
     w.is_leaving = true
+    w.end_checks()
     for ear in w.ears {
         std.sys.Poll.deregister(mut w.poll, ear.descriptor) ?? ()
         hang_up(ear.descriptor)
@@ -920,12 +924,13 @@ priv fn Worker.write_logs(mut w: Worker) needs { sys.Linux } {
 }
 
 /// Answers visitors until the keeper says that it is enough.
-fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { std.sys.IoError } {
+fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32, place: u64, workers: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { std.sys.IoError } {
     let ups_of = Upstream.new(setup.config)
     let w = Worker { setup, ups_of, desk: Desk.new()?, poll: std.sys.Poll.open()?, ears, line, logs, now: look(Moment {}) }
     // All workers of a configuration begin with the same keys, and would count the same numbers for requests out of them.
     w.setup.first = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
     w.setup.second = std.crypto.SipKey.random() catch { std.os.Errno { code } => fail std.sys.IoError { kind: .Other { code }, path: "/dev/urandom" } }
+    w.begin_checks(place, workers)
     let s = Scratch { rx: std.bytes.Bytes.with_capacity(2 * CHUNK), out: std.bytes.Bytes.with_capacity(2 * CHUNK) }
     std.sys.Poll.register(mut w.poll, line, std.sys.Token { raw: LINE }, wants(R))?
     for door in 0..w.ears.len() { std.sys.Poll.register(mut w.poll, w.ears[door].descriptor, std.sys.Token { raw: DOORS + door }, wants(R))? }
@@ -945,8 +950,10 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             let id = event.token.raw
             if id < UPS {
                 w.on_client(id, event, mut s)
-            } else if id < DOORS {
+            } else if id < PROBES {
                 w.on_up(id - UPS, event, mut s)
+            } else if id < DOORS {
+                w.on_probe(id - PROBES, mut s)
             } else if id >= CHECKS && id < LOOKUP {
                 w.hear_check(id - CHECKS, mut s)
             } else if id == LOOKUP {
@@ -976,9 +983,11 @@ fn serve(move setup: Setup, move ears: Vec<Ear>, move logs: Vec<Log>, line: i32)
             // What the applications have said goes on at once.
             w.serve_carriers(mut s)
         }
-        w.look_up()
         w.check_passwords()
         if w.now.steady >= w.soonest { w.look_around(mut s) }
+        // These two say when it is their turn again, which the look around forgets.
+        w.look_up()
+        w.look_after(mut s)
         while !w.freed.is_empty() { w.free.push(w.freed.pop() ?? NONE) }
         while !w.freed_ups.is_empty() { w.free_ups.push(w.freed_ups.pop() ?? NONE) }
         if w.now.steady >= w.tidied + 1000 {

@@ -134,6 +134,12 @@ pub fn Connection.lose_all(mut c: Connection) {
 /// Why there is no whole answer.
 pub fn Connection.loss_of(c: Connection, id: u32) -> Option<Loss> { if c.find(id) is .Some(i) { c.streams[i].lost } else { .None } }
 
+/// Whether an answer has come whole, and all of it was read.
+pub fn Connection.is_whole(c: Connection, id: u32) -> bool {
+    let .Some(i) = c.find(id) else { return false }
+    c.streams[i].has_ended && c.streams[i].head.is_empty() && c.streams[i].body.is_empty() && (c.streams[i].is_told || !c.streams[i].is_chunked)
+}
+
 /// The headers after the body of an answer that has come whole, as lines.
 pub fn Connection.trailers_of(c: Connection, id: u32) -> std.bytes.Bytes {
     let all = std.bytes.Bytes.new()

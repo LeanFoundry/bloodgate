@@ -254,6 +254,12 @@ fn Party.has_more(party: Party, tried: u64) -> bool needs { sys.Linux } {
     false
 }
 
+/// Whether one of them gets requests that is not left out by its checks.
+fn Party.has_well(party: Party) -> bool needs { sys.Linux } {
+    for m in party.members { if m.is_wanted() && !m.health.is_out() { return true } }
+    false
+}
+
 /// Whether nobody gets a request because somebody has said so.
 fn Party.is_paused(party: Party) -> bool needs { sys.Linux } {
     let has_paused = false

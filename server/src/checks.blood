@@ -1,0 +1,474 @@
+// The rules and the sentences are translated from jetgate (Apache-2.0).
+/// Asks applications again and again whether they are well, as the line "check" of their group says it.
+namespace bloodgate
+
+/// Tokens of `epoll` for these connections. Doors follow behind them.
+const PROBES: u64 = 0xffff_fff0_0000
+
+/// More than this is not read of an answer.
+priv const MOST_READ: u64 = 65536
+/// The shortest time between two looks at the same member.
+priv const SHORTEST: u64 = 25
+/// The rest of an answer has this long, so that the application does not see a broken connection each time.
+priv const REST_OF_ANSWER: u64 = 1000
+priv const CHECKER: str = "bloodgate-check"
+priv const QUESTION: str = "the question about its health"
+
+@derive(Copy, Eq)
+enum Asking { Nothing, Connecting, Securing, Waiting, Ending }
+
+/// A member of a group that this worker looks after.
+struct Probe {
+    party: u64
+    member: u64
+    at: Asking = .Nothing
+    fd: i32 = -1
+    line: i32 = -1
+    interest: u8 = 0
+    /// When to look at it again, when to ask at the latest, and until when what is under way has to be over.
+    next: u64 = 0
+    due: u64 = 0
+    until: u64 = 0
+    passed: u32 = 0
+    failed: u32 = 0
+    /// Addresses that are still to be tried.
+    dials: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    came: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The connection for a question in gRPC, and its stream.
+    connection: http2.Connection
+    stream: u32 = 0
+}
+
+/// The members are shared out among the workers, so that each of them is asked by one.
+fn Worker.begin_checks(mut w: Worker, place: u64, workers: u64) {
+    let number: u64 = 0
+    for party in 0..w.setup.config.groups.len() {
+        if w.setup.config.groups[party].check.is_none() { continue }
+        for member in 0..w.setup.config.groups[party].members.len() {
+            if w.setup.config.groups[party].members[member].down { continue }
+            if number % workers == place { w.probes.push(Probe { party, member, connection: http2.Connection.none() }) }
+            number += 1
+        }
+    }
+}
+
+/// How the members of each group are asked: the side of [[tls.Engine]], and a name for it. It is -1 unless all requests to them are encrypted.
+fn Setup.secure_checks(mut setup: Setup) needs { std.sys.Fs, std.sys.Env, tls.Engine } fails { Unfit } {
+    for number in 0..setup.config.groups.len() {
+        let side: i32 = -1
+        let name = name_of(setup.config.groups[number])
+        let first: Option<u64> = .None
+        let (is_plain, is_call) = (false, true)
+        for area in 0..setup.config.areas.len() {
+            for is_other in [false, true] {
+                if setup.app_of(area, is_other) is .Some(app) && app.to is .Group(own) && own == number {
+                    if !app.tls { is_plain = true }
+                    if !app.is_grpc { is_call = false }
+                    if first.is_none() { first = .Some(area) }
+                }
+            }
+        }
+        if setup.config.groups[number].check is .Some(check) && !is_plain && first is .Some(area) {
+            let settings: config.Settings = setup.settings_of(area).to_owned()
+            let is_known = true
+            if settings.app_name is .Some(text) {
+                match text.as_fixed() {
+                    .Some(fixed) => { name = fixed }
+                    .None => { is_known = false }
+                }
+            }
+            // The name comes with a request, so a check cannot judge the certificate.
+            if !is_known { settings.app_certificate = .No }
+            // Some that speak gRPC do not let anybody in who does not say so at once.
+            side = side_for(settings, check.grpc.is_some() || check.path.is_none() && is_call)?
+        }
+        setup.sides_of_checks.push((side, name))
+    }
+}
+
+/// The message with the name of a service: its length, and the field 1 if the name is not empty.
+priv fn push_question(service: str, mut out: std.bytes.Bytes) {
+    let name = std.bytes.of_str(service)
+    let length = std.num.min(name.len(), 127)
+    for _ in 0..4 { out.push_byte(0) }
+    if length == 0 {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte((length + 2).to_u8())
+    out.push_byte(0x0a)
+    out.push_byte(length.to_u8())
+    out.push_bytes(name[0..length])
+}
+
+/// The status of an answer that has begun, behind all that come before it, such as 103. Nothing if more has to come, and 0 if this is no answer.
+priv fn status_in(mut came: std.bytes.Bytes) -> Option<u16> {
+    while true {
+        let head = http.Head.new()
+        head.read_answer(came.view_of(), false)
+        if head.state == .Partial { return if came.len() < MOST_READ { .None } else { .Some(0) } }
+        if head.state != .Whole { return .Some(0) }
+        if head.status >= 200 || head.status == 101 { return .Some(head.status) }
+        came.consume(head.used)
+    }
+    .None
+}
+
+priv fn is_listed(check: config.Check, status: u64) -> bool {
+    for (first, last) in check.statuses { if status >= first.to_u64() && status <= last.to_u64() { return true } }
+    false
+}
+
+/// What is wrong with an answer to a question in gRPC. Nothing if all is well.
+priv fn trouble_in(check: config.Check, service: str, answer: [u8], trailers: [u8]) -> Option<str> {
+    let head = http.Head.new()
+    head.read_answer(answer, false)
+    if head.state != .Whole { return .Some("what it answers to $QUESTION cannot be read") }
+    let status: Option<u64> = .None
+    if head.find(answer, "grpc-status", 0) is .Some(number) { status = http.number(head.value(answer, number)) }
+    for line in std.text.from_utf8_lossy(trailers.to_vec()).lines() {
+        if line.starts_with("grpc-status: ") { status = http.number(std.bytes.of_str(line.replace("grpc-status: ", "").trim())) }
+    }
+    let message: Vec<u8> = []
+    if head.body is .Chunked {
+        let chunks = http.Chunks.new()
+        let at = head.used
+        while at < answer.len() && !chunks.is_done() && !chunks.is_bad() {
+            let run = chunks.next(answer, at)
+            for byte in answer[run.from..run.to] { message.push(byte) }
+            at = run.next
+        }
+    }
+    let whose = if service == "" { "" } else { " about \"$service\"" }
+    let .Some(code) = status else {
+        return .Some(if head.status != 200 { "$QUESTION was answered with ${head.status}" } else { "it gave up $QUESTION" })
+    }
+    if code == 0 {
+        if message.len() < 5 { return .Some("what it answers to $QUESTION cannot be read") }
+        // Zero is not written: it does not know yet.
+        if message.len() == 5 { return .Some("it says$whose that it is not ready") }
+        if message[5] != 8 || message.len() < 7 { return .Some("what it answers to $QUESTION cannot be read") }
+        return if message[6] == 1 { .None } else { .Some("it says$whose that it is not ready") }
+    }
+    if is_listed(check, code) { return .None }
+    if code == 5 && service != "" { return .Some("it does not know a service \"$service\"") }
+    if code == 12 { return .Some("it does not have the service grpc.health.v1.Health. If that is enough, write: check grpc status 12") }
+    .Some("$QUESTION was answered with the status $code of gRPC")
+}
+
+/// Asks all whose time has come, and gives up what takes too long.
+fn Worker.look_after(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    if w.probes.is_empty() { return }
+    let now = w.now.steady
+    if w.next_probe <= now {
+        for n in 0..w.probes.len() {
+            if w.probes[n].at != .Nothing && w.probes[n].until <= now { w.is_probe_late(n) }
+            if (w.probes[n].at == .Nothing || w.probes[n].at == .Ending) && w.probes[n].next <= now { w.begin_probe(n, mut s) }
+        }
+        w.next_probe = NEVER
+        for probe in w.probes {
+            let time = if probe.at == .Nothing { probe.next } else if probe.at == .Ending { std.num.min(probe.next, probe.until) } else { probe.until }
+            if time < w.next_probe { w.next_probe = time }
+        }
+    }
+    if w.next_probe < w.soonest { w.soonest = w.next_probe }
+}
+
+/// Another worker looks after them from now on.
+fn Worker.end_checks(mut w: Worker) needs { std.sys.Net, tls.Engine } {
+    for n in 0..w.probes.len() { w.hang_up_probe(n) }
+    w.probes.clear()
+}
+
+priv fn Worker.hang_up_probe(mut w: Worker, n: u64) needs { std.sys.Net, tls.Engine } {
+    if w.probes[n].line >= 0 { let _ = tls.Engine.close(w.probes[n].line) }
+    if w.probes[n].fd >= 0 { hang_up(w.probes[n].fd) }
+    w.probes[n].line = -1
+    w.probes[n].fd = -1
+    w.probes[n].at = .Nothing
+    w.probes[n].out.clear()
+    w.probes[n].came.clear()
+    w.probes[n].connection = http2.Connection.none()
+}
+
+priv fn Worker.check_of(w: Worker, n: u64) -> config.Check { w.setup.config.groups[w.probes[n].party].check.clone() ?? config.Check {} }
+
+/// As long as something is unsure, it is asked more often.
+priv fn step_of(check: config.Check) -> u64 { std.num.max(milliseconds(check.every) / 4, SHORTEST) }
+
+priv fn Worker.begin_probe(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    w.hang_up_probe(n)
+    let (party, member, now) = (w.probes[n].party, w.probes[n].member, w.now.steady)
+    let check = w.check_of(n)
+    let step = step_of(check)
+    let health = w.ups_of.parties[party].members[member].health
+    let is_unsure = !health.is(PAUSED) && (health.is_out() || w.probes[n].failed > 0)
+    // Where it is may not be known yet.
+    if !is_unsure && now < w.probes[n].due || w.ups_of.is_unknown(party, member) {
+        w.probes[n].next = now + step
+        return
+    }
+    w.probes[n].due = now + milliseconds(check.every).saturating_sub(step / 2)
+    w.probes[n].until = now + milliseconds(check.within)
+    w.probes[n].dials = w.ups_of.addresses(party, member)
+    w.dial_probe(n, mut s)
+}
+
+/// Opens a connection to the next address.
+priv fn Worker.dial_probe(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let (party, member) = (w.probes[n].party, w.probes[n].member)
+    w.probes[n].dials = w.probes[n].dials.saturating_sub(1)
+    let (raw, code) = (-1i32, 0i32)
+    let is_there = false
+    if w.ups_of.parties[party].members[member].place is .Local(path) {
+        match (try sys.Linux.reach(std.bytes.of_str(path))) {
+            .Ok(fd) => {
+                raw = fd
+                is_there = true
+            }
+            .Err(e) => { code = e.code }
+        }
+    } else {
+        let .Some(address) = w.ups_of.next_address(party, member) else {
+            w.ends_probe(n, .Some("its name has no address. Correct the name, or ask the server that knows it"))
+            return
+        }
+        match (try std.sys.Net.connect_start(address)) {
+            .Ok(.Connected { fd }) => {
+                raw = std.os.into_raw(move fd)
+                is_there = true
+            }
+            .Ok(.InProgress { fd }) => { raw = std.os.into_raw(move fd) }
+            .Err(e) => { code = failure_code(e) }
+        }
+    }
+    if raw < 0 {
+        w.is_unreachable(n, code, mut s)
+        return
+    }
+    w.probes[n].fd = raw
+    w.probes[n].at = .Connecting
+    w.probes[n].interest = W
+    if (try std.sys.Poll.register(mut w.poll, raw, std.sys.Token { raw: PROBES + n }, wants(W))) is .Err(_) {
+        // That is no fault of the application.
+        w.hang_up_probe(n)
+        w.probes[n].next = w.now.steady + step_of(w.check_of(n))
+        return
+    }
+    if is_there { w.reaches(n, mut s) }
+}
+
+priv fn Worker.is_unreachable(mut w: Worker, n: u64, code: i32, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    if w.probes[n].dials > 0 {
+        w.hang_up_probe(n)
+        w.dial_probe(n, mut s)
+        return
+    }
+    w.ends_probe(n, .Some(unreachable(code)))
+}
+
+/// Something has happened on one of these connections.
+fn Worker.on_probe(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    if n >= w.probes.len() { return }
+    match w.probes[n].at {
+        .Nothing => ()
+        .Connecting => {
+            let code = connected(w.probes[n].fd)
+            if code == std.os.EAGAIN || code == std.os.EINPROGRESS { return }
+            if code != 0 { w.is_unreachable(n, code, mut s) } else { w.reaches(n, mut s) }
+        }
+        .Securing => { w.shake_probe(n, mut s) }
+        .Waiting => { w.go_on_probe(n, mut s) }
+        .Ending => {
+            s.rx.clear()
+            let came = w.hear_probe(n, mut s.rx)
+            if came != BLOCKED && came <= 0 { w.hang_up_probe(n) }
+        }
+    }
+    // What comes next may have another time.
+    w.next_probe = 0
+}
+
+priv fn Worker.reaches(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let (party, member) = (w.probes[n].party, w.probes[n].member)
+    let side = w.setup.sides_of_checks[party].0
+    if side < 0 {
+        w.asks(n, mut s)
+        return
+    }
+    let name = w.setup.sides_of_checks[party].1.clone()
+    let line = tls.Engine.open(side, w.probes[n].fd, std.bytes.of_str(name), std.bytes.of_str(w.ups_of.parties[party].members[member].name))
+    if line < 0 {
+        w.ends_probe(n, .Some("it cannot be asked for \"$name\" with https. Write the name behind \"as\": app-certificate checked as NAME"))
+        return
+    }
+    w.probes[n].line = line
+    w.probes[n].at = .Securing
+    w.shake_probe(n, mut s)
+}
+
+priv fn Worker.shake_probe(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let wanted = tls.Engine.shake(w.probes[n].line)
+    if wanted == tls.DONE {
+        w.asks(n, mut s)
+    } else if wanted == tls.WANTS_READ || wanted == tls.WANTS_WRITE {
+        w.watch_probe(n, if wanted == tls.WANTS_READ { R } else { W })
+    } else {
+        w.ends_probe(n, .Some(insecure(tls.Engine.why(w.probes[n].line), w.setup.sides_of_checks[w.probes[n].party].1)))
+    }
+}
+
+priv fn Worker.watch_probe(mut w: Worker, n: u64, bits: u8) needs { std.sys.Poll } {
+    if w.probes[n].interest == bits { return }
+    w.probes[n].interest = bits
+    std.sys.Poll.modify(mut w.poll, w.probes[n].fd, std.sys.Token { raw: PROBES + n }, wants(bits)) ?? ()
+}
+
+/// It is there. Now it gets the question.
+priv fn Worker.asks(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let check = w.check_of(n)
+    if check.path.is_none() && check.grpc.is_none() {
+        w.ends_probe(n, .None)
+        return
+    }
+    let place = w.ups_of.parties[w.probes[n].party].members[w.probes[n].member].name.clone()
+    let host = check.host ?? (if place.starts_with("unix:") { "localhost" } else { place })
+    w.probes[n].at = .Waiting
+    if check.grpc is .Some(service) {
+        let line = w.probes[n].line
+        if line >= 0 && !agrees_on_http2(line) {
+            w.ends_probe(n, .Some(NO_HTTP2))
+            return
+        }
+        let message = std.bytes.Bytes.new()
+        push_question(service, mut message)
+        let connection = http2.Connection.calling(MOST_READ)
+        let head = "POST /grpc.health.v1.Health/Check HTTP/1.1\r\nhost: $host\r\ncontent-type: application/grpc\r\nuser-agent: $CHECKER\r\ncontent-length: ${message.len()}\r\n\r\n"
+        let stream = connection.begin_call(std.bytes.of_str(head), line >= 0)
+        let _ = connection.write_stream(stream, message.view_of(), b"")
+        w.probes[n].stream = stream
+        w.probes[n].connection = move connection
+    } else {
+        w.probes[n].out.push_str("GET ${check.path ?? "/"} HTTP/1.1\r\nhost: $host\r\nuser-agent: $CHECKER\r\naccept: */*\r\nconnection: close\r\n\r\n")
+    }
+    w.go_on_probe(n, mut s)
+}
+
+/// Adds what an application has said to `rx`, as [[receive]] does.
+priv fn Worker.hear_probe(mut w: Worker, n: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+    let (fd, line) = (w.probes[n].fd, w.probes[n].line)
+    w.hear_socket(fd, line, mut rx)
+}
+
+/// Sends what is left of the question, and reads what has come of the answer.
+priv fn Worker.go_on_probe(mut w: Worker, n: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let check = w.check_of(n)
+    let question = if check.path is .Some(path) { "GET $path" } else { QUESTION }
+    while true {
+        let more = std.mem.take(mut w.probes[n].connection.output)
+        w.probes[n].out.push_bytes(more.view_of())
+        if !w.probes[n].out.is_empty() {
+            let probe: view Probe = w.probes[n]
+            let sent = if probe.line < 0 { send(probe.fd, probe.out.view_of(), b"") } else { tls.Engine.write(probe.line, probe.out.view_of(), b"") }
+            // One that takes nothing more may have answered all the same.
+            if sent > 0 { w.probes[n].out.consume(sent.to_u64()) } else if sent != BLOCKED { w.probes[n].out.clear() }
+        }
+        s.rx.clear()
+        let came = w.hear_probe(n, mut s.rx)
+        if came == BLOCKED {
+            w.watch_probe(n, if w.probes[n].out.is_empty() { R } else { R | W })
+            return
+        }
+        if came <= 0 {
+            w.ends_probe(n, .Some("it closed the connection without an answer to $question"))
+            return
+        }
+        if check.grpc is .Some(service) {
+            if w.hears_call(n, s.rx.view_of(), check, service) { return }
+            continue
+        }
+        w.probes[n].came.push_bytes(s.rx.view_of())
+        if status_in(mut w.probes[n].came) is .Some(status) {
+            let is_good = if check.statuses.is_empty() { status >= 200 && status < 400 } else { status > 0 && is_listed(check, status.to_u64()) }
+            w.ends_probe(n, if is_good { .None } else if status == 0 { .Some("what it answers to $question is not HTTP") } else { .Some("$question was answered with $status") })
+            return
+        }
+    }
+}
+
+/// Reads more of an answer in gRPC. Returns whether that was all.
+priv fn Worker.hears_call(mut w: Worker, n: u64, came: [u8], check: config.Check, service: str) -> bool needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let stream = w.probes[n].stream
+    let is_fine = w.probes[n].connection.receive(came)
+    let answer = std.mem.take(mut w.probes[n].came)
+    while answer.len() < MOST_READ && w.probes[n].connection.read_stream(stream, mut answer, MOST_READ) > 0 {}
+    w.probes[n].came = move answer
+    let is_over = w.probes[n].connection.loss_of(stream).is_some() || w.probes[n].connection.is_whole(stream) || w.probes[n].came.len() >= MOST_READ
+    let trailers = w.probes[n].connection.trailers_of(stream)
+    if !is_fine {
+        w.ends_probe(n, .Some(NO_HTTP2))
+        return true
+    }
+    if !is_over { return false }
+    let why = if w.probes[n].came.is_empty() { Option.Some("it gave up $QUESTION") } else { trouble_in(check, service, w.probes[n].came.view_of(), trailers.view_of()) }
+    w.ends_probe(n, why)
+    true
+}
+
+/// It has taken too long.
+priv fn Worker.is_probe_late(mut w: Worker, n: u64) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let check = w.check_of(n)
+    let time = said_time(check.within)
+    match w.probes[n].at {
+        .Nothing | .Ending => { w.hang_up_probe(n) }
+        .Connecting => { w.ends_probe(n, .Some("no connection within $time. Does a firewall stand in between, or is the application overloaded?")) }
+        .Securing => { w.ends_probe(n, .Some("the TLS handshake was not over within $time. Does it speak TLS at this port?")) }
+        .Waiting => {
+            let question = if check.path is .Some(path) { "GET $path" } else { QUESTION }
+            w.ends_probe(n, .Some("$question was not answered within $time"))
+        }
+    }
+}
+
+/// A question is answered, or never will be. Draws the conclusions.
+priv fn Worker.ends_probe(mut w: Worker, n: u64, why: Option<str>) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+    let (party, member, now) = (w.probes[n].party, w.probes[n].member, w.now.steady)
+    let check = w.check_of(n)
+    if why.is_none() && w.probes[n].at == .Waiting {
+        w.probes[n].at = .Ending
+        w.probes[n].until = now + REST_OF_ANSWER
+        w.watch_probe(n, R)
+    } else {
+        w.hang_up_probe(n)
+    }
+    w.probes[n].next = now + step_of(check)
+    w.next_probe = 0
+    let health = w.ups_of.parties[party].members[member].health
+    let (was_out, is_new) = (health.is_out(), health.is_new())
+    let name = "${w.ups_of.parties[party].members[member].name} in the group ${w.setup.config.groups[party].name}"
+    if why is .Some(why) {
+        w.probes[n].passed = 0
+        w.probes[n].failed += 1
+        // Of one that nobody knows yet, nothing speaks for it.
+        if !was_out && !is_new && w.probes[n].failed < check.fails { return }
+        if !health.leave_out(why, now) { return }
+        let more = if w.ups_of.parties[party].has_well() { "" } else { ". Nobody else in the group is well, so it is still asked" }
+        if !health.is(PAUSED) { w.tell("$name gets no requests until its checks pass: $why$more") }
+        return
+    }
+    w.probes[n].passed += 1
+    if was_out && w.probes[n].passed < check.passes { return }
+    w.probes[n].passed = 0
+    w.probes[n].failed = 0
+    if !was_out { return }
+    let away = health.take_back(now)
+    if !health.is(PAUSED) { w.tell("$name is back after ${away / 1000}s") }
+}
+
+/// Writes a line that belongs to no request.
+fn Worker.tell(mut w: Worker, text: str) {
+    let line = std.bytes.Bytes.new()
+    line.push_str(text)
+    w.desk.said.note(w.setup, line)
+}

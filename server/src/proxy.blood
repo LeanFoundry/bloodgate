@@ -813,10 +813,15 @@ priv const PLAIN: u64 = tls.ROOM
 
 /// Adds what an application has said to `rx`, as [[receive]] does.
 fn Worker.receive_up(mut w: Worker, u: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
-    if w.ups[u].fd < 0 { return w.links.read(w.ups[u], mut rx) }
-    if w.ups[u].line < 0 { return receive(w.ups[u].fd, mut rx, CHUNK) }
+    let (fd, line) = (w.ups[u].fd, w.ups[u].line)
+    if fd < 0 { w.links.read(w.ups[u], mut rx) } else { w.hear_socket(fd, line, mut rx) }
+}
+
+/// The same for a connection with this socket, which is encrypted if it has a line.
+fn Worker.hear_socket(mut w: Worker, fd: i32, line: i32, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+    if line < 0 { return receive(fd, mut rx, CHUNK) }
     if w.plain.is_empty() { w.plain = Vec.filled(PLAIN, 0) }
-    let came = tls.Engine.read(w.ups[u].line, mut w.plain)
+    let came = tls.Engine.read(line, mut w.plain)
     if came > 0 { rx.push_bytes(w.plain.view_of()[0..came.to_u64()]) }
     came
 }
@@ -842,7 +847,7 @@ priv fn end_sending_up(up: Up) needs { std.sys.Net, tls.Engine } {
     end_sending(up.fd)
 }
 
-priv fn failure_code(e: std.sys.IoError) -> i32 {
+fn failure_code(e: std.sys.IoError) -> i32 {
     match e.kind {
         .Other { code } => code
         .NotFound => std.os.ENOENT
@@ -852,7 +857,7 @@ priv fn failure_code(e: std.sys.IoError) -> i32 {
     }
 }
 
-priv fn unreachable(code: i32) -> str {
+fn unreachable(code: i32) -> str {
     if code == std.os.ECONNREFUSED { return "nobody listens there. Start the application, or correct its address" }
     if code == std.os.ENOENT { return "there is no such socket. Start the application, or correct the path" }
     if code == std.os.EACCES { return "this server may not write to the socket. Allow it to the user who runs this server" }
@@ -1173,7 +1178,7 @@ fn Worker.on_up(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch)
 }
 
 /// 0 if the connection is there, or why it is not.
-priv fn connected(raw: i32) -> i32 needs { std.sys.Net } {
+fn connected(raw: i32) -> i32 needs { std.sys.Net } {
     let f: std.os.Fd = std.os.from_raw(raw)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.connect_finish(f)) {

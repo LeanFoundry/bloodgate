@@ -49,7 +49,7 @@ fn Setup.share_health(setup: Setup, now: u64) needs { sys.Linux } fails { std.os
     for group in setup.config.groups {
         for member in group.members {
             let .Some(health) = health_of(group.name, member.address.written()) else { fail std.os.Errno { code: std.os.ENOMEM } }
-            health.expect_checks(false, now)
+            health.expect_checks(group.check.is_some(), now)
         }
     }
 }

@@ -170,7 +170,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
             if setup.no_files() is .Some(line) { announce(line) }
             for line in no_logins(setup.config, folder) { announce(line) }
         }
-        match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other)) {
+        match (try serve(move setup, ears(k.doors, place), std.mem.take(mut k.logs), other, place, k.workers)) {
             .Ok(_) => { code = 0 }
             .Err(e) => { announce("a worker cannot go on: ${e.kind.message()}") }
         }

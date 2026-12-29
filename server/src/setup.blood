@@ -21,6 +21,8 @@ struct Setup {
     sides: Vec<i32> = []
     /// The same for applications with gRPC, which have to agree on HTTP/2.
     sides_of_calls: Vec<i32> = []
+    /// For each group the side that checks its members, or -1, and the name that they are asked by.
+    sides_of_checks: Vec<(i32, str)> = []
     /// For each site the side that visitors with TLS get, or -1.
     doors: Vec<i32> = []
     /// For each site a number that all sites with the same rules for them share.

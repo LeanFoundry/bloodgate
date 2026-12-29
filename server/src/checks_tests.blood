@@ -1,0 +1,123 @@
+/// Applications that the test plays are well or not, and the server finds out.
+namespace bloodgate
+
+/// Plays an application at a local socket. What it says about its health is in a file, and it writes down how it was asked.
+priv fn play_health(place: str, name: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let door = std.sys.Unix.listen_with_mode("$place/$name", 64, 0o666) catch { std.sys.IoError { path } => {
+        announce("no door at $path")
+        return
+    } }
+    while true {
+        let connection = std.sys.Unix.accept(door) catch { std.sys.IoError { .. } => { break } }
+        let asked = std.bytes.Bytes.new()
+        while !std.text.from_utf8_lossy(asked.view_of().to_vec()).contains("\r\n\r\n") {
+            if (std.sys.Net.recv_upto(connection, mut asked, 65536) ?? 0) == 0 { break }
+        }
+        let request = std.text.from_utf8_lossy(asked.into_vec())
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n$name"
+        if request.starts_with("GET /health ") {
+            std.sys.write_text("$place/asked", request) ?? ()
+            let status = std.text.from_utf8_lossy(std.sys.Fs.read("$place/$name.health") ?? [])
+            answer = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 $status X\r\nContent-Length: 0\r\n\r\n"
+            if status == "none" { answer = "" }
+            if status == "odd" { answer = "SSH-2.0-x\r\n\r\n" }
+        }
+        std.sys.Net.send(connection, std.bytes.of_str(answer)) ?? ()
+        std.sys.Net.close_quiet(move connection)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Waits until the server has said this.
+fn until_said(path: str, what: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []).contains(what) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+/// Who answers so many requests.
+priv fn who(door: str, count: u64) -> str needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let all: Vec<str> = []
+    for _ in 0..count {
+        let answer = talk(door, "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n")
+        let name = answer[answer.len() - 1..answer.len()].clone()
+        if !all.contains(name) { all.push(name) }
+    }
+    all.sort()
+    std.text.join(all, "")
+}
+
+test "checks say who gets requests" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-checks"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, said) = ("$place/door", "$place/said")
+        std.sys.write_text(said, "")?
+        std.sys.write_text("$place/a.health", "503")?
+        std.sys.write_text("$place/b.health", "204")?
+        let config = "workers 2\ngroup shop {\n unix:$place/a\n unix:$place/b\n check /health every 60ms within 2s host shop.test fails 2 passes 3\n}\nhttp://a.test {\n listen unix:$door\n app shop\n}\n"
+        std.sys.write_text("$place/a.conf", config)?
+        let first = sys.Linux.fork()?
+        if first == 0 {
+            play_health(place, "a")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(first, sys.KILL) ?? 0 }
+        let second = sys.Linux.fork()?
+        if second == 0 {
+            play_health(place, "b")
+            let _ = sys.Linux.leave(1)
+        }
+        defer { let _ = sys.Linux.kill(second, sys.KILL) ?? 0 }
+        for name in ["a", "b"] { for _ in 0..500 { if std.sys.Fs.exists("$place/$name") ?? false { break } else { rest_a_little() } } }
+        let keeper = sys.Linux.fork()?
+        if keeper == 0 {
+            let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str(said), sys.TO_ADD)?, 2)?
+            let _ = sys.Linux.leave(keep("$place/a.conf").to_i32())
+        }
+        defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
+
+        // Nobody knows it yet, so a single check is enough.
+        expect(until_said(said, "unix:$place/a in the group shop gets no requests until its checks pass: GET /health was answered with 503\n"), "it is left out: ${std.text.from_utf8_lossy(std.sys.Fs.read(said)?)}")?
+        let one = who(door, 6)
+        expect(one == "b", "only the other one answers: $one")?
+        let asked = std.text.from_utf8_lossy(std.sys.Fs.read("$place/asked")?)
+        expect(asked == "GET /health HTTP/1.1\r\nhost: shop.test\r\nuser-agent: bloodgate-check\r\naccept: */*\r\nconnection: close\r\n\r\n", "the question: $asked")?
+
+        std.sys.write_text("$place/a.health", "200")?
+        expect(until_said(said, "unix:$place/a in the group shop is back after "), "it is back")?
+        let both = who(door, 12)
+        expect(both == "ab", "both answer: $both")?
+
+        // Nobody is well now. An answer of theirs is still better than none.
+        std.sys.write_text("$place/a.health", "none")?
+        expect(until_said(said, "it closed the connection without an answer to GET /health"), "no answer")?
+        std.sys.write_text("$place/b.health", "odd")?
+        expect(until_said(said, "unix:$place/b in the group shop gets no requests until its checks pass: what it answers to GET /health is not HTTP. Nobody else in the group is well, so it is still asked"), "nobody is left")?
+        let any = who(door, 6)
+        expect(any != "" && !any.contains("\n"), "one of them answers: $any")?
+
+        // The next configuration knows how they are, and a socket without anybody is no reason to say it again.
+        std.sys.write_text("$place/a.conf", config.replace("check /health every 60ms within 2s host shop.test fails 2 passes 3", "check every 60ms passes 1"))?
+        let _ = sys.Linux.kill(keeper, sys.HUP)?
+        expect(until_said(said, "unix:$place/b in the group shop is back after "), "a connection is enough: ${std.text.from_utf8_lossy(std.sys.Fs.read(said)?)}")?
+    }
+}
+
+test "an answer about health in gRPC is read" {
+    let check = config.Check { grpc: .Some("shop.Cart"), statuses: [(12, 12)] }
+    let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n"
+    let read: fn(config.Check, str, str) -> str = { check, answer, trailers => trouble_in(check, "shop.Cart", std.bytes.of_str(answer), std.bytes.of_str(trailers)) ?? "well" }
+    assert read(check, "${head}7\r\n\0\0\0\0\u{2}\u{8}\u{1}\r\n0\r\n\r\n", "grpc-status: 0\r\n") == "well"
+    assert read(check, "${head}7\r\n\0\0\0\0\u{2}\u{8}\u{2}\r\n0\r\n\r\n", "grpc-status: 0\r\n") == "it says about \"shop.Cart\" that it is not ready"
+    assert read(check, "${head}5\r\n\0\0\0\0\0\r\n0\r\n\r\n", "grpc-status: 0\r\n") == "it says about \"shop.Cart\" that it is not ready"
+    let alone: fn(str) -> str = { more => "HTTP/1.1 200 OK\r\n${more}content-length: 0\r\n\r\n" }
+    assert read(check, alone("grpc-status: 5\r\n"), "") == "it does not know a service \"shop.Cart\""
+    assert read(check, alone("grpc-status: 12\r\n"), "") == "well"
+    assert read(check, alone("grpc-status: 14\r\n"), "") == "the question about its health was answered with the status 14 of gRPC"
+    assert read(check, alone(""), "") == "it gave up the question about its health"
+}
