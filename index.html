@@ -49,7 +49,7 @@
 <section id="memory">
   <h2 class="ts-title">Memory</h2>
   <div class="grid three"><article><h3>At rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:5.0%"></i><b>4.4 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:30.9%"></i><b>27.2 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:7.1%"></i><b>6.3 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>88.0 MB</b></dd></div></dl></article><article><h3>Streaming</h3><p>256 streams at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:3.6%"></i><b>5.9 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:23.3%"></i><b>38.3 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:6.6%"></i><b>10.9 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>164.3 MB</b></dd></div></dl></article><article><h3>Mixed</h3><p>512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:18.4%"></i><b>7.2 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>39.1 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:41.2%"></i><b>16.1 MB</b></dd></div></dl></article></div>
-  <p class="note">lighttpd can need less. After a load of 32 connections, a Kubernetes pod with lighttpd held 12.7 MB and one with bloodgate 16.1 MB.</p>
+  <p class="note">lighttpd can need less. After a load of 32 connections, a Kubernetes pod with lighttpd held 12.7 MB and one with bloodgate 0.1.0 16.1 MB.</p>
 </section>
 
 <section id="method">
@@ -106,8 +106,8 @@ site.conf:6:13: a comma is missing between these addresses
   <div><h2 class="ts-title">Install</h2>
   <p>You need glibc 2.36 or newer, as in Debian 12 or Ubuntu 24.04, and an x86-64 processor from Intel Haswell or AMD Zen on. Get the archive and <code>SHA256SUMS</code> from the <a href="https://github.com/LeanFoundry/bloodgate/releases/latest">latest release</a>.</p></div>
   <pre tabindex="0" aria-label="Commands to install"><code>sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.1.0_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.1.0_linux_amd64/bloodgate /usr/local/bin/</code></pre>
+tar -xzf bloodgate_v0.1.1_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.1.1_linux_amd64/bloodgate /usr/local/bin/</code></pre>
   <div><h3>Check and start</h3><p>With the configuration above saved as <code>site.conf</code>. Port 80 needs root.</p></div>
   <pre tabindex="0" aria-label="Commands to start"><code>bloodgate check site.conf
 bloodgate site.conf</code></pre>
