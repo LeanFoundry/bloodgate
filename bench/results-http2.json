@@ -6,58 +6,58 @@
   {
    "load": "style sheet",
    "server": "bloodgate",
-   "rate": 120115,
+   "rate": 120185,
    "spread": 9,
-   "memory_mb": 11.1
+   "memory_mb": 10.8
   },
   {
    "load": "style sheet",
    "server": "nginx",
-   "rate": 95814,
-   "spread": 14,
-   "memory_mb": 15.7
+   "rate": 96994,
+   "spread": 15,
+   "memory_mb": 15.8
   },
   {
    "load": "API",
    "server": "bloodgate",
-   "rate": 26268,
-   "spread": 5,
-   "memory_mb": 9.7
-  },
-  {
-   "load": "API",
-   "server": "nginx",
-   "rate": 25114,
+   "rate": 33980,
    "spread": 4,
-   "memory_mb": 21.6
+   "memory_mb": 8.6
+  },
+  {
+   "load": "API",
+   "server": "nginx",
+   "rate": 25172,
+   "spread": 2,
+   "memory_mb": 21.7
   },
   {
    "load": "API",
    "server": "Traefik",
-   "rate": 8296,
-   "spread": 6,
-   "memory_mb": 199.2
+   "rate": 8330,
+   "spread": 3,
+   "memory_mb": 204.0
   },
   {
    "load": "gRPC call",
    "server": "bloodgate",
-   "rate": 72665,
-   "spread": 7,
-   "memory_mb": 9.1
+   "rate": 75385,
+   "spread": 6,
+   "memory_mb": 9.9
   },
   {
    "load": "gRPC call",
    "server": "nginx",
-   "rate": 26380,
-   "spread": 9,
-   "memory_mb": 63.8
+   "rate": 27089,
+   "spread": 5,
+   "memory_mb": 60.1
   },
   {
    "load": "gRPC call",
    "server": "Traefik",
-   "rate": 9720,
-   "spread": 6,
-   "memory_mb": 253.8
+   "rate": 10068,
+   "spread": 7,
+   "memory_mb": 258.1
   }
  ]
 }
