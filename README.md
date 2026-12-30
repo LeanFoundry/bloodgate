@@ -2,7 +2,7 @@
 
 A small, fast web server and reverse proxy for Linux, written in
 [Blood](https://blood-lang.org). It serves files, passes requests on to
-applications, and is one 4.9 MB program.
+applications, and is one 5.8 MB program.
 
 **Inspired by [jetgate](https://github.com/blackshrub/jetgate).** bloodgate
 speaks jetgate's configuration language, and much of its code is translated from
@@ -19,15 +19,15 @@ jetgate's Rust. It is an independent project with fewer functions; see
 Static files, and an API behind the proxy. Every server ran with one worker on
 one core, with the same routes, headers, limits and access log.
 
-| | bloodgate 0.2.0 | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
+| | bloodgate 0.3.0 | nginx 1.28.3 | lighttpd 1.4.85 | Traefik 3.7.17 |
 | --- | ---: | ---: | ---: | ---: |
-| API, streams and files mixed | 10,502/s | 9,700/s | 7,294/s | |
-| Style sheet, 53 KB, gzip file ready | 62,373/s | 38,601/s | 66,743/s | |
-| API answer, 1 KB of JSON | 19,144/s | 17,794/s | 10,130/s | 6,569/s |
-| Streamed answer, 256 at a time | 2,165/s | 2,185/s | 2,198/s | 1,983/s |
-| Memory at rest | 4.5 MB | 10.9 MB | 5.7 MB | 87.2 MB |
+| API, streams and files mixed | 10,493/s | 9,741/s | 7,391/s | |
+| Style sheet, 53 KB, gzip file ready | 66,394/s | 38,689/s | 64,976/s | |
+| API answer, 1 KB of JSON | 19,041/s | 17,208/s | 10,405/s | 6,387/s |
+| Streamed answer, 256 at a time | 2,102/s | 2,162/s | 2,207/s | 1,991/s |
+| Memory at rest | 5.4 MB | 11.2 MB | 5.6 MB | 88.1 MB |
 
-AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-29, the median of 5 rounds of
+AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-30, the median of 5 rounds of
 2 seconds, no failed requests. Traefik serves no files. The
 [website](https://leanfoundry.github.io/bloodgate/#benchmarks) has all loads,
 and [bench](bench/README.md) has the scripts.
