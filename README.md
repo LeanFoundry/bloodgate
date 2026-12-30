@@ -36,13 +36,13 @@ and [bench](bench/README.md) has the scripts.
 
 You need Linux on x86-64 (Intel Haswell, AMD Zen or newer) with glibc 2.36 or
 newer: Debian 12, Ubuntu 24.04 and later. Download
-`bloodgate_v0.2.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
+`bloodgate_v0.4.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
 [latest release](https://github.com/LeanFoundry/bloodgate/releases/latest), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.2.0_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.2.0_linux_amd64/bloodgate /usr/local/bin/
+tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.4.0_linux_amd64/bloodgate /usr/local/bin/
 ```
 
 ## Use
