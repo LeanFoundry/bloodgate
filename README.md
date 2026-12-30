@@ -86,8 +86,8 @@ bloodgate help pause                                   # explains one command
   session resumption, X25519MLKEM768.
 - Access: address lists, htpasswd logins, signed links, questions to a login
   service, limits for requests and connections.
-- Groups of applications: health checks, limits per application, queues, sticky sessions, and `bloodgate apps`,
-  `pause` and `resume` to take one out while visitors go on with the others.
+- Groups of applications: the one with the fewest active requests is next, health checks, limits per application, queues,
+  sticky sessions, and `bloodgate apps`, `pause` and `resume` to take one out while visitors go on with the others.
 - Operation: own access log formats, reload without dropping running requests
   or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
   TLS and certificates, and what is active in all, in each worker and on each application.
