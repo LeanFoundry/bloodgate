@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bloodgate: a small, fast web server inspired by jetgate</title>
-<meta name="description" content="A web server and reverse proxy for Linux, written in Blood and inspired by jetgate. Benchmarks against nginx, lighttpd and Traefik.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23b0122b'/%3E%3Cpath d='M8 26V15a8 8 0 0 1 16 0v11h-5V15a3 3 0 0 0-6 0v11z' fill='%23fff'/%3E%3C/svg%3E">
+<title>bloodgate: a small, fast gateway for Kubernetes and Linux servers</title>
+<meta name="description" content="A Kubernetes gateway for the Gateway API and Ingress, and a web server and reverse proxy for a single Linux server. One 5.8 MB program, written in Blood and inspired by jetgate.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%238c1028'/%3E%3Cpath d='M8 26V15a8 8 0 0 1 16 0v11h-5V15a3 3 0 0 0-6 0v11z' fill='%23fff'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="font.css">
 <link rel="stylesheet" href="site.css">
 <script>if(matchMedia('(min-width:1100px)').matches)document.documentElement.classList.add('nav-open')</script>
@@ -17,60 +17,190 @@
   <a class="home ts-title" rel="home" href="./">bloodgate</a>
   <nav aria-label="Links"><a href="https://github.com/LeanFoundry/bloodgate">GitHub</a><a href="https://leanfoundry.github.io/">Lean Foundry</a></nav>
 </header>
-<nav id="side" aria-label="Contents"><a href="#benchmarks">Benchmarks</a><a href="#http2">HTTP/2 and gRPC</a><a href="#memory">Memory</a><a href="#method">How it was measured</a><a href="#configuration">Configuration</a><a href="#mistakes">Mistakes explained</a><a href="#install">Install</a><a href="#functions">What it does</a><a href="#missing">What is missing</a><a href="#jetgate">Inspired by jetgate</a></nav>
+<nav id="side" aria-label="Contents"><a href="#kubernetes">Kubernetes gateway</a><a href="#ingress">Coming from Ingress</a><a href="#deploy">Set it up in a cluster</a><a href="#website">Website and API</a><a href="#install">Install on Linux</a><a href="#mistakes">Mistakes explained</a><a href="#benchmarks">Benchmarks</a><a href="#method">How it was measured</a><a href="#functions">What it does</a><a href="#missing">What is missing</a><a href="#jetgate">Inspired by jetgate</a></nav>
 <main id="main">
 <section class="open">
   <div class="offer">
-    <h1 class="ts-title">A small, fast web server and reverse proxy</h1>
-    <p>One 5.8 MB program for Linux, written in <a href="https://blood-lang.org">Blood</a> and inspired by <a href="https://github.com/blackshrub/jetgate">jetgate</a>.</p>
-    <a class="button" href="https://github.com/LeanFoundry/bloodgate/releases/latest">Download bloodgate</a>
+    <div>
+      <h1 class="ts-title">A small, fast gateway for your cluster or your server</h1>
+      <p>One 5.8 MB program: a gateway for Kubernetes, or a web server for a single Linux machine.</p>
+      <div class="act"><a class="button" href="#deploy">Set it up in Kubernetes</a><a class="button quiet" href="#install">Install on Linux</a></div>
+    </div>
+    <div class="art"><svg class="" viewBox="0 0 720 520" role="img" aria-label="Visitors reach bloodgate at the edge of the cluster. It sends /api to the service api, and all other paths to the service frontend.">
+<defs><linearGradient id="in"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient><mask id="far" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="520"><rect width="80" height="520" fill="url(#in)"/><rect x="80" width="120" height="520" fill="#fff"/></mask></defs>
+<rect class="wall" x="150" width="570" height="520" rx="32"/><text x="264" y="58">Your cluster</text>
+<g mask="url(#far)"><path class="vessel" stroke-width="7" d="M0 190C70 190 50 290 150 290H190"/><path class="cells" d="M0 190C70 190 50 290 150 290H190"/><path class="vessel" stroke-width="7" d="M0 290C70 290 50 290 150 290H190"/><path class="cells" d="M0 290C70 290 50 290 150 290H190"/><path class="vessel" stroke-width="7" d="M0 390C70 390 50 290 150 290H190"/><path class="cells" d="M0 390C70 390 50 290 150 290H190"/></g>
+<path class="vessel" stroke-width="12" d="M190 290H226C312 290 268 190 356 190H496"/><path class="cells" d="M190 290H226C312 290 268 190 356 190H496"/><path class="vessel" stroke-width="12" d="M190 290H226C312 290 268 390 356 390H496"/><path class="cells" d="M190 290H226C312 290 268 390 356 390H496"/><text x="346" y="166">/api</text><rect class="box" x="496" y="146" width="194" height="88" rx="18"/><text class="app" x="520" y="199">api</text><text x="346" y="366">other paths</text><rect class="box" x="496" y="346" width="194" height="88" rx="18"/><text class="app" x="520" y="399">frontend</text>
+<path class="gate" d="M74 520V218a76 76 0 0 1 152 0V520h-42V218a34 34 0 0 0-68 0V520z"/></svg></div>
+  </div>
+</section>
+<div class="versus">
+  <div><h2>Next to Traefik</h2><p>Measured outside Kubernetes. Memory is without the container that watches the cluster. <a href="#method">How it was measured</a></p></div>
+  <article><h3>API answers per second</h3><p>HTTP/1.1, 1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>24,093</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:26.6%"></i><b>6,401</b></dd></div></dl></article><article><h3>API answers per second</h3><p>HTTP/2, encrypted</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>33,980</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:24.5%"></i><b>8,330</b></dd></div></dl></article><article><h3>Memory</h3><p>during the HTTP/1.1 test</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:5.1%"></i><b>5.7 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>111.3 MB</b></dd></div></dl></article>
+</div>
+<p class="warn"><b>Not for production yet.</b> bloodgate is new, and <a href="https://blood-lang.org">Blood</a>, the language it is written in, is an early pre-alpha whose authors advise against production use.</p>
+
+<section id="kubernetes">
+  <h2 class="ts-title">The gateway of a Kubernetes cluster</h2>
+  <p class="lead">bloodgate watches Gateways, HTTPRoutes and Ingresses, and takes over each change while it runs.</p>
+  <h3 class="example">Example: a shop with a frontend and two versions of its API</h3>
+  <div class="split even">
+    <div><h4>The Gateway: port and certificate</h4><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Gateway of the example"><code>---
+<b>apiVersion</b>: gateway.networking.k8s.io/v1
+<b>kind</b>: Gateway
+<b>metadata</b>: {<b>name</b>: shop, <b>namespace</b>: shop}
+<b>spec</b>:
+  <b>gatewayClassName</b>: bloodgate
+  <b>listeners</b>:
+    - <b>name</b>: https
+      <b>hostname</b>: shop.example.com
+      <b>port</b>: 443
+      <b>protocol</b>: HTTPS
+      <b>tls</b>: {<b>certificateRefs</b>: [{<b>name</b>: shop-tls}]}</code></pre></div>
+    <dl class="notes">
+      <div><dt><code>port: 443</code></dt><dd>bloodgate creates a <code>LoadBalancer</code> service with this port.</dd></div>
+      <div><dt><code>certificateRefs</code></dt><dd>The certificate is in the Secret <code>shop-tls</code>.</dd></div>
+    </dl></div>
+    <div><h4>The HTTPRoute: which service answers</h4><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="HTTPRoute of the example"><code>---
+<b>apiVersion</b>: gateway.networking.k8s.io/v1
+<b>kind</b>: HTTPRoute
+<b>metadata</b>: {<b>name</b>: shop, <b>namespace</b>: shop}
+<b>spec</b>:
+  <b>parentRefs</b>: [{<b>name</b>: shop}]
+  <b>hostnames</b>: [shop.example.com]
+  <b>rules</b>:
+    - <b>matches</b>: [{<b>path</b>: {<b>value</b>: /api}}]
+      <b>backendRefs</b>:
+        - {<b>name</b>: api-v1, <b>port</b>: 80, <b>weight</b>: 90}
+        - {<b>name</b>: api-v2, <b>port</b>: 80, <b>weight</b>: 10}
+    - <b>backendRefs</b>: [{<b>name</b>: frontend, <b>port</b>: 80}]</code></pre></div>
+    <dl class="notes">
+      <div><dt><code>value: /api</code></dt><dd>These requests go to the API, all others to <code>frontend</code>.</dd></div>
+      <div><dt><code>weight: 90</code> and <code>10</code></dt><dd>A canary release: one in ten API requests goes to <code>api-v2</code>.</dd></div>
+    </dl></div>
   </div>
   <div class="proof">
-    <figure>
-      <figcaption><b>Requests per second.</b> A 53 KB style sheet, not compressed, on one processor core</figcaption>
-      <ol class="race"><li class="us" style="--w:1.000"><span>bloodgate</span><b>63,200</b></li><li class="" style="--w:0.540"><span>nginx</span><b>34,131</b></li><li class="" style="--w:0.687"><span>lighttpd</span><b>43,391</b></li></ol>
-    </figure>
-    <figure>
-      <figcaption><b>Memory.</b> API answers, streams and files mixed, 512 connections</figcaption>
-      <ol class="race small"><li class="us" style="--w:0.440"><span>bloodgate</span><b>8.0 MB</b></li><li class="" style="--w:1.000"><span>nginx</span><b>18.2 MB</b></li><li class="" style="--w:0.791"><span>lighttpd</span><b>14.4 MB</b></li></ol>
-    </figure>
+    <div class="tests" role="img" aria-label="54 tests passed: 40 core and 14 for optional features"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i><i class="more"></i></div>
+    <div><h3>No failed conformance test</h3><p>Gateway API 1.7.1, profile GATEWAY-HTTP, run on 2026-12-29 with the official <a href="https://gateway-api.sigs.k8s.io/docs/concepts/conformance/">conformance suite</a></p>
+    <ul class="key"><li><i></i>40 core tests</li><li><i class="more"></i>14 for the optional features it has</li></ul></div>
+  </div>
+  <div class="two">
+    <div><h3>Works today</h3><ul class="ticks"><li>Choose by host, path, header, query parameter and method</li><li>Divide requests by weight</li><li>Redirects, also from HTTP to HTTPS with a Gateway</li><li>Set, add and remove request headers</li><li>WebSocket</li><li>Services in other namespaces, with a ReferenceGrant</li></ul></div>
+    <div><h3>Not there yet</h3><ul class="ticks no"><li>HTTPS or gRPC from the gateway to applications</li><li>Rewrites of paths and hosts</li><li>Timeouts, mirrors and CORS in a route</li><li>Changes to response headers</li><li>GRPCRoute, TCPRoute and TLSRoute</li><li>Services of the type ExternalName</li></ul><p class="note">An HTTPRoute that asks for an optional part bloodgate does not have, such as a rewrite, is not accepted. Its status says why.</p></div>
+  </div>
+  <div id="ingress">
+    <h3 class="sub">Coming from Ingress</h3>
+    <div class="split even">
+      <p>A Gateway and an HTTPRoute replace it. The Gateway has the port and the certificate, the HTTPRoute has the hosts, paths and services. Weights, redirects and request headers are fields of the route, not annotations. The official <a href="https://gateway-api.sigs.k8s.io/guides/getting-started/migrating-from-ingress/">migration guide</a> shows how, and <a href="https://github.com/kubernetes-sigs/ingress2gateway">ingress2gateway</a> converts what you have.</p>
+      <p>Until then, bloodgate also serves Ingresses with <code>ingressClassName: bloodgate</code>. It ignores their annotations without a message, and does not send visitors from HTTP to HTTPS.</p>
+    </div>
   </div>
 </section>
 
-<p class="warn"><b>Not for production yet.</b> bloodgate is new, and Blood is an early pre-alpha whose authors advise against production use.</p>
+<section id="deploy" class="tint">
+  <h2 class="ts-title">Set it up in a cluster</h2>
+  <ol class="steps">
+    <li><div><h3>Build the image</h3><p>There is no public image yet. Use the name of your own registry in place of registry.example.com.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to build the image"><code>git clone --branch v0.4.0 https://github.com/LeanFoundry/bloodgate
+cd bloodgate
+release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.4.0
+curl -LO $release/bloodgate_v0.4.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
+mkdir -p build &amp;&amp; cp bloodgate_v0.4.0_linux_amd64/bloodgate build/
+docker build -f kubernetes/Dockerfile -t registry.example.com/bloodgate:0.4.0 .
+docker push registry.example.com/bloodgate:0.4.0</code></pre></div></li>
+    <li><div><h3>Add the Gateway API</h3><p>If your cluster has it already, skip this step: the command changes it for the whole cluster.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Command to add the Gateway API"><code>release=https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1
+kubectl apply --server-side -f $release/standard-install.yaml</code></pre></div></li>
+    <li><div><h3>Start bloodgate</h3><p>It runs without root, in the namespace <code>bloodgate</code>. For Ingresses, use <code>ingressClassName: bloodgate</code>.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to start bloodgate"><code>kubectl apply -f kubernetes/gateway-class.yaml
+sed &#x27;s#image: bloodgate#image: registry.example.com/bloodgate:0.4.0#&#x27; \
+    kubernetes/bloodgate.yaml | kubectl apply -f -</code></pre></div></li>
+    <li><div><h3>Add your routes</h3><p>With both parts of the example above saved in <code>shop.yaml</code>. The namespace, the Secret and the three services have to exist.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to add the routes"><code>kubectl apply -f shop.yaml
+kubectl get gateway,httproute --namespace shop</code></pre></div></li>
+  </ol>
+</section>
+
+<section id="website">
+  <div class="split even intro">
+    <div><h2 class="ts-title">A website and its API on one server</h2>
+    <p class="lead">Nine lines serve the files of a frontend and pass <code>/api/</code> on to an application.</p></div>
+    <div class="art"><svg class="light" viewBox="0 0 720 400" role="img" aria-label="Visitors reach bloodgate on one Linux server. It passes /api/ to an application on port 3000 and answers other paths with files.">
+<defs><linearGradient id="inlight"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient><mask id="farlight" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="400"><rect width="80" height="400" fill="url(#inlight)"/><rect x="80" width="120" height="400" fill="#fff"/></mask></defs>
+<rect class="wall" x="150" width="570" height="400" rx="32"/><text x="264" y="58">One Linux server</text>
+<g mask="url(#farlight)"><path class="vessel" stroke-width="7" d="M0 130C70 130 50 230 150 230H190"/><path class="cells" d="M0 130C70 130 50 230 150 230H190"/><path class="vessel" stroke-width="7" d="M0 230C70 230 50 230 150 230H190"/><path class="cells" d="M0 230C70 230 50 230 150 230H190"/><path class="vessel" stroke-width="7" d="M0 330C70 330 50 230 150 230H190"/><path class="cells" d="M0 330C70 330 50 230 150 230H190"/></g>
+<path class="vessel" stroke-width="12" d="M190 230H226C312 230 268 155 356 155H496"/><path class="cells" d="M190 230H226C312 230 268 155 356 155H496"/><path class="vessel" stroke-width="12" d="M190 230H226C312 230 268 305 356 305H496"/><path class="cells" d="M190 230H226C312 230 268 305 356 305H496"/><text x="346" y="131">/api/*</text><rect class="box" x="496" y="111" width="194" height="88" rx="18"/><text class="app" x="520" y="164">app :3000</text><text x="346" y="281">other paths</text><rect class="box" x="496" y="261" width="194" height="88" rx="18"/><text class="app" x="520" y="314">files</text>
+<path class="gate" d="M74 400V158a76 76 0 0 1 152 0V400h-42V158a34 34 0 0 0-68 0V400z"/></svg></div>
+  </div>
+  <div class="split even">
+    <div><h3>site.conf</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Configuration"><code>http://example.com {
+<b>    files</b> /var/www/app
+<b>    ready-made</b> on
+<b>    compress</b> gzip brotli
+
+    /api/* {
+<b>        app</b> 127.0.0.1:3000
+    }
+}</code></pre></div><p class="note">With <code>ready-made</code>, it sends <code>style.css.gz</code> or <code>style.css.br</code> if your build made one.</p></div>
+    <div><h3>Ask what answers an address</h3><div class="code"><pre tabindex="0" aria-label="Answer of bloodgate explain"><code>$ bloodgate explain http://example.com/api/users site.conf
+
+example.com/api/users on port 80
+
+  site      http://example.com  (site.conf:1)
+  block     /api/*  (site.conf:6)
+  answer    app 127.0.0.1:3000</code></pre></div></div>
+  </div>
+  <div id="install" class="split">
+    <div><h3>Install</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to install"><code>release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.4.0
+curl -LO $release/bloodgate_v0.4.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.4.0_linux_amd64/bloodgate /usr/local/bin/</code></pre></div><p class="note">Needs glibc 2.36 or newer, as in Debian 12 or Ubuntu 24.04, and an x86-64 processor from Intel Haswell or AMD Zen on. Or <a href="https://github.com/LeanFoundry/bloodgate#build">build it yourself</a>.</p></div>
+    <div><h3>Check and start</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to start"><code>bloodgate check site.conf
+bloodgate site.conf</code></pre></div><p class="note">Port 80 needs root.</p></div>
+  </div>
+</section>
+
+<section id="mistakes" class="night">
+  <h2 class="ts-title">It says what to write instead</h2>
+  <p class="lead"><code>bloodgate check site.conf</code> finds every mistake at once. A running server keeps its old configuration until the new one is right.</p>
+  <div class="split even"><div class="code"><pre tabindex="0" aria-label="Message of bloodgate check"><code><b>site.conf:3:5: there is no line "compres"</b>
+  3 |     compres gzip brotli
+    |     <b>^^^^^^^</b>
+  Write this instead:
+    |     compress gzip brotli</code></pre></div><div class="code"><pre tabindex="0" aria-label="Message of bloodgate check"><code><b>site.conf:6:13: a comma is missing between these addresses</b>
+  6 |         app 127.0.0.1:3000 10.0.0.6:3000
+    |             <b>^^^^^^^^^^^^^^</b>
+  Write this instead:
+    |         app 127.0.0.1:3000, 10.0.0.6:3000</code></pre></div></div>
+</section>
 
 <section id="benchmarks">
-  <h2 class="ts-title">Static files, an API and streams</h2>
+  <h2 class="ts-title">Benchmarks</h2>
   <fieldset class="pick"><legend>Show</legend>
     <input type="radio" name="m" id="m1" checked><label for="m1">Requests per second</label>
     <input type="radio" name="m" id="m2"><label for="m2">Slowest 1%</label>
     <input type="radio" name="m" id="m3"><label for="m3">Processor time</label>
-    <div class="view v1"><p class="unit">More is better. The uncompressed style sheet is at the top of this page.</p><div class="grid"><article><h3>Page, gzip file ready</h3><p>sent as 320 bytes</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>68,369</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:32.9%"></i><b>22,523</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:73.8%"></i><b>50,445</b></dd></div></dl></article><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:93.8%"></i><b>55,884</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:62.8%"></i><b>37,388</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>59,574</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>24,093</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:70.7%"></i><b>17,029</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:43.0%"></i><b>10,358</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:26.6%"></i><b>6,401</b></dd></div></dl></article><article><h3>JSON compressed on the way</h3><p>8 KB from the application</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>14,459</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:71.5%"></i><b>10,337</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:35.3%"></i><b>5,098</b></dd></div></dl></article><article><h3>Streamed answer</h3><p>20 events, 5 ms apart, 256 at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:96.2%"></i><b>2,123</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>2,206</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:99.1%"></i><b>2,187</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:90.3%"></i><b>1,993</b></dd></div></dl></article><article><h3>Mixed</h3><p>70% API, 20% streams, 10% files, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>10,853</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:89.4%"></i><b>9,701</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:69.5%"></i><b>7,547</b></dd></div></dl></article><article><h3>API over HTTPS to the application</h3><p>1 KB, certificate checked</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>26,988</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:59.9%"></i><b>16,170</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:20.2%"></i><b>5,452</b></dd></div></dl></article></div></div>
+    <input type="radio" name="m" id="m4"><label for="m4">HTTP/2 and gRPC</label>
+    <input type="radio" name="m" id="m5"><label for="m5">Memory</label>
+    <div class="view v1"><p class="unit">More is better.</p><div class="grid"><article><h3>Page, gzip file ready</h3><p>sent as 320 bytes</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>68,369</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:32.9%"></i><b>22,523</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:73.8%"></i><b>50,445</b></dd></div></dl></article><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:93.8%"></i><b>55,884</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:62.8%"></i><b>37,388</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>59,574</b></dd></div></dl></article><article><h3>Style sheet, not compressed</h3><p>53 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>63,200</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:54.0%"></i><b>34,131</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:68.7%"></i><b>43,391</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>24,093</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:70.7%"></i><b>17,029</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:43.0%"></i><b>10,358</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:26.6%"></i><b>6,401</b></dd></div></dl></article><article><h3>JSON compressed on the way</h3><p>8 KB from the application</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>14,459</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:71.5%"></i><b>10,337</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:35.3%"></i><b>5,098</b></dd></div></dl></article><article><h3>Streamed answer</h3><p>20 events, 5 ms apart, 256 at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:96.2%"></i><b>2,123</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>2,206</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:99.1%"></i><b>2,187</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:90.3%"></i><b>1,993</b></dd></div></dl></article><article><h3>Mixed</h3><p>70% API, 20% streams, 10% files, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>10,853</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:89.4%"></i><b>9,701</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:69.5%"></i><b>7,547</b></dd></div></dl></article><article><h3>API over HTTPS to the application</h3><p>1 KB, certificate checked</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>26,988</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:59.9%"></i><b>16,170</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:20.2%"></i><b>5,452</b></dd></div></dl></article></div></div>
     <div class="view v2"><p class="unit">99% of the answers came within this time. Less is better.</p><div class="grid"><article><h3>Page, gzip file ready</h3><p>sent as 320 bytes</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:57.5%"></i><b>2.1 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>3.6 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:89.0%"></i><b>3.2 ms</b></dd></div></dl></article><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:92.6%"></i><b>2.5 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:87.0%"></i><b>2.4 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>2.7 ms</b></dd></div></dl></article><article><h3>Style sheet, not compressed</h3><p>53 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:64.9%"></i><b>2.4 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:67.9%"></i><b>2.5 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>3.6 ms</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:20.7%"></i><b>3.9 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:23.6%"></i><b>4.5 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:37.9%"></i><b>7.2 ms</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>18.9 ms</b></dd></div></dl></article><article><h3>JSON compressed on the way</h3><p>8 KB from the application</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:45.8%"></i><b>6.5 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:48.2%"></i><b>6.8 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>14.2 ms</b></dd></div></dl></article><article><h3>Streamed answer</h3><p>20 events, 5 ms apart, 256 at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:77.5%"></i><b>125 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:78.5%"></i><b>126 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:77.1%"></i><b>124 ms</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>161 ms</b></dd></div></dl></article><article><h3>Mixed</h3><p>70% API, 20% streams, 10% files, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:92.1%"></i><b>139 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:89.1%"></i><b>135 ms</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>151 ms</b></dd></div></dl></article><article><h3>API over HTTPS to the application</h3><p>1 KB, certificate checked</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:15.8%"></i><b>3.9 ms</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:20.0%"></i><b>5.0 ms</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>24.8 ms</b></dd></div></dl></article></div></div>
     <div class="view v3"><p class="unit">Processor time of the server for one request. Less is better.</p><div class="grid"><article><h3>Page, gzip file ready</h3><p>sent as 320 bytes</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:32.9%"></i><b>15 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>44 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:44.4%"></i><b>20 µs</b></dd></div></dl></article><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:66.8%"></i><b>18 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>27 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:61.6%"></i><b>16 µs</b></dd></div></dl></article><article><h3>Style sheet, not compressed</h3><p>53 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:53.2%"></i><b>16 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:100.0%"></i><b>29 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:77.8%"></i><b>23 µs</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:26.6%"></i><b>42 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:37.5%"></i><b>59 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:61.5%"></i><b>96 µs</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>156 µs</b></dd></div></dl></article><article><h3>JSON compressed on the way</h3><p>8 KB from the application</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:35.4%"></i><b>68 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:49.9%"></i><b>96 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>193 µs</b></dd></div></dl></article><article><h3>Streamed answer</h3><p>20 events, 5 ms apart, 256 at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:88.7%"></i><b>436 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:85.0%"></i><b>418 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:83.1%"></i><b>409 µs</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>492 µs</b></dd></div></dl></article><article><h3>Mixed</h3><p>70% API, 20% streams, 10% files, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:70.0%"></i><b>90 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:78.3%"></i><b>100 µs</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>128 µs</b></dd></div></dl></article><article><h3>API over HTTPS to the application</h3><p>1 KB, certificate checked</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:20.4%"></i><b>37 µs</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:33.8%"></i><b>61 µs</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>181 µs</b></dd></div></dl></article></div></div>
+    <div class="view v4"><p class="unit">Requests per second, encrypted. More is better.</p><div class="grid three"><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>120,185</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:80.7%"></i><b>96,994</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>33,980</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:74.1%"></i><b>25,172</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:24.5%"></i><b>8,330</b></dd></div></dl></article><article><h3>gRPC call</h3><p>with an answer of one message</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>75,385</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:35.9%"></i><b>27,089</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:13.4%"></i><b>10,068</b></dd></div></dl></article></div></div>
+    <div class="view v5"><p class="unit">Less is better. In a pod, lighttpd needs a little less until many visitors come at once.</p><div class="grid three"><article><h3>At rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:6.1%"></i><b>5.4 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:12.7%"></i><b>11.2 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:6.3%"></i><b>5.6 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>88.3 MB</b></dd></div></dl></article><article><h3>Streaming</h3><p>256 streams at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:3.9%"></i><b>6.7 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:9.7%"></i><b>16.6 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>10.1 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>171.7 MB</b></dd></div></dl></article><article><h3>API</h3><p>64 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:5.1%"></i><b>5.7 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:11.9%"></i><b>13.2 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>6.6 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>111.3 MB</b></dd></div></dl></article><article><h3>Pod at rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.1 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:85.4%"></i><b>3.5 MB</b></dd></div></dl></article><article><h3>Pod with few visitors</h3><p>mixed load, 32 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.7 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:91.5%"></i><b>4.3 MB</b></dd></div></dl></article><article><h3>Pod with many visitors</h3><p>mixed load, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:55.6%"></i><b>6.5 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>11.7 MB</b></dd></div></dl></article></div></div>
   </fieldset>
-  <p class="note">bloodgate and lighttpd send the ready gzip style sheet about equally fast. Streams are a tie, because the application’s pauses set their pace. Traefik serves no files, and lighttpd does not check the certificate of an application, so they are missing there.</p>
+  <p class="note">Streams are a tie, because the application’s pauses set their pace. Traefik serves no files, and lighttpd does not check the certificate of an application, so they are missing there.</p>
 </section>
 
-<section id="http2">
-  <h2 class="ts-title">HTTP/2 and gRPC, encrypted</h2>
-  <p class="unit">Requests per second. More is better.</p>
-  <div class="grid three"><article><h3>Style sheet, gzip file ready</h3><p>53 KB, sent as 8.2 KB</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>120,185</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:80.7%"></i><b>96,994</b></dd></div></dl></article><article><h3>API answer</h3><p>1 KB of JSON</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>33,980</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:74.1%"></i><b>25,172</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:24.5%"></i><b>8,330</b></dd></div></dl></article><article><h3>gRPC call</h3><p>with an answer of one message</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>75,385</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:35.9%"></i><b>27,089</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:13.4%"></i><b>10,068</b></dd></div></dl></article></div>
-</section>
-
-<section id="memory">
-  <h2 class="ts-title">Memory</h2>
-  <div class="grid three"><article><h3>At rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:6.1%"></i><b>5.4 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:12.7%"></i><b>11.2 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:6.3%"></i><b>5.6 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>88.3 MB</b></dd></div></dl></article><article><h3>Streaming</h3><p>256 streams at a time</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:3.9%"></i><b>6.7 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:9.7%"></i><b>16.6 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>10.1 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>171.7 MB</b></dd></div></dl></article><article><h3>API</h3><p>64 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:5.1%"></i><b>5.7 MB</b></dd></div><div class="bar"><dt>nginx</dt><dd><i style="width:11.9%"></i><b>13.2 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:5.9%"></i><b>6.6 MB</b></dd></div><div class="bar"><dt>Traefik</dt><dd><i style="width:100.0%"></i><b>111.3 MB</b></dd></div></dl></article></div>
-  <p class="note" id="pod">In a Kubernetes pod, lighttpd needs a little less memory until many visitors come at once.</p>
-  <div class="grid three"><article><h3>Pod at rest</h3><p>started, no visitors</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.1 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:85.4%"></i><b>3.5 MB</b></dd></div></dl></article><article><h3>Pod with few visitors</h3><p>mixed load, 32 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:100.0%"></i><b>4.7 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:91.5%"></i><b>4.3 MB</b></dd></div></dl></article><article><h3>Pod with many visitors</h3><p>mixed load, 512 connections</p><dl class="bars"><div class="bar us"><dt>bloodgate</dt><dd><i style="width:55.6%"></i><b>6.5 MB</b></dd></div><div class="bar"><dt>lighttpd</dt><dd><i style="width:100.0%"></i><b>11.7 MB</b></dd></div></dl></article></div>
-</section>
-
-<section id="method">
+<section id="method" class="tint">
   <h2 class="ts-title">How it was measured</h2>
+  <div class="art"><svg class="setup wide" viewBox="0 0 1400 210" role="img" aria-label="The load generator, wrk or h2load, sends requests to the server, which has one worker on a core of its own and passes API requests to two copies of the application. Load generator and applications run on other cores.">
+<path class="line" d="M300 105H560M850 105C980 105 960 48 1100 48M850 105C980 105 960 162 1100 162"/>
+<rect class="part " x="0" y="67" width="310" height="76" rx="12"/><text class="" x="24" y="102" font-weight="600">Load generator</text><text class="" x="24" y="126" font-size="17">wrk or h2load, on other cores</text><rect class="part us" x="540" y="67" width="320" height="76" rx="12"/><text class="us" x="564" y="102" font-weight="600">Server</text><text class="us" x="564" y="126" font-size="17">one worker, on a core of its own</text><rect class="part " x="1090" y="10" width="310" height="76" rx="12"/><text class="" x="1114" y="45" font-weight="600">Application</text><text class="" x="1114" y="69" font-size="17">on other cores</text><rect class="part " x="1090" y="124" width="310" height="76" rx="12"/><text class="" x="1114" y="159" font-weight="600">Application</text><text class="" x="1114" y="183" font-size="17">on other cores</text></svg>
+<svg class="setup tall" viewBox="0 0 350 360" role="img" aria-label="The load generator, wrk or h2load, sends requests to the server, which has one worker on a core of its own and passes API requests to two copies of the application. Load generator and applications run on other cores.">
+<path class="line" d="M175 70V180M175 180C175 270 80 230 80 300M175 180C175 270 270 230 270 300"/>
+<rect class="part " x="0" y="0" width="350" height="76" rx="12"/><text class="" x="24" y="35" font-weight="600">Load generator</text><text class="" x="24" y="59" font-size="17">wrk or h2load, on other cores</text><rect class="part us" x="0" y="142" width="350" height="76" rx="12"/><text class="us" x="24" y="177" font-weight="600">Server</text><text class="us" x="24" y="201" font-size="17">one worker, on a core of its own</text><rect class="part " x="0" y="284" width="165" height="76" rx="12"/><text class="" x="24" y="319" font-weight="600">Application</text><text class="" x="24" y="343" font-size="17">on other cores</text><rect class="part " x="185" y="284" width="165" height="76" rx="12"/><text class="" x="209" y="319" font-weight="600">Application</text><text class="" x="209" y="343" font-size="17">on other cores</text></svg></div>
   <dl class="facts">
     <div><dt>Versions</dt><dd>bloodgate 0.4.0, nginx 1.28.3, lighttpd 1.4.85 and Traefik 3.7.17</dd></div>
     <div><dt>Machine</dt><dd>AMD Ryzen 7 9700X, Linux 6.18 in WSL 2, 2026-12-30</dd></div>
-    <div><dt>Setup</dt><dd>One worker on one core. The load generator, wrk or h2load, and two copies of the application ran on other cores.</dd></div>
     <div><dt>The same for all</dt><dd>Routes, CORS and security headers, time limits, and a JSON line in the access log for each request, except with HTTP/2</dd></div>
     <div><dt>Balancing</dt><dd>Each server divided the API requests between the two applications in its default way: bloodgate prefers the less busy one, nginx takes turns. With <code>least_conn</code>, nginx gives 20,021 API answers per second.</dd></div>
     <div><dt>Connections</dt><dd>64, where the chart names no other number. With HTTP/2, 10 requests at a time on each.</dd></div>
@@ -81,57 +211,6 @@
   <p class="note">We ran these tests ourselves, on one machine. Your files and hardware will give other numbers. <a href="https://github.com/LeanFoundry/bloodgate/tree/main/bench">Run them yourself</a>.</p>
 </section>
 
-<section id="configuration" class="split">
-  <div><h2 class="ts-title">A site in nine lines</h2>
-  <p>This serves the files of a frontend and passes <code>/api/</code> on to an application. With <code>ready-made</code>, it sends <code>style.css.gz</code> or <code>style.css.br</code> if your build made one.</p></div>
-  <pre tabindex="0" aria-label="Configuration"><code>http://example.com {
-    files /var/www/app
-    ready-made on
-    compress gzip brotli
-
-    /api/* {
-        app 127.0.0.1:3000
-    }
-}</code></pre>
-  <div><h3>Ask what answers an address</h3><p><code>bloodgate explain http://example.com/api/users site.conf</code></p></div>
-  <pre tabindex="0" aria-label="Answer of bloodgate explain"><code>example.com/api/users on port 80
-
-  site      http://example.com  (site.conf:1)
-  block     /api/*  (site.conf:6)
-  answer    app 127.0.0.1:3000</code></pre>
-</section>
-
-<section id="mistakes">
-  <h2 class="ts-title">It says what to write instead</h2>
-  <p class="lead"><code>bloodgate check site.conf</code> finds every mistake at once. A running server keeps its old configuration until the new one is right.</p>
-  <pre tabindex="0" aria-label="Messages of bloodgate check"><code>site.conf:3:5: there is no line &quot;compres&quot;
-  3 |     compres gzip brotli
-    |     ^^^^^^^
-  Write this instead:
-    |     compress gzip brotli
-
-site.conf:6:13: a comma is missing between these addresses
-  6 |         app 127.0.0.1:3000 10.0.0.6:3000
-    |             ^^^^^^^^^^^^^^
-  Write this instead:
-    |         app 127.0.0.1:3000, 10.0.0.6:3000</code></pre>
-</section>
-
-<section id="install" class="split">
-  <div><h2 class="ts-title">Install</h2>
-  <p>You need glibc 2.36 or newer, as in Debian 12 or Ubuntu 24.04, and an x86-64 processor from Intel Haswell or AMD Zen on. Get the archive and <code>SHA256SUMS</code> from the <a href="https://github.com/LeanFoundry/bloodgate/releases/latest">latest release</a>.</p></div>
-  <pre tabindex="0" aria-label="Commands to install"><code>sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.4.0_linux_amd64/bloodgate /usr/local/bin/</code></pre>
-  <div><h3>Check and start</h3><p>With the configuration above saved as <code>site.conf</code>. Port 80 needs root.</p></div>
-  <pre tabindex="0" aria-label="Commands to start"><code>bloodgate check site.conf
-bloodgate site.conf</code></pre>
-  <div><h3>Or build it</h3><p>With clang 16 or newer, g++, cmake, ninja, git and curl. The script fetches the Blood compiler and BoringSSL.</p></div>
-  <pre tabindex="0" aria-label="Commands to build"><code>git clone https://github.com/LeanFoundry/bloodgate
-cd bloodgate
-BLOOD_CC=clang-16 ./build.sh</code></pre>
-</section>
-
 <section id="functions">
   <h2 class="ts-title">What it does</h2>
   <dl class="facts">
@@ -139,28 +218,29 @@ BLOOD_CC=clang-16 ./build.sh</code></pre>
     <div><dt>Files</dt><dd>Ranges, conditional requests, folder listings, gzip and Brotli, text replacement</dd></div>
     <div><dt>Applications</dt><dd>gRPC, WebSocket, streams, HTTPS, the least busy address first, second tries, health checks, queues, sticky sessions</dd></div>
     <div><dt>Access</dt><dd>Address lists, htpasswd logins, signed links, a login service, limits for requests and connections</dd></div>
-    <div><dt>Kubernetes</dt><dd>Follows Ingresses and the Gateway API. All 40 core HTTP tests of the official <a href="https://gateway-api.sigs.k8s.io/docs/concepts/conformance/">conformance suite</a> 1.7.1 pass, and the 14 for its optional features</dd></div>
     <div><dt>Operation</dt><dd>Metrics for Prometheus, also per worker, access logs in your own format, reload, and a restart into a new version in the same process</dd></div>
   </dl>
+  <p class="note">This is what a configuration file can say. In a cluster, routes can use <a href="#kubernetes">the part listed there</a>.</p>
 </section>
 
-<section id="missing">
+<section id="missing" class="tint">
   <h2 class="ts-title">What is missing</h2>
-  <ul class="plain">
-    <li><b>HTTP/3 and automatic certificates.</b> You have to bring and renew your own certificates.</li>
-    <li><b>zstd.</b> The language knows the line, but the server refuses to start with it.</li>
-    <li><b>A public container image.</b> For Kubernetes you build it yourself, from the Dockerfile in the repository.</li>
-    <li><b>Encrypted connections that outlive a reload.</b> They close after their running requests, and clients connect again. HTTP/1.1 gets 5 seconds for one more request.</li>
-    <li><b>A security audit.</b> Nobody outside the project has reviewed the code.</li>
-  </ul>
+  <dl class="facts">
+    <div><dt>HTTP/3</dt><dd>Visitors get HTTP/2 or HTTP/1.1.</dd></div>
+    <div><dt>Automatic certificates</dt><dd>You have to bring and renew your own.</dd></div>
+    <div><dt>zstd</dt><dd>The language knows the line, but the server refuses to start with it.</dd></div>
+    <div><dt>Encrypted connections that outlive a reload</dt><dd>They close after their running requests, and clients connect again. HTTP/1.1 gets 5 seconds for one more request.</dd></div>
+    <div><dt>A security audit</dt><dd>Nobody outside the project has reviewed the code.</dd></div>
+  </dl>
 </section>
 
 <section id="jetgate">
   <h2 class="ts-title">Inspired by jetgate</h2>
   <p class="lead"><a href="https://github.com/blackshrub/jetgate">jetgate</a> is a web server in Rust, and it came first. bloodgate takes over its configuration language and its way to explain mistakes, and much of the code is translated from it. The server around that is a new design.</p>
+  <div class="split even">
   <table><thead><tr><td></td><th scope="col">bloodgate</th><th scope="col">jetgate</th></tr></thead><tbody><tr><th scope="row">Code without tests</th><td>25,030 lines</td><td>66,798 lines</td></tr><tr><th scope="row">Program</th><td>5.8 MB</td><td>18.2 MB</td></tr><tr><th scope="row">Build from nothing</th><td>40 s, with BoringSSL</td><td>108 s</td></tr><tr><th scope="row">Build after changing one line</th><td>3.3 s</td><td>68 s</td></tr></tbody></table>
-  <p class="note">jetgate is larger because it does far more: automatic certificates, HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need those, <a href="https://jetgate.io">use jetgate</a>. Measured with 8 build jobs at jetgate’s commit 017d456 of 2026-12-28. We have not compared the speed of the two servers in these tests.</p>
-  <p class="note">bloodgate is an independent project, not maintained or endorsed by jetgate’s authors. That commit was under the Apache License 2.0; nothing comes from later versions, which have another license.</p>
+  <div><p class="note">jetgate is larger because it does far more: automatic certificates, HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need those, <a href="https://jetgate.io">use jetgate</a>. Measured with 8 build jobs at jetgate’s commit 017d456 of 2026-12-28. We have not compared the speed of the two servers in these tests.</p>
+  <p class="note">bloodgate is an independent project, not maintained or endorsed by jetgate’s authors. That commit was under the Apache License 2.0; nothing comes from later versions, which have another license.</p></div></div>
 </section>
 </main>
 <footer><a href="https://github.com/LeanFoundry/bloodgate/blob/main/LICENSE">Apache License 2.0</a><a href="https://github.com/LeanFoundry/bloodgate/blob/main/NOTICE">Credits</a><a href="OFL.txt">Font license</a></footer>
@@ -172,6 +252,11 @@ wide.onchange=()=>{root.classList.toggle('nav-open',wide.matches);say()};
 const close=()=>{if(!wide.matches){root.classList.remove('nav-open');say()}};
 document.getElementById('side').onclick=event=>{if(event.target.closest('a'))close()};
 onkeydown=event=>{if(event.key==='Escape'&&!wide.matches&&root.classList.contains('nav-open')){close();button.focus()}};
+for(const copy of document.querySelectorAll('.copy'))copy.onclick=async()=>{
+  const code=copy.parentElement.querySelector('code');
+  try{await navigator.clipboard.writeText(code.textContent);copy.textContent='Copied'}
+  catch{getSelection().selectAllChildren(code);copy.textContent='Selected, press Ctrl+C'}
+  setTimeout(()=>copy.textContent='Copy',2500)};
 </script>
 </body>
 </html>
