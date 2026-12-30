@@ -987,6 +987,11 @@ int32_t bloodgate_finish(int32_t slot) {
     return 0;
 }
 
+uint32_t bloodgate_busy_at(int32_t slot, int32_t seat) {
+    struct slot *s = slot_at(slot);
+    return s && seat >= 0 && seat < SEATS ? __atomic_load_n(&s->seats[seat], __ATOMIC_RELAXED) : 0;
+}
+
 /* Whoever had this seat is gone, and with it all that it was busy with. Says how much that was. */
 int32_t bloodgate_vacate(int32_t seat) {
     int32_t left = 0;

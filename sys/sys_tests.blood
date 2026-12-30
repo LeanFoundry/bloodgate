@@ -267,6 +267,23 @@ test "a process has the name that it gives itself, and keeps its environment" {
     }
 }
 
+test "it is known how much each worker is busy with" {
+    provide { Linux } {
+        let _ = Linux.slots()?
+        let slot = Linux.slot(4_711)
+        for (seat, count) in [(1i32, 2u64), (2, 1)] {
+            let _ = Linux.sit(seat)
+            for _ in 0..count { let _ = Linux.begin(slot, 0) }
+        }
+        assert Linux.busy_at(slot, 1) == 2 && Linux.busy_at(slot, 2) == 1 && Linux.busy_at(slot, 3) == 0
+        let _ = Linux.finish(slot)
+        assert Linux.busy_at(slot, 2) == 0 && Linux.fact(slot, 0) == 2
+        assert Linux.busy_at(0, 1) == 0 && Linux.busy_at(slot, -1) == 0
+        let _ = Linux.vacate(1)
+        assert Linux.busy_at(slot, 1) == 0
+    }
+}
+
 test "each worker counts for itself, and what it has counted stays" {
     provide { Linux } {
         let _ = Linux.ledger()?

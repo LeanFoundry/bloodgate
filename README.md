@@ -90,7 +90,7 @@ bloodgate help pause                                   # explains one command
   `pause` and `resume` to take one out while visitors go on with the others.
 - Operation: own access log formats, reload without dropping running requests
   or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
-  TLS and certificates.
+  TLS and certificates, and what is active in all, in each worker and on each application.
 - `restart` for a new version of the program: it takes over in the same process, so systemd and containers see no
   change, and counters, limits and sessions go on. First it has to show that it starts with the configuration. If not,
   the command says why, and the running server goes on.

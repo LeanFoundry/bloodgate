@@ -115,7 +115,15 @@ test "the numbers of the server are true, also after a reload and the end of a w
         let held = std.sys.Unix.connect(door)?
         defer { std.sys.Net.close_quiet(move held) }
         std.sys.Net.send(held, std.bytes.of_str("GET / HTTP/1.1\r\n")) ?? ()
-        expect(counts_to(door, "bloodgate_connections", "2").starts_with("HTTP/"), "two connections")?
+        let two = counts_to(door, "bloodgate_connections", "2")
+        expect(two.starts_with("HTTP/"), "two connections")?
+        // Each worker has its own count, and together they have all.
+        let each: Vec<u64> = []
+        for n in 1u64..3 { each.push(number_in(told_as(two, "bloodgate_worker_connections{worker=\"$n\"}")) ?? 100) }
+        expect(each[0] + each[1] == 2 && told_as(two, "bloodgate_worker_connections{worker=\"3\"}") == "nothing", "of each worker: $two")?
+        expect(told_as(two, "bloodgate_worker_application_busy{$shop,worker=\"1\"}") == "0" && told_as(two, "bloodgate_worker_application_busy{$shop,worker=\"2\"}") == "0", "nothing under way: $two")?
+        let how = order("status", me, "/").out
+        expect(how.contains("\n  Connections    1\n                 worker 1: 0, worker 2: 1\n") || how.contains("\n  Connections    1\n                 worker 1: 1, worker 2: 0\n"), "status: $how")?
         let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
         for child in std.text.trim(children).split(" ") { let _ = sys.Linux.kill(std.num.parse_i32(child)?, sys.KILL)? }
         let last = counts_to(door, "bloodgate_faults_total", "2")

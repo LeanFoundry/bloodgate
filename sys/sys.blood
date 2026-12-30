@@ -77,6 +77,8 @@ pub extern service Linux {
     fn set_fact(slot: i32, which: u32, to: u64) -> u64 = "bloodgate_set_fact"
     fn add_fact(slot: i32, which: u32, more: u64) -> u64 = "bloodgate_add_fact"
     fn change_fact(slot: i32, which: u32, from_: u64, to: u64) -> i32 = "bloodgate_change_fact"
+    /// How much of what is busy there the worker with this seat has.
+    fn busy_at(slot: i32, seat: i32) -> u32 = "bloodgate_busy_at"
     fn sit(seat: i32) -> i32 = "bloodgate_sit"
     fn begin(slot: i32, most: u32) -> i32 = "bloodgate_begin"
     fn finish(slot: i32) -> i32 = "bloodgate_finish"

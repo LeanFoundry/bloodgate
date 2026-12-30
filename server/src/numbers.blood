@@ -9,6 +9,8 @@ const NOT_GREETED: u32 = 4
 const GREETED: u32 = 5
 /// Which process has this part.
 const PROCESS: u32 = 9
+/// Which worker has it, from 1 on, as lists of processes name them.
+const NUMBER: u32 = 16
 
 /// These are in the part of the keeper: times in seconds since 1970, whether the last configuration was refused, how many workers there
 /// should be, how many parts were ever used, and how many workers have ended by a fault.
@@ -197,6 +199,27 @@ fn forget_part(seat: i32) needs { sys.Linux } {
     }
 }
 
+/// The parts of each worker, the first one first. One that finishes what it has begun before a reload counts for the one with the same
+/// number after it.
+fn parts_of_workers() -> Vec<Vec<i32>> needs { sys.Linux } {
+    let all: Vec<Vec<i32>> = []
+    for _ in 0..sys.Linux.cell(OF_KEEPER, WORKERS) { all.push([]) }
+    for seat in 0..sys.Linux.cell(OF_KEEPER, PARTS).to_i32() {
+        let number = sys.Linux.cell(seat, NUMBER)
+        if number == 0 || sys.Linux.cell(seat, PROCESS) == 0 { continue }
+        while all.len() < number { all.push([]) }
+        all[number - 1].push(seat)
+    }
+    all
+}
+
+/// Visitors that are connected to a worker with these parts.
+fn visitors_at(parts: Vec<i32>) -> u64 needs { sys.Linux } {
+    let all: u64 = 0
+    for seat in parts { all += sys.Linux.cell(seat, OPEN) }
+    all
+}
+
 /// What all workers have counted.
 priv struct Total {
     parts: i32
@@ -357,6 +380,9 @@ fn numbers_page(setup: Setup, now: Moment) -> std.bytes.Bytes needs { std.sys.Fs
     page.one("bloodgate_configuration_timestamp_seconds", "gauge", "Time at which the current configuration took effect, in seconds since 1970.", sys.Linux.cell(OF_KEEPER, READ_AT))
     page.one("bloodgate_faults_total", "counter", "Workers that ended by a fault since this server started. Each one is described in the log, and is worth a report.", sys.Linux.cell(OF_KEEPER, FAULTS))
     page.one("bloodgate_connections", "gauge", "Open client connections.", sum.of_all(OPEN))
+    let workers = parts_of_workers()
+    page.about("bloodgate_worker_connections", "gauge", "Open client connections of each worker.")
+    for n in 0..workers.len() { page.line("", label("worker", "${n + 1}"), "${visitors_at(workers[n])}") }
     page.one("bloodgate_connections_total", "counter", "Client connections accepted.", sum.of_all(CAME))
     page.about("bloodgate_tls_handshakes_total", "counter", "Completed TLS handshakes, by version. A resumed handshake is that of a returning client.")
     for (cell, version, resumed) in [(0u32, "1.2", "no"), (2u32, "1.2", "yes"), (1u32, "1.3", "no"), (3u32, "1.3", "yes")] {
@@ -390,6 +416,15 @@ fn numbers_page(setup: Setup, now: Moment) -> std.bytes.Bytes needs { std.sys.Fs
     for member in members { page.times(member.labels, sum.block(member.number, MEMBER_CELLS).view_of()[MEMBER_TIMES.to_u64()..]) }
     page.about("bloodgate_application_busy", "gauge", "Requests in progress on an application server, and connections forwarded to it.")
     for member in members { if member.health is .Some(health) { page.line("", member.labels, "${health.fact(UNDER_WAY)}") } }
+    page.about("bloodgate_worker_application_busy", "gauge", "Requests and forwarded connections that each worker has in progress on an application server. By these, pick least-busy decides.")
+    for member in members {
+        let .Some(health) = member.health else { continue }
+        for n in 0..workers.len() {
+            let busy: u64 = 0
+            for seat in workers[n] { busy += sys.Linux.busy_at(health.slot, seat).to_u64() }
+            page.line("", "${member.labels},${label("worker", "${n + 1}")}", "$busy")
+        }
+    }
     page.about("bloodgate_application_idle_connections", "gauge", "Open connections to an application server that are waiting for a request.")
     for member in members { if member.health.is_some() { page.line("", member.labels, "${sum.block(member.number, MEMBER_CELLS)[IDLE.to_u64()]}") } }
     page.about("bloodgate_application_up", "gauge", "0 while an application server receives no requests because it has failed, otherwise 1.")

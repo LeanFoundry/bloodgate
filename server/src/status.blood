@@ -18,13 +18,15 @@ fn Keeper.status(k: Keeper) -> str needs { std.sys.Clock, sys.Linux } {
     let out = "${config.Options {}.product} $VERSION runs as process ${sys.Linux.process()}, for ${how_long((now - k.began) / 1000)} now.\n\n"
     let doors: Vec<str> = []
     for door in k.doors { doors.push(door.name.clone()) }
+    let each: Vec<str> = []
+    for parts in parts_of_workers() { each.push("worker ${each.len() + 1}: ${visitors_at(parts)}") }
     let user = if k.rights is .Some(rights) { ", as the user ${rights.name}" } else { "" }
     let rows: [(str, str); 5] = [
         ("Configuration  ", "${k.path}, read ${how_long((now - k.read) / 1000)} ago"),
         ("Sites          ", if k.setup is .Some(setup) { "${setup.config.sites.len()}" } else { "?" }),
         ("Listening on   ", std.text.join(doors, "\n                 ")),
         ("Workers        ", "${k.workers}$user, with epoll"),
-        ("Connections    ", "${k.visitors_now()}"),
+        ("Connections    ", "${k.visitors_now()}${if each.len() > 1 { "\n                 ${std.text.join(each, ", ")}" } else { "" }}"),
     ]
     for row in rows { out.push("  ${row.0}${row.1}\n") }
     let before: Vec<u64> = []
