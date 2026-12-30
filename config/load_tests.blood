@@ -257,6 +257,7 @@ test "a group finds out who is well" {
         assert config.groups[0].check == .Some(case.1.clone())
     }
     assert good("group shop { 10.0.0.5:8080 }\nexample.com app shop")?.groups[0].check.is_none()
+    assert good("group shop { 10.0.0.5:8080 }\nexample.com app shop")?.groups[0].pick == .LeastBusy
 }
 
 test "an address alone is not the group that begins with it" {

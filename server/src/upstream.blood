@@ -408,7 +408,7 @@ priv fn Party.pick_from(mut party: Party, from: [u64], key: [u8], now: u64, chan
     let least: f64 = 1.0e300
     for n in from {
         let cost: f64 = match party.pick {
-            .LeastBusy => party.load(n, now)
+            .LeastBusy => party.members[n].busy.to_f64() / party.members[n].share(now).to_f64()
             // One that has not answered yet gets a single request to find out. The others then expect the worst of it.
             .Fastest => match party.members[n].expected(now) {
                 .None if party.members[n].busy == 0 => 0.0

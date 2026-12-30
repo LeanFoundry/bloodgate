@@ -284,7 +284,7 @@ test "weights hold however many pods a service has, also for a part that is not 
     gate(mut all, "infra/g", HTTP)
     route(mut all, "infra/r", "\"rules\":[{\"backendRefs\":[{\"name\":\"v1\",\"port\":8080,\"weight\":3},{\"name\":\"nope\",\"port\":8080},{\"name\":\"v2\",\"port\":8080,\"weight\":0}]}]")
     let made = text(all)
-    assert hopes(made.contains("group infra.r.rule-0 {\n    10.0.0.1:3000 weight 3\n    127.0.0.1:9500\n}\n") && made.contains("app infra.r.rule-0") && made.contains("listen 127.0.0.1:9500\n    /* respond 500"), made) == ""
+    assert hopes(made.contains("group infra.r.rule-0 {\n    10.0.0.1:3000 weight 3\n    127.0.0.1:9500\n    pick turns\n}\n") && made.contains("app infra.r.rule-0") && made.contains("listen 127.0.0.1:9500\n    /* respond 500"), made) == ""
     assert word(all, "infra/r", "ResolvedRefs") == "false BackendNotFound"
 }
 

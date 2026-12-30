@@ -40,6 +40,23 @@ test "members take turns by their weight, and those for need wait" {
     }
 }
 
+test "who has the least to do is next" {
+    provide { sys.Linux } {
+        let party = some("g8a", 3, .LeastBusy)
+        assert asked(mut party, 3, false, 0) == "012"
+        party.members[1].gives_back()
+        assert asked(mut party, 3, true, 0) == "111"
+        // Those that have as much to do as each other take turns.
+        let even = some("g8b", 3, .LeastBusy)
+        assert asked(mut even, 6, true, 0) == "012012"
+        // Weights hold for those with nothing to do, and for how much each has at a time.
+        let uneven = some("g8c", 2, .LeastBusy)
+        uneven.members[0].weight = 3
+        assert asked(mut uneven, 8, true, 0).split("1").len() == 3
+        assert asked(mut uneven, 8, false, 0).split("1").len() == 3
+    }
+}
+
 test "whoever fails is left out, and one request finds out whether it is back" {
     provide { sys.Linux } {
         let all = Upstream { parties: [some("g2a", 2, .Turns)] }

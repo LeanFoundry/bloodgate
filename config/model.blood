@@ -222,7 +222,7 @@ pub struct Group {
     /// It has a block of its own. Otherwise the name is only its first address.
     pub is_named: bool = false
     pub members: Vec<Member> = []
-    pub pick: Pick = .Turns
+    pub pick: Pick = .LeastBusy
     /// How many idle connections each worker keeps.
     pub keep: u64 = 0
     pub keep_time: std.time.Duration = std.time.seconds(60)
@@ -271,6 +271,7 @@ pub struct Member {
 @derive(Eq)
 pub enum Pick {
     Turns,
+    /// The one with the fewest requests under way for its weight, as each worker counts its own. An open tunnel is one of them.
     LeastBusy,
     /// The one that is likely to answer first, by how long it has taken lately and how much it has to do.
     Fastest,

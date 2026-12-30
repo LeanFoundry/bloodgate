@@ -565,7 +565,10 @@ priv fn Maker.lines_of(mut m: Maker, cluster: Cluster, route: HttpRoute, rule: H
             if one.1[0] == WRONG { m.has_wrong = true }
             if one.1[0] == EMPTY { m.has_empty = true }
         }
-        m.groups.insert(name.clone(), weighed(shares))
+        let members = weighed(shares)
+        // The route says how many of the requests each service gets, and not how busy it may be.
+        members.push("pick turns")
+        m.groups.insert(name.clone(), members)
         lines.push("app $name")
     }
     lines
