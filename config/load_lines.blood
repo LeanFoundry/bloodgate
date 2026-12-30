@@ -275,8 +275,14 @@ priv fn Loader.trust(mut loader: Loader, line: Line, mut settings: Settings) {
     if header is .Some("proxy") {
         settings.trust_front = nets
     } else {
+        let all: Option<At> = .None
+        for word in words {
+            if word.text == "all" { all = .Some(word.at) }
+        }
         // Without the name of a header, addresses would change nothing. "trust" alone believes nobody.
-        if header is .None && !is_name && !words.is_empty() {
+        if all is .Some(at) {
+            loader.wrong(at, "\"trust\" does not take \"all\" for a header: every visitor could claim any address", .Do("Name the servers in front of this one, as in: trust 10.0.0.0/8 from X-Forwarded-For"))
+        } else if header is .None && !is_name && !words.is_empty() {
             loader.wrong(words[words.len() - 1].at, "\"trust\" needs \"from\" and the name of a header after the addresses", .Whole("${as_written(line.words, false)} from X-Forwarded-For"))
         }
         settings.trust = nets
@@ -598,7 +604,7 @@ fn Loader.nets(mut loader: Loader, line: Line, word: Word) -> Vec<Option<Net>> {
         "unix:" => all.push(net("127.0.0.0/8"))
         text => {
             if net(text) is .Some(net) { all.push(.Some(net)) }
-            else { loader.needs(line, .Some(word.clone()), "addresses like 10.0.0.0/8, or all, or private") }
+            else { loader.needs(line, .Some(word.clone()), if line.name() == "trust" { "addresses like 10.0.0.0/8, or private" } else { "addresses like 10.0.0.0/8, or all, or private" }) }
         }
     }
     all

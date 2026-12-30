@@ -639,4 +639,12 @@ test "trust says where the address of the visitor stands" {
     assert said.contains("    | trust 10.0.0.0/8 192.168.0.0/16 from X-Forwarded-For\n")
     assert refusal("trust private\nhttp://a.test respond 200").contains("    | trust private from X-Forwarded-For\n")
     assert refusal("trust 10.0.0.0/8 from X-Forwarded-For\nhttp://a.test { trust\n respond 200 }") == ""
+    // Everybody could name any address. With the PROXY protocol, the door says who comes in.
+    for line in ["trust all from X-Forwarded-For", "trust 10.0.0.0/8 all from X-Forwarded-For", "trust all"] {
+        let said = refusal("$line\nhttp://a.test respond 200")
+        assert said.contains("\"trust\" does not take \"all\" for a header")
+        assert said.contains("1 mistake in 1 file")
+    }
+    assert refusal("trust all from proxy\nhttp://a.test respond 200") == ""
+    assert !refusal("trust none\nhttp://a.test respond 200").contains("or all")
 }
