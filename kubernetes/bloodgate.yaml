@@ -62,7 +62,7 @@ metadata: {name: bloodgate, namespace: bloodgate}
 data:
   bloodgate.conf: |
     workers 2
-    # Proxies in front of this one that may say who the visitor is, for example: trust 10.0.0.0/8
+    # Proxies in front of this one that may say who the visitor is, for example: trust 10.0.0.0/8 from X-Forwarded-For
     log /dev/stdout
     temporary-files /tmp
     http://*:8080 {
