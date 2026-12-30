@@ -90,6 +90,8 @@ bloodgate help pause                                   # explains one command
   service, limits for requests and connections.
 - Groups of applications: the one with the fewest active requests is next, health checks, limits per application, queues,
   sticky sessions, and `bloodgate apps`, `pause` and `resume` to take one out while visitors go on with the others.
+- Kubernetes: a controller for Ingress and the Gateway API (Gateway, HTTPRoute, ReferenceGrant), in [kubernetes](kubernetes/bloodgate.yaml).
+  It passes the official conformance tests of Gateway API 1.7.1 for HTTP: all 40 core tests, and the 14 for the optional features that it has.
 - Operation: own access log formats, reload without dropping running requests
   or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
   TLS and certificates, and what is active in all, in each worker and on each application.
@@ -101,7 +103,7 @@ bloodgate help pause                                   # explains one command
 
 - HTTP/3 and automatic certificates.
 - zstd for texts that are made smaller while they are sent. The server does not start with a line it cannot follow.
-- Kubernetes, in a release. A controller for Ingress and the Gateway API (Gateway, HTTPRoute, ReferenceGrant) is in [kubernetes](kubernetes/bloodgate.yaml). It passes the official conformance tests of Gateway API 1.7.1 for HTTP: all 40 core tests, and the 14 for the optional features that it has.
+- A public container image. For Kubernetes you build it yourself, from [kubernetes/Dockerfile](kubernetes/Dockerfile).
 - A reload or restart cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
   request, which the old configuration answers. With HTTP/2 they end after their running requests.
 - Limits and logins are tested by the package tests, but nobody has audited the code.
