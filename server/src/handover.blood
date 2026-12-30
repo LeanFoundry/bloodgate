@@ -16,11 +16,18 @@ priv const MOST_SAID: u64 = 65536
 /// So many bells and parts of the shared memory are looked for.
 priv const PARTS_OF_MEMORY: u32 = 4
 
+/// The same text in a place of its own. The words that a process was started with lie where its name comes, see [[sys.Linux.call_it]].
+fn copied(text: str) -> str {
+    let own = ""
+    own.push(text)
+    own
+}
+
 /// The program that a server was started as, by the name that was used. So an update of a link is found too.
 fn own_program() -> str needs { std.sys.Env, std.sys.Fs } {
     let folder = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let name = ""
-    if std.os.argv0_bytes() is .Some(bytes) { name = std.text.from_utf8_lossy(bytes.view_of()) }
+    if std.os.argv0_bytes() is .Some(bytes) { name = copied(std.text.from_utf8_lossy(bytes.view_of())) }
     if name.contains("/") {
         if is_file(whole(name, folder)) { return whole(name, folder) }
     } else if name != "" {
@@ -242,6 +249,7 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
 
 /// Goes on where the program before has stopped. Its workers still answer until there are others.
 priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+    sys.Linux.call_it(b"bloodgate: parent")
     let (k, asked) = keeper_from(state)
     for one in descriptors(state) { let _ = sys.Linux.inherit(one, 0) ?? 0 }
     for line in state.lines() {

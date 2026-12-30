@@ -3,7 +3,8 @@ namespace bloodgate
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let folder: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
     provide { sys.Linux, tls.Engine } { if followed() is .Some(code) { return code } }
-    let args = std.os.args()
+    let args: Vec<str> = []
+    for word in std.os.args() { args.push(copied(word)) }
     if served(args, folder ?? "/") is .Some(path) {
         provide { sys.Linux, tls.Engine } { return keep(path) }
     }

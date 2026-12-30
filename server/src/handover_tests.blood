@@ -50,6 +50,9 @@ priv fn site_with(door: str, text: str, workers: u64) -> str {
     "workers $workers\npid-file number\nhttp://a.test {\n listen unix:$door\n respond 200 \"$text\"\n}\n"
 }
 
+/// What lists of processes show for this one.
+fn name_shown(process: str) -> str needs { std.sys.Fs } { std.text.trim_matches(std.sys.Fs.read_text("/proc/$process/cmdline") ?? "", "\0").clone() }
+
 /// Puts another program into this place, as package managers do it.
 priv fn put(program: str, from_: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let _ = std.sys.Process.run_status(std.sys.argv_command(["cp", from_.clone(), "$program.new"]))?
@@ -136,6 +139,12 @@ test "a new program takes over, and one that does not work harms nobody" {
         while sys.Linux.ended_one(visitor, mut status)? == 0 { wait_a_moment() }
         expect(status == 0, "every visitor gets an answer, but: ${status >> 8}")?
 
+        // Lists of processes say who is who.
+        expect(name_shown("$keeper") == "bloodgate: parent", "the name of the parent: ${name_shown("$keeper")}")?
+        let names: Vec<str> = []
+        for child in std.text.trim(std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?).split(" ") { names.push(name_shown(child)) }
+        expect(names.contains("bloodgate: worker 1") && names.contains("bloodgate: worker 2"), "the names of the workers: ${std.text.join(names, ", ")}")?
+
         // Nothing piles up from one program to the next.
         let open: Vec<u64> = []
         for _ in 0..3 {
@@ -149,5 +158,34 @@ test "a new program takes over, and one that does not work harms nobody" {
         expect(order("stop", me, "/").code == 0, "a stop")?
         while sys.Linux.ended_one(keeper, mut status)? == 0 { wait_a_moment() }
         expect(status == 0 && !(std.sys.Fs.exists("$place/number") ?? true) && !(std.sys.Fs.exists(door) ?? true), "the end")?
+    }
+}
+
+test "a server that is started with a command keeps its words when it gets a name" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+        assert copied("/a path/a.conf") == "/a path/a.conf"
+        let .Some(real) = std.sys.Env.var("BLOODGATE_TEST_PROGRAM") else {
+            announce("not tried without BLOODGATE_TEST_PROGRAM: that a real program starts with a command")
+            return
+        }
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-words"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let (door, config) = ("$place/door", "$place/a.conf")
+        std.sys.write_text(config, site_with(door, "one", 1))?
+        let _ = std.sys.Process.run_status(std.sys.argv_command(["sh", "-c", "\"$$0\" \"$$1\" > \"$$1.out\" 2>&1 &", real, config.clone()]))?
+        expect(comes(door, LAST_ONE, "one").ends_with("one"), "it starts: ${std.sys.Fs.read_text("$config.out") ?? ""}")?
+        for _ in 0..100 { if std.sys.Fs.exists("$place/number")? { break } else { wait_a_moment() } }
+        let keeper = std.text.trim(std.sys.Fs.read_text("$place/number")?).clone()
+        defer { let _ = sys.Linux.kill(std.num.parse_i32(keeper) ?? 0, sys.KILL) ?? 0 }
+        expect(name_shown(keeper) == "bloodgate: parent", "its name: ${name_shown(keeper)}")?
+        for (word, text) in [("reload", "two"), ("restart", "three"), ("reload", "four")] {
+            std.sys.write_text(config, site_with(door, text, 1))?
+            let done = order(word, .Some(config.clone()), "/")
+            expect(done.code == 0 && talk(door, LAST_ONE).ends_with(text), "$word: ${done.out}${done.err}")?
+        }
+        expect(order("status", .Some(config.clone()), "/").out.contains("  Configuration  $config, read "), "the configuration")?
+        expect(order("stop", .Some(config.clone()), "/").code == 0, "a stop")?
     }
 }

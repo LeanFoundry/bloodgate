@@ -219,6 +219,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     }
     let code: i32 = 1
     let _ = sys.Linux.deaf() ?? 0
+    sys.Linux.call_it(std.bytes.of_str("bloodgate: worker ${place + 1}").view_of())
     let _ = sys.Linux.sit(seat)
     let _ = sys.Linux.set_cell(seat, PROCESS, sys.Linux.process().to_u64())
     // Otherwise another worker would not hear when the keeper is gone.
@@ -478,6 +479,7 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
 
 /// Runs a server that another program takes over from when somebody wants that.
 fn keep_as(path: str, program: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+    sys.Linux.call_it(b"bloodgate: parent")
     let k = begin_keeper(path, program) catch { Unfit { why } => {
         announce(why)
         return 1

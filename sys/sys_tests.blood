@@ -248,6 +248,25 @@ test "whoever came first is next, unless it waits for somebody else" {
     }
 }
 
+test "a process has the name that it gives itself, and keeps its environment" {
+    provide { Linux, std.sys.SystemFs, std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH")
+        for name in ["short: 1", "a longer name than the words that this program was started with, as somebody may have called it with few of them: worker 12"] {
+            let child = Linux.fork()?
+            if child == 0 {
+                Linux.call_it(std.bytes.of_str("something else").view_of())
+                Linux.call_it(std.bytes.of_str(name).view_of())
+                let shown = std.sys.Fs.read_text("/proc/self/cmdline") ?? ""
+                let is_right = std.text.trim_matches(shown, "\0") == name && std.sys.Env.var("PATH") == path
+                let _ = Linux.leave(if is_right { 0 } else { 1 })
+            }
+            let status: i32 = 1
+            while Linux.ended(mut status)? != child {}
+            assert status == 0
+        }
+    }
+}
+
 test "each worker counts for itself, and what it has counted stays" {
     provide { Linux } {
         let _ = Linux.ledger()?

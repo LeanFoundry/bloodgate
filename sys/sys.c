@@ -9,6 +9,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -1143,10 +1144,70 @@ int32_t bloodgate_adopt_bell(int32_t bell) {
 /* Whether the next program gets this descriptor. */
 int32_t bloodgate_inherit(int32_t what, int32_t is_wanted) { return fcntl(what, F_SETFD, is_wanted ? 0 : FD_CLOEXEC); }
 
+/* The words that this program was started with, one after the other. They are read before the process gets another name. */
+static char first_words[65536];
+static ssize_t first_length;
+
+static ssize_t words_of_start(void) {
+    if (!first_length) {
+        int file = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+        if (file < 0)
+            return -1;
+        first_length = read(file, first_words, sizeof first_words - 1);
+        close(file);
+    }
+    return first_length;
+}
+
+/* Lists of processes show this name from now on. The system reads it where the words of the start lie, and goes on into the environment behind
+ * them if there is no zero at their end. So a name that is longer takes that place too, and the environment moves away first. */
+void bloodgate_call_it(const uint8_t *name, uint64_t length) {
+    static char *start, *end, *last;
+    static int has_moved;
+    if (words_of_start() <= 0)
+        return;
+    if (!start) {
+        char text[2048];
+        int file = open("/proc/self/stat", O_RDONLY | O_CLOEXEC);
+        if (file < 0)
+            return;
+        ssize_t got = read(file, text, sizeof text - 1);
+        close(file);
+        text[got > 0 ? got : 0] = 0;
+        /* The third field follows the name of the program, which may have anything in it. */
+        char *at = strrchr(text, ')');
+        for (int field = 2; at && field < 48; field++)
+            at = strchr(at + 1, ' ');
+        unsigned long long from, to, env_from, env_to;
+        if (!at || sscanf(at, "%llu %llu %llu %llu", &from, &to, &env_from, &env_to) != 4 || !from || to <= from)
+            return;
+        start = (char *)from;
+        end = last = (char *)to;
+        if (env_from == to && env_to > to)
+            last = (char *)env_to;
+    }
+    if (length >= (uint64_t)(end - start) && last > end && !has_moved) {
+        for (char **one = environ; one && *one; one++) {
+            if (*one < start || *one >= last)
+                continue;
+            char *copy = strdup(*one);
+            if (!copy)
+                return;
+            *one = copy;
+        }
+        has_moved = 1;
+    }
+    uint64_t room = (has_moved ? last : end) - start;
+    if (length >= room)
+        length = room - 1;
+    memset(start, 0, room);
+    memcpy(start, name, length);
+}
+
 /* This process goes on with the program at a path, with the words that it was started with. `value` is what the program finds in its
  * environment under BLOODGATE_BEFORE. Comes back only if that is not possible. */
 int32_t bloodgate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *value, uint64_t value_length) {
-    static char program[4096], before[64], words[65536];
+    static char program[4096], before[64];
     char *all[64];
     uint32_t count = 0;
     if (name_of(path, length, program) < 0)
@@ -1157,12 +1218,10 @@ int32_t bloodgate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *
     }
     memcpy(before, value, value_length);
     before[value_length] = 0;
-    int file = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-    if (file < 0)
+    ssize_t end = words_of_start();
+    if (end < 0)
         return -1;
-    ssize_t end = read(file, words, sizeof words - 1);
-    close(file);
-    for (char *at = words; end > 0 && at < words + end && count < 63; at += strlen(at) + 1)
+    for (char *at = first_words; at < first_words + end && count < 63; at += strlen(at) + 1)
         all[count++] = at;
     if (!count)
         all[count++] = program;

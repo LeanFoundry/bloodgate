@@ -103,6 +103,9 @@ pub extern service Linux {
     fn adopt_bell(bell: i32) -> i32 fails { std.os.Errno } = "bloodgate_adopt_bell"
     fn inherit(what: i32, is_wanted: i32) -> i32 fails { std.os.Errno } = "bloodgate_inherit"
     fn go_on_as(path: [u8], value: [u8]) -> i32 fails { std.os.Errno } = "bloodgate_go_on_as"
+    /// What lists of processes show for this one from now on. It takes the place of the words that the process was started with, so nobody
+    /// may look at those any more, except in a copy.
+    fn call_it(name: [u8]) = "bloodgate_call_it"
     fn ended_one(process: i32, mut status: i32) -> i32 fails { std.os.Errno } = "bloodgate_ended_one"
 }
 

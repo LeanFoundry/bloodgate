@@ -139,6 +139,7 @@ fn follow(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.
         announce(why)
         return 2
     } }
+    sys.Linux.call_it(b"bloodgate: ingress")
     let is_json = wanted.is_json
     let f = begin_following(wanted) catch { Unfit { why } => {
         report(is_json, .Error, why)
