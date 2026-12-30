@@ -275,6 +275,10 @@ priv fn Loader.trust(mut loader: Loader, line: Line, mut settings: Settings) {
     if header is .Some("proxy") {
         settings.trust_front = nets
     } else {
+        // Without the name of a header, addresses would change nothing. "trust" alone believes nobody.
+        if header is .None && !is_name && !words.is_empty() {
+            loader.wrong(words[words.len() - 1].at, "\"trust\" needs \"from\" and the name of a header after the addresses", .Whole("${as_written(line.words, false)} from X-Forwarded-For"))
+        }
         settings.trust = nets
         settings.trust_header = header
     }

@@ -631,3 +631,12 @@ test "a link with a signature may let everybody pass" {
     assert lets_pass(settings_at(config, 0, "/strict/a")) == .Some(false)
     assert lets_pass(settings_at(config, 0, "/told/a")) == .Some(true)
 }
+
+test "trust says where the address of the visitor stands" {
+    // Without it, the line would change nothing.
+    let said = refusal("trust 10.0.0.0/8 192.168.0.0/16\nhttp://a.test respond 200")
+    assert said.contains("\"trust\" needs \"from\"")
+    assert said.contains("    | trust 10.0.0.0/8 192.168.0.0/16 from X-Forwarded-For\n")
+    assert refusal("trust private\nhttp://a.test respond 200").contains("    | trust private from X-Forwarded-For\n")
+    assert refusal("trust 10.0.0.0/8 from X-Forwarded-For\nhttp://a.test { trust\n respond 200 }") == ""
+}
