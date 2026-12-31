@@ -8,7 +8,7 @@ priv const MOST_OF_A_HEAD: u64 = 8192
 fn Worker.lets_go(w: Worker, i: u64) -> bool { w.is_leaving && (!w.hands_on || w.clients[i].line >= 0 || w.clients[i].stream != 0) }
 
 /// Gives a connection without a request to a worker with the new configuration. False if it has to stay here.
-fn Worker.hand_on(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, sys.Linux } {
+fn Worker.hand_on(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Poll, sys.Linux, std.os.Libc } {
     if !w.hands_on || w.clients[i].phase != .Idle || w.clients[i].fd < 0 || w.clients[i].line >= 0 { return false }
     if w.clients[i].is_last || w.clients[i].rx.len() > MOST_OF_A_HEAD { return false }
     let came = w.clients[i].came
@@ -29,7 +29,7 @@ fn Worker.hand_on(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Po
 }
 
 /// Goes on with visitors of workers that leave.
-fn Worker.take_over(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.take_over(mut w: Worker) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let room: Vec<u8> = Vec.filled(2 * MOST_OF_A_HEAD, 0)
     // The others who have just begun get some too.
     for _ in 0..8 {

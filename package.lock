@@ -4,9 +4,9 @@ Lock {
       name: "brotli"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:c9bfaf604970bd77943cb8ca4060b33ce94ffdf8f4a462d05bc73d8329276c07"
       path: "pkg/brotli"
       test_only: true
     }
@@ -14,9 +14,9 @@ Lock {
       name: "regex"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:e872fa29f55fc1729be6d6f2e55ee4ea6b66c0b7a0e097bbde3ee8ccb839b60d"
+      ref: "refs/tags/v0.0.29"
+      commit: "e81cbcb1b714fe58b5f7105029795fb684385674"
+      hash: "blake3:42f8434bc39f7cae8ecae7c61b4977fda13f4e53e66e8e8e7f281e5a90e6071b"
       path: "pkg/regex"
     }
   ]

@@ -12,7 +12,7 @@ struct Callee {
 }
 
 /// Plays an application with gRPC. It says in each answer which connection the call came on.
-priv fn play_calls(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn play_calls(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
         announce("no door at $path")
         return
@@ -32,7 +32,7 @@ priv fn play_calls(path: str) needs { sys.Linux, std.sys.Unix, std.sys.Net, std.
     std.sys.Net.close_quiet(move door)
 }
 
-fn Callee.goes_on(mut d: Callee) needs { std.sys.Net } {
+fn Callee.goes_on(mut d: Callee) needs { std.sys.Net, std.os.Libc } {
     let came = std.bytes.Bytes.new()
     let n = receive(d.socket, mut came, 65536)
     if n == 0 || n == FAILED {
@@ -81,18 +81,18 @@ fn Callee.hears(mut d: Callee, stream: u32, path: str, text: str) {
 
 fn Callee.says(mut d: Callee, stream: u32, text: str) { let _ = d.connection.write_stream(stream, std.bytes.of_str(text), b"") }
 
-fn Browser.begins(mut b: Browser, path: str, more: Vec<(str, str)>) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.begins(mut b: Browser, path: str, more: Vec<(str, str)>) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine, std.os.Libc } {
     let all: Vec<(str, str)> = [(":method", "POST"), (":scheme", "http"), (":authority", "a.test"), (":path", path.clone()), ("content-type", "application/grpc"), ("te", "trailers")]
     for one in more { all.push((one.0.clone(), one.1.clone())) }
     b.starts(all, false)
 }
 
-fn Browser.says(mut b: Browser, call: u64, text: str, is_last: bool) needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.says(mut b: Browser, call: u64, text: str, is_last: bool) needs { std.sys.Net, std.sys.Clock, tls.Engine, std.os.Libc } {
     let stream = b.heard[call].stream
     b.frame(DATA_FRAME, if is_last { 1 } else { 0 }, stream, std.bytes.of_str(text))
 }
 
-fn Browser.calls(mut b: Browser, path: str, text: str) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine } {
+fn Browser.calls(mut b: Browser, path: str, text: str) -> u64 needs { std.sys.Net, std.sys.Clock, tls.Engine, std.os.Libc } {
     let call = b.begins(path, [])
     b.says(call, text, true)
     let _ = b.answer(call)
@@ -100,7 +100,7 @@ fn Browser.calls(mut b: Browser, path: str, text: str) -> u64 needs { std.sys.Ne
 }
 
 test "calls with gRPC share a connection" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let root = std.sys.Fs.read_link("/proc/self/cwd")?
         let place = "$root/local/server-test-links"
         std.sys.Fs.remove_tree(place) ?? ()

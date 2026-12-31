@@ -220,7 +220,7 @@ priv fn Keeper.try_out(k: Keeper, state: i32) -> Option<str> needs { std.sys.Clo
 }
 
 /// What the program leaves behind if it was started by the one before it, and None otherwise.
-fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
     let .Some(word) = std.sys.Env.var(BEFORE) else { return .None }
     let words = word.split(" ")
     let file = descriptor(words, 1)
@@ -248,7 +248,7 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
 }
 
 /// Goes on where the program before has stopped. Its workers still answer until there are others.
-priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } {
+priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
     sys.Linux.call_it(b"bloodgate: parent")
     let (k, asked) = keeper_from(state)
     for one in descriptors(state) { let _ = sys.Linux.inherit(one, 0) ?? 0 }
@@ -266,7 +266,7 @@ priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.
     // A new worker must not hold this line open.
     if asked >= 0 { k.callers.push(asked) }
     let done = k.take_over()
-    let text = done.1
+    let text = done.1.clone()
     if done.0 {
         text = "${config.Options {}.product} $VERSION has taken over as process ${sys.Linux.process()}."
         k.say(.Info, text)
@@ -283,7 +283,7 @@ priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.
     k.run()
 }
 
-priv fn Keeper.first_look(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env } fails { Unfit } {
+priv fn Keeper.first_look(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
     k.arrive()?
     k.prepare()?
 }

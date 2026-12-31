@@ -119,7 +119,7 @@ BLOOD_CC=clang-16 ./build.sh      # writes build/bloodgate
 build/blood/blood test
 ```
 
-The script fetches the Blood 0.0.25 compiler and builds
+The script fetches the Blood 0.0.29 compiler and builds
 [BoringSSL](https://boringssl.googlesource.com/boringssl). `BLOOD_CC` names your clang.
 
 ## jetgate and bloodgate

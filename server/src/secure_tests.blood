@@ -47,7 +47,7 @@ priv fn answer_with_tls(side: i32, socket: i32) needs { tls.Engine, std.sys.Cloc
 }
 
 /// Plays the application with one of the certificates in `tls/tests`, each connection in a process of its own.
-priv fn play_with_tls(path: str, certificate: str) needs { sys.Linux, tls.Engine, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn play_with_tls(path: str, certificate: str) needs { sys.Linux, tls.Engine, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let side = tls.Engine.side(1, tls.ANY, b"", std.sys.Fs.read("tls/tests/$certificate.pem") ?? [], std.sys.Fs.read("tls/tests/$certificate.key") ?? [])
     let door = std.sys.Unix.listen_with_mode(path, 64, 0o666) catch { std.sys.IoError { path } => {
         announce("no door at $path")
@@ -59,13 +59,13 @@ priv fn play_with_tls(path: str, certificate: str) needs { sys.Linux, tls.Engine
             answer_with_tls(side, socket)
             let _ = sys.Linux.leave(0)
         }
-        std.sys.Net.close_quiet(std.os.from_raw(socket))
+        std.sys.Net.close_quiet(held(socket))
     }
     std.sys.Net.close_quiet(move door)
 }
 
 test "an application gets HTTPS, and only the right one" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let root = std.sys.Fs.read_link("/proc/self/cwd")?
         let place = "$root/local/server-test-secure"
         std.sys.Fs.remove_tree(place) ?? ()

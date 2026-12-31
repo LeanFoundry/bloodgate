@@ -43,7 +43,7 @@ priv fn wrong_in(page: str) -> str {
 }
 
 test "the numbers of the server are true, also after a reload and the end of a worker" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-numbers"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all(place)?

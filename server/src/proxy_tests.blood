@@ -112,7 +112,7 @@ priv fn echoes(door: str) -> bool needs { sys.Linux, std.sys.Unix, std.sys.Net }
 }
 
 test "an application answers visitors through the server" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-proxy"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all(place)?

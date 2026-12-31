@@ -3,7 +3,7 @@
 # The Blood compiler comes from BLOOD, or is fetched into build/blood. BoringSSL is built once into tls/boringssl.
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION=0.0.25
+VERSION=0.0.29
 case $(uname -m) in
     x86_64) arch=x86_64 ;;
     aarch64) arch=arm64 ;;

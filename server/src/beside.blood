@@ -199,7 +199,7 @@ priv fn with_length(head: [u8], length: u64) -> std.bytes.Bytes {
 }
 
 /// Sends a request out beside that of `j`. False if it is too long.
-priv fn Worker.send_beside(mut w: Worker, j: u64, side: Side, who: config.Beside, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.send_beside(mut w: Worker, j: u64, side: Side, who: config.Beside, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let is_question = side is .Asks(_)
     let head = w.jobs[j].visit.like(w.setup, is_question)
     let path = std.bytes.Bytes.new()
@@ -238,7 +238,7 @@ priv fn Worker.send_beside(mut w: Worker, j: u64, side: Side, who: config.Beside
 }
 
 /// Asks whether a request may pass.
-fn Worker.ask_about(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.ask_about(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let number = w.setup.config.areas[w.jobs[j].visit.area].settings
     let who: Option<config.Beside> = .None
     if w.setup.config.settings[number].ask is .Some(ask) { who = .Some(ask.who.clone()) }
@@ -247,7 +247,7 @@ fn Worker.ask_about(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, 
 }
 
 /// A request beside another one has something else for an answer than what an application says.
-fn Worker.settle_beside(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.settle_beside(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.jobs[j].visit.now = w.now
     w.jobs[j].visit.starts_at = 0
     let head = std.bytes.Bytes.new()
@@ -285,7 +285,7 @@ fn Job.keep_aside(mut job: Job, a: [u8], b: [u8]) -> bool {
 }
 
 /// A request beside another one has come to its end. `why` says what was wrong, unless somebody has said that already or all is well.
-fn Worker.is_over_beside(mut w: Worker, own: u64, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.is_over_beside(mut w: Worker, own: u64, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let .Asks(j) = w.jobs[own].side else {
         w.free_job(own)
         return
@@ -337,7 +337,7 @@ fn Worker.is_over_beside(mut w: Worker, own: u64, why: str, mut s: Scratch) need
 }
 
 /// Nobody needs the answer any more.
-fn Worker.forget_question(mut w: Worker, j: u64) needs { std.sys.Net, sys.Linux, tls.Engine } {
+fn Worker.forget_question(mut w: Worker, j: u64) needs { std.sys.Net, sys.Linux, tls.Engine, std.os.Libc } {
     let own = w.jobs[j].question
     if own == NONE { return }
     w.jobs[j].question = NONE
@@ -347,7 +347,7 @@ fn Worker.forget_question(mut w: Worker, j: u64) needs { std.sys.Net, sys.Linux,
 }
 
 /// Sends copies of a request first, and goes on with it then. Its body has to be here for that.
-fn Worker.copy_first(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.copy_first(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let area = w.jobs[j].visit.area
     let wants_body = false
     for copy in w.setup.settings_of(area).copies { if copy.with_body { wants_body = true } }
@@ -370,7 +370,7 @@ fn Worker.copy_first(mut w: Worker, j: u64, move next: Next, mut s: Scratch) nee
 }
 
 /// The body is here, or it is too large. Sends the copies, and goes on.
-fn Worker.copy_now(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.copy_now(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let next: Option<Next> = .None
     std.mem.swap(mut next, mut w.jobs[j].next)
     let .Some(then) = move next else { return }
@@ -386,7 +386,7 @@ fn Worker.copy_now(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, s
 }
 
 /// Sends copies of a request to all who want one. Nobody waits for them.
-priv fn Worker.send_copies(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.send_copies(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let copies = w.setup.settings_of(w.jobs[j].visit.area).copies.clone()
     let has_body = !w.jobs[j].visit.gets && w.jobs[j].visit.head.body != .Length(0)
     let is_here = has_body && !w.jobs[j].is_fresh && w.jobs[j].is_whole && w.jobs[j].is_in

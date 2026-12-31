@@ -20,8 +20,8 @@ priv fn first_of(path: str) -> (str, str) {
 }
 
 /// Without `has_gateways`, it is a cluster that has never heard of the Gateway API.
-priv fn answers(place: str, raw: i32, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let connection: std.os.Fd = std.os.from_raw(raw)
+priv fn answers(place: str, raw: i32, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let connection: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move connection) }
     let all = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(all.view_of().to_vec()).contains("\r\n\r\n") { if std.sys.Net.recv_upto(connection, mut all, 65536)? == 0 { return } }
@@ -77,7 +77,7 @@ priv fn answers(place: str, raw: i32, has_gateways: bool) needs { sys.Linux, std
     }
 }
 
-priv fn play_cluster(place: str, port: u16, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn play_cluster(place: str, port: u16, has_gateways: bool) needs { sys.Linux, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
     let door = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:$port")?, std.sys.ListenOptions {})?
     defer { std.sys.Net.close_quiet(move door) }
     while true {
@@ -103,7 +103,7 @@ priv fn pods(version: str, addresses: str) -> str {
 }
 
 test "what changes in a cluster arrives at the server beside it" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-ingress"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all("$place/run")?
@@ -150,7 +150,7 @@ test "what changes in a cluster arrives at the server beside it" {
 }
 
 test "a Gateway gets a service, its routes are served, and it is told so" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-gateway"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all("$place/run")?
@@ -213,7 +213,7 @@ test "a Gateway gets a service, its routes are served, and it is told so" {
 }
 
 test "Ingresses do not wait for ever for a part of the Gateway API that does not answer" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-broken"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all("$place/run")?

@@ -43,7 +43,7 @@ priv fn come_with_tls(path: str, side: i32, name: str) -> Guest needs { std.sys.
     Guest { line: -1, socket: -1 }
 }
 
-priv fn Guest.goes(guest: Guest) needs { std.sys.Net, tls.Engine } {
+priv fn Guest.goes(guest: Guest) needs { std.sys.Net, tls.Engine, std.os.Libc } {
     let _ = tls.Engine.close(guest.line)
     hang_up(guest.socket)
 }
@@ -73,7 +73,7 @@ priv fn Guest.hears(guest: Guest, most: u64) -> (str, i64) needs { std.sys.Clock
 }
 
 /// One request on a connection of its own, and all of the answer.
-priv fn ask_with_tls(path: str, side: i32, name: str, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock, tls.Engine } {
+priv fn ask_with_tls(path: str, side: i32, name: str, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock, tls.Engine, std.os.Libc } {
     let guest = come_with_tls(path, side, name)
     defer { guest.goes() }
     guest.says(request)
@@ -140,7 +140,7 @@ priv fn four_sites(place: str, all: str, word: str) -> str {
 }
 
 test "visitors come with TLS" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let root = std.sys.Fs.read_link("/proc/self/cwd")?
         let place = "$root/local/server-test-visitors"
         std.sys.Fs.remove_tree(place) ?? ()

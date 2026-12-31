@@ -13,9 +13,12 @@ priv fn failure(e: std.sys.IoError) -> i64 {
     }
 }
 
+/// A descriptor as the library wants it. The caller still owns it, so [[std.os.into_raw]] has to take it back.
+fn held(raw: i32) -> std.os.Fd needs { std.os.Libc } { std.os.from_raw(raw) }
+
 /// Sends both parts with one call.
-fn send(raw: i32, a: [u8], b: [u8]) -> i64 needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw)
+fn send(raw: i32, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let f: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.send_vectored2(f, a, b)) {
         .Ok(n) => n.to_i64()
@@ -24,8 +27,8 @@ fn send(raw: i32, a: [u8], b: [u8]) -> i64 needs { std.sys.Net } {
 }
 
 /// Adds what has come to `rx`. 0 at the end.
-fn receive(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> i64 needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw)
+fn receive(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let f: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.recv_upto(f, mut rx, most)) {
         .Ok(n) => n.to_i64()
@@ -33,10 +36,10 @@ fn receive(raw: i32, mut rx: std.bytes.Bytes, most: u64) -> i64 needs { std.sys.
     }
 }
 
-fn send_part(raw: i32, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs } {
-    let f: std.os.Fd = std.os.from_raw(raw)
+fn send_part(raw: i32, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
+    let f: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move f) }
-    let g: std.os.Fd = std.os.from_raw(file)
+    let g: std.os.Fd = held(file)
     defer { let _ = std.os.into_raw(move g) }
     match (try std.sys.Net.sendfile(f, g, at, len)) {
         .Ok(n) => n.to_i64()
@@ -45,14 +48,14 @@ fn send_part(raw: i32, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net,
 }
 
 /// Nothing more goes out, but what comes in can still be read.
-fn end_sending(raw: i32) needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw)
+fn end_sending(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    let f: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move f) }
     let _: Option<()> = try std.sys.Net.shutdown_write(f)
 }
 
-fn hang_up(raw: i32) needs { std.sys.Net } {
-    if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+fn hang_up(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    if raw >= 0 { std.sys.Net.close_quiet(held(raw)) }
 }
 
 /// Whether the system has no room for another connection now.
@@ -64,8 +67,8 @@ priv fn is_no_room(e: std.sys.IoError) -> bool {
 }
 
 /// The next connection, which never blocks. [[NO_ROOM]] if whoever waits has to wait longer.
-fn accept(listener: i32) -> i64 needs { std.sys.Net } {
-    let l: std.os.Fd = std.os.from_raw(listener)
+fn accept(listener: i32) -> i64 needs { std.sys.Net, std.os.Libc } {
+    let l: std.os.Fd = held(listener)
     defer { let _ = std.os.into_raw(move l) }
     match (try std.sys.Net.accept_nonblocking(l)) {
         .Ok(fd) => std.os.into_raw(move fd).to_i64()

@@ -221,7 +221,7 @@ fn Worker.uncount(mut w: Worker, j: u64) needs { sys.Linux } {
     w.ups_of.free(w.jobs[j].party, w.jobs[j].member)
 }
 
-fn Worker.drop_up(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine } {
+fn Worker.drop_up(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if u == NONE || w.ups[u].stage == .Free { return }
     let job = w.ups[u].job
     if job != NONE { w.jobs[job].up = NONE }
@@ -313,7 +313,7 @@ priv fn Worker.tend_waiting(mut w: Worker, j: u64) needs { std.sys.Poll } {
 }
 
 /// Takes over a request that nobody can answer at once. `at` is where its body begins in `s.rx`.
-fn Worker.hand_over(mut w: Worker, i: u64, move given: Given, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.hand_over(mut w: Worker, i: u64, move given: Given, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.new_job()
     std.mem.swap(mut w.jobs[j].visit, mut s.visit)
     w.jobs[j].client = i
@@ -338,7 +338,7 @@ fn Worker.hand_over(mut w: Worker, i: u64, move given: Given, mut s: Scratch, at
 }
 
 /// Has a request wait for something.
-priv fn Worker.wait_for(mut w: Worker, j: u64, pending: Pending, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.wait_for(mut w: Worker, j: u64, pending: Pending, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.jobs[j].pending = .Some(pending)
     match pending {
         .Turn(time) => {
@@ -354,7 +354,7 @@ priv fn Worker.wait_for(mut w: Worker, j: u64, pending: Pending, mut s: Scratch)
 }
 
 /// Its time has come. It may still have to wait for the end of others.
-priv fn Worker.take_turn(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.take_turn(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.jobs[j].visit.now = w.now
     let result = w.jobs[j].visit.take_places(w.setup)
     if result == 0 && w.jobs[j].patience > 0 {
@@ -375,7 +375,7 @@ priv fn Worker.take_turn(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.
 }
 
 /// Begins with a request that an application has to answer.
-fn Worker.take_on(mut w: Worker, j: u64, area: u64, is_other: bool, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.take_on(mut w: Worker, j: u64, area: u64, is_other: bool, mut s: Scratch, at: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let i = w.jobs[j].client
     w.jobs[j].area = area
     w.jobs[j].is_other = is_other
@@ -520,7 +520,7 @@ priv fn Worker.write_behind(mut w: Worker, file: i32, part: [u8], from: u64, j: 
 }
 
 /// Asks the application if everything is here that has to be, and otherwise waits for more of the body.
-priv fn Worker.go_on_holding(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.go_on_holding(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let i = w.jobs[j].client
     if w.jobs[j].is_cut {
         w.jobs[j].is_cut = false
@@ -548,7 +548,7 @@ priv fn Worker.go_on_holding(mut w: Worker, j: u64, mut s: Scratch) needs { std.
 }
 
 /// Finds out who may answer, and sends the request there.
-fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.ask(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     if w.jobs[j].tries == 0 && !w.jobs[j].is_again {
         w.jobs[j].began = w.now.steady
         let status = w.find_party(j)
@@ -622,7 +622,7 @@ priv fn Worker.step_out(mut w: Worker, j: u64) needs { sys.Linux } {
 }
 
 /// Sends those on their way who stand in a line and have their turn, and those away who have waited for too long.
-fn Worker.look_along(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.look_along(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     // The first one may wait for another application than the rest, or an application may have room without a request that ends there.
     let is_late = w.next_look <= w.now.steady
     w.is_called = false
@@ -658,7 +658,7 @@ fn Worker.look_along(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys
 }
 
 /// Sends a request to the one who was chosen for it.
-priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let party = w.jobs[j].party
     w.step_out(j)
     match choice {
@@ -693,7 +693,7 @@ priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) need
 }
 
 /// The same once it is clear who that is.
-priv fn Worker.go_there(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.go_there(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let party = w.jobs[j].party
     w.jobs[j].asked = w.now.steady
     w.jobs[j].tick = sys.Linux.clock()
@@ -793,7 +793,7 @@ fn Worker.new_up(mut w: Worker) -> u64 {
 }
 
 /// Opens a connection to the next address of the member.
-fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let (party, member) = (w.jobs[j].party, w.jobs[j].member)
     let raw: i32 = -1
     let is_there = false
@@ -853,7 +853,7 @@ fn Worker.dial(mut w: Worker, j: u64, mut s: Scratch) needs { std.sys.Net, std.s
 }
 
 /// The application is there. It gets the request, or a handshake in front of it.
-priv fn Worker.is_connected(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.is_connected(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     let side = w.jobs[j].side_of_tls
     if side < 0 {
@@ -874,7 +874,7 @@ priv fn Worker.is_connected(mut w: Worker, u: u64, mut s: Scratch) needs { std.s
 }
 
 /// Goes on with a handshake.
-priv fn Worker.shake(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.shake(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     let wanted = tls.Engine.shake(w.ups[u].line)
     if wanted == tls.DONE {
@@ -888,7 +888,7 @@ priv fn Worker.shake(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net,
 }
 
 /// The request can go out now.
-priv fn Worker.is_ready(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.is_ready(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     if w.jobs[j].is_call {
         w.is_linked(u, mut s)
@@ -940,13 +940,13 @@ priv fn alert(number: i32) -> str {
 priv const PLAIN: u64 = tls.ROOM
 
 /// Adds what an application has said to `rx`, as [[receive]] does.
-fn Worker.receive_up(mut w: Worker, u: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+fn Worker.receive_up(mut w: Worker, u: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     let (fd, line) = (w.ups[u].fd, w.ups[u].line)
     if fd < 0 { w.links.read(w.ups[u], mut rx) } else { w.hear_socket(fd, line, mut rx) }
 }
 
 /// The same for a connection with this socket, which is encrypted if it has a line.
-fn Worker.hear_socket(mut w: Worker, fd: i32, line: i32, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+fn Worker.hear_socket(mut w: Worker, fd: i32, line: i32, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if line < 0 { return receive(fd, mut rx, CHUNK) }
     if w.plain.is_empty() { w.plain = Vec.filled(PLAIN, 0) }
     let came = tls.Engine.read(line, mut w.plain)
@@ -955,13 +955,13 @@ fn Worker.hear_socket(mut w: Worker, fd: i32, line: i32, mut rx: std.bytes.Bytes
 }
 
 /// Sends both parts to an application, as [[send]] does.
-fn send_up(up: Up, mut links: Links, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+fn send_up(up: Up, mut links: Links, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if up.fd < 0 { return links.write(up, a, b) }
     if up.line < 0 { send(up.fd, a, b) } else { tls.Engine.write(up.line, a, b) }
 }
 
 /// Sends a part of a file to an application.
-priv fn Worker.send_part_up(mut w: Worker, u: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine } {
+priv fn Worker.send_part_up(mut w: Worker, u: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine, std.os.Libc } {
     if w.ups[u].line < 0 && w.ups[u].fd >= 0 { return send_part(w.ups[u].fd, file, at, if len < TURN { len } else { TURN }) }
     if w.plain.is_empty() { w.plain = Vec.filled(PLAIN, 0) }
     let count = sys.Linux.read_at(file, mut w.plain, at) ?? 0
@@ -970,7 +970,7 @@ priv fn Worker.send_part_up(mut w: Worker, u: u64, file: i32, at: u64, len: u64)
 }
 
 /// Nothing more goes to an application.
-priv fn end_sending_up(up: Up) needs { std.sys.Net, tls.Engine } {
+priv fn end_sending_up(up: Up) needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if up.line >= 0 { let _ = tls.Engine.end(up.line) }
     end_sending(up.fd)
 }
@@ -994,7 +994,7 @@ fn unreachable(code: i32) -> str {
 }
 
 /// Sends a request on a connection that is open.
-fn Worker.send_request(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.send_request(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     if w.jobs[j].request.is_empty() {
         let has_body = !w.jobs[j].visit.gets && w.jobs[j].visit.head.body != .Length(0)
@@ -1041,7 +1041,7 @@ fn Worker.send_request(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Ne
 }
 
 /// Sends more of a request.
-priv fn Worker.flush_up(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.flush_up(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     while true {
         let held = w.ups[u].tx.len() - w.ups[u].gone
@@ -1075,7 +1075,7 @@ priv fn Worker.flush_up(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.N
 }
 
 /// An application takes nothing more. It may have answered all the same.
-priv fn Worker.broken(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.broken(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     w.ups[u].tx.clear()
     w.ups[u].gone = 0
@@ -1089,7 +1089,7 @@ priv fn Worker.broken(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net
 }
 
 /// A member has not answered as it should. Another one is asked if that is allowed, and otherwise the visitor learns of it.
-fn Worker.fault(mut w: Worker, j: u64, status: u16, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.fault(mut w: Worker, j: u64, status: u16, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let (party, member) = (w.jobs[j].party, w.jobs[j].member)
     let up = w.jobs[j].up
     let was_sent = up != NONE && w.ups[up].stage == .Busy && !w.jobs[j].is_refused
@@ -1144,7 +1144,7 @@ priv fn Worker.may_go_on(w: Worker, j: u64, status: u16, was_sent: bool) -> bool
 }
 
 /// The visitor gets something else than what an application says.
-fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.uncount(j)
     w.leave_dial(j)
     w.drop_up(w.jobs[j].up)
@@ -1228,7 +1228,7 @@ fn Worker.settle(mut w: Worker, j: u64, move next: Next, mut s: Scratch) needs {
 }
 
 /// Sends something to a visitor, behind what waits for it already. False if the visitor is gone.
-fn Worker.pass(mut w: Worker, i: u64, a: [u8], b: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine } {
+fn Worker.pass(mut w: Worker, i: u64, a: [u8], b: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine, std.os.Libc } {
     let all = a.len() + b.len()
     if all == 0 { return true }
     let took: u64 = 0
@@ -1274,7 +1274,7 @@ priv fn Worker.keep_for(mut w: Worker, i: u64, part: [u8]) needs { std.sys.Fs, s
 }
 
 /// Something has happened on a connection to an application.
-fn Worker.on_up(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.on_up(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     if u >= w.ups.len() { return }
     match w.ups[u].stage {
         .Free => ()
@@ -1308,8 +1308,8 @@ fn Worker.on_up(mut w: Worker, u: u64, event: std.sys.PollEvent, mut s: Scratch)
 }
 
 /// 0 if the connection is there, or why it is not.
-fn connected(raw: i32) -> i32 needs { std.sys.Net } {
-    let f: std.os.Fd = std.os.from_raw(raw)
+fn connected(raw: i32) -> i32 needs { std.sys.Net, std.os.Libc } {
+    let f: std.os.Fd = held(raw)
     defer { let _ = std.os.into_raw(move f) }
     match (try std.sys.Net.connect_finish(f)) {
         .Ok(_) => 0
@@ -1321,14 +1321,14 @@ fn connected(raw: i32) -> i32 needs { std.sys.Net } {
 }
 
 /// A connection that nobody uses has said something or has ended.
-fn Worker.forget_idle(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine } {
+fn Worker.forget_idle(mut w: Worker, u: u64) needs { std.sys.Net, tls.Engine, std.os.Libc } {
     let (party, member) = (w.ups[u].party, w.ups[u].member)
     w.ups_of.parties[party].members[member].idle.retain({ other => other != u })
     w.drop_up(u)
 }
 
 /// Reads what an application says. `is_last` if nothing can be sent to it any more.
-priv fn Worker.read_up(mut w: Worker, u: u64, is_last: bool, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.read_up(mut w: Worker, u: u64, is_last: bool, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     // An encrypted part is never as long as the room for it.
     let enough = if w.ups[u].line < 0 { CHUNK } else { CHUNK / 2 }
@@ -1374,7 +1374,7 @@ priv fn Worker.read_up(mut w: Worker, u: u64, is_last: bool, mut s: Scratch) nee
 }
 
 /// The connection has ended before there was an answer.
-priv fn Worker.no_answer(mut w: Worker, u: u64, before: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.no_answer(mut w: Worker, u: u64, before: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     if w.ups[u].is_old && before == 0 && !w.jobs[j].is_again && w.jobs[j].can_repeat(w.setup.settings_of(w.jobs[j].area)) {
         // It was open for a while, and the application has closed it just now. That says nothing about how it is.
@@ -1394,7 +1394,7 @@ priv fn Worker.no_answer(mut w: Worker, u: u64, before: u64, mut s: Scratch) nee
 priv const WITH_A_FILE: [str; 5] = ["content-type", "content-disposition", "set-cookie", "cache-control", "expires"]
 
 /// Reads the head of an answer in `s.rx`, and passes it on with what follows. False if there is nothing more to read.
-priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     let i = w.jobs[j].client
     let at: u64 = 0
@@ -1496,7 +1496,7 @@ priv fn Worker.read_head(mut w: Worker, u: u64, mut s: Scratch) -> bool needs { 
 }
 
 /// Gives a connection back whose answer nobody wants, if all of it is here. `here` bytes have come, whose head is in `s.head`.
-priv fn Worker.leave_up(mut w: Worker, u: u64, here: u64) needs { std.sys.Net, sys.Linux, tls.Engine } {
+priv fn Worker.leave_up(mut w: Worker, u: u64, here: u64) needs { std.sys.Net, sys.Linux, tls.Engine, std.os.Libc } {
     let _ = here
     w.uncount(w.ups[u].job)
     w.drop_up(u)
@@ -1593,7 +1593,7 @@ priv fn Worker.begin_answer(mut w: Worker, u: u64, at: u64, mut s: Scratch) need
 }
 
 /// Passes a part of an answer on that begins at `from` in `s.rx`, behind what is in `s.out`. False if nothing more comes.
-priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     let i = w.jobs[j].client
     let here = s.rx.view_of()[from..]
@@ -1699,7 +1699,7 @@ priv fn Worker.read_body(mut w: Worker, u: u64, from: u64, mut s: Scratch) -> bo
 priv const SPARE_TIME: u64 = 1000
 
 /// All of an answer is here. Its connection may serve the next request.
-priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Net, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     w.jobs[j].is_over = true
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
@@ -1724,7 +1724,7 @@ priv fn Worker.release(mut w: Worker, u: u64, has_more: bool) needs { std.sys.Ne
 }
 
 /// An application has closed its side.
-priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.ups[u].job
     let i = w.jobs[j].client
     if w.jobs[j].rest is .Tunnel && i != NONE {
@@ -1761,7 +1761,7 @@ priv fn Worker.ended(mut w: Worker, u: u64, is_clean: bool, mut s: Scratch) need
 }
 
 /// An application has broken off. The visitor gets what is here, and sees that something is missing.
-fn Worker.cut(mut w: Worker, j: u64, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.cut(mut w: Worker, j: u64, reason: Reason, why: str, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let i = w.jobs[j].client
     w.tally.failed(w.setup, w.jobs[j].party, w.jobs[j].member, reason)
     w.jobs[j].visit.now = w.now
@@ -1786,7 +1786,7 @@ fn Worker.cut(mut w: Worker, j: u64, reason: Reason, why: str, mut s: Scratch) n
 
 /// The visitor has all that the application had to say. True if the tunnel is over with that: the visitor has nothing more to say either,
 /// or cannot, because a stream of HTTP/2 that has ended takes nothing more.
-priv fn Worker.end_tunnel_side(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.end_tunnel_side(mut w: Worker, i: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     end_sending_to(w.clients[i], mut w.carriers)
     let j = w.clients[i].job
     if w.clients[i].stream == 0 && !w.jobs[j].visitor_done { return false }
@@ -1794,7 +1794,7 @@ priv fn Worker.end_tunnel_side(mut w: Worker, i: u64) -> bool needs { std.sys.Ne
     true
 }
 
-fn Worker.end_tunnel(mut w: Worker, j: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.end_tunnel(mut w: Worker, j: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.jobs[j].is_over = true
     w.jobs[j].visit.reply.whole = w.now.steady - w.jobs[j].asked
     w.close(w.jobs[j].client)
@@ -1809,7 +1809,7 @@ priv fn Worker.silence(w: Worker, j: u64) -> u64 {
 }
 
 /// Everything that waited for the visitor has left, and the request is not over yet.
-fn Worker.has_passed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.has_passed(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.clients[i].job
     if w.jobs[j].pending.is_some() {
         w.tend(j)
@@ -1842,7 +1842,7 @@ fn Worker.end_job(mut w: Worker, i: u64) needs { std.sys.Net, std.sys.Fs, sys.Li
 }
 
 /// A visitor has left before its request was over.
-fn Worker.abandon(mut w: Worker, i: u64, missed: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.abandon(mut w: Worker, i: u64, missed: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.clients[i].job
     if j == NONE { return }
     w.clients[i].job = NONE
@@ -1866,7 +1866,7 @@ fn Worker.abandon(mut w: Worker, i: u64, missed: u64) needs { std.sys.Net, std.s
 }
 
 /// A visitor whose request an application works on has sent something.
-fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.clients[i].job
     let u = w.jobs[j].up
     if w.jobs[j].rest is .Tunnel {
@@ -1930,7 +1930,7 @@ fn Worker.hear(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.s
 }
 
 /// Sends what is in `s.out` to an application.
-priv fn Worker.to_app(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.to_app(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let sent = send_up(w.ups[u], mut w.links, s.out.view_of(), b"")
     if sent == FAILED {
         w.broken(u, mut s)
@@ -1942,7 +1942,7 @@ priv fn Worker.to_app(mut w: Worker, u: u64, mut s: Scratch) needs { std.sys.Net
     w.tend(w.ups[u].job)
 }
 
-priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.clients[i].job
     let u = w.jobs[j].up
     s.out.clear()
@@ -1967,7 +1967,7 @@ priv fn Worker.hear_tunnel(mut w: Worker, i: u64, mut s: Scratch) needs { std.sy
 }
 
 /// The time of a visitor is over whose request an application works on.
-fn Worker.is_late(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.is_late(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     let j = w.clients[i].job
     w.clients[i].due = NEVER
     match w.jobs[j].pending {
@@ -1999,7 +1999,7 @@ fn Worker.is_late(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, st
 }
 
 /// Does something about every application that has taken too long.
-fn Worker.look_at_ups(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.look_at_ups(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     for j in 0..w.jobs.len() {
         if w.jobs[j].is_nameless { if w.jobs[j].is_call { w.call(j, mut s) } else { w.dial(j, mut s) } }
         if w.jobs[j].deadline <= w.now.steady { w.is_call_late(j, mut s) } else if w.jobs[j].deadline < w.soonest { w.soonest = w.jobs[j].deadline }

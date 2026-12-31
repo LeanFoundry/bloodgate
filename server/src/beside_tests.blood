@@ -52,7 +52,7 @@ priv fn heard(notes: str, number: u64) -> str needs { std.sys.Fs, std.sys.Clock 
     "nothing came"
 }
 
-priv fn start(place: str, lines: str) -> Vec<i32> needs { sys.Linux, tls.Engine, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio } {
+priv fn start(place: str, lines: str) -> Vec<i32> needs { sys.Linux, tls.Engine, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc } {
     std.sys.Fs.remove_tree(place) ?? ()
     std.sys.Fs.make_dir_all(place) ?? ()
     std.sys.write_text("$place/a.conf", "workers 1\nuser root\nhttp://a.test {\n listen unix:$place/door\n$lines}\n") ?? ()
@@ -76,7 +76,7 @@ priv fn start(place: str, lines: str) -> Vec<i32> needs { sys.Linux, tls.Engine,
 priv fn stop(processes: [i32]) needs { sys.Linux } { for one in processes { if one > 0 { let _ = sys.Linux.kill(one, sys.KILL) ?? 0 } } }
 
 test "a request passes after a yes, and otherwise the visitor hears what was said" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-ask"
         let door = "$place/door"
         let lines = " ask unix:$place/gate:/verify { pass X-Name; set {who} {app.header.x-name} }\n app unix:$place/app\n /open/* ask off\n /away/* ask unix:$place/nobody:/verify\n /said respond 200 said\n /who/* app-header X-Who {who}\n /own/* errors 401 https://login.test/?rd={uri}\n /any/* { need any; allow 127.0.0.2; deny all }\n"
@@ -135,7 +135,7 @@ test "a request passes after a yes, and otherwise the visitor hears what was sai
 }
 
 test "a second application gets copies, and nobody waits for it" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-copy"
         let door = "$place/door"
         let lines = " copy unix:$place/second\n app unix:$place/app\n /none/* copy off\n /said respond 200 said\n /closed/* deny all\n /short/* { copy off; copy unix:$place/second without body }\n /other/* { copy off; copy /new/place }\n /new/* { internal; app unix:$place/second:/moved/ }\n"

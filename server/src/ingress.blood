@@ -134,7 +134,7 @@ fn followed_by(args: [str]) -> Followed fails { Unfit } {
 }
 
 /// Follows the cluster until somebody ends it. Returns what the program leaves behind.
-fn follow(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine } {
+fn follow(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } {
     let wanted = followed_by(args) catch { Unfit { why } => {
         announce(why)
         return 2
@@ -176,7 +176,7 @@ priv fn begin_following(wanted: Followed) -> Follower needs { std.sys.Net, std.s
 
 priv fn Follower.say(f: Follower, level: Level, line: str) needs { std.sys.Clock, sys.Linux } { report(f.wanted.is_json, level, line) }
 
-priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } fails { std.sys.IoError } {
+priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } fails { std.sys.IoError } {
     // The first process of a container ends by no signal that it does not ask for.
     let signals = sys.Linux.signals() catch { std.os.Errno { code } => { fail std.sys.io_of(code, "") } }
     std.sys.Poll.register(mut f.poll, signals, std.sys.Token { raw: SIGNALS }, wants(R))?
@@ -234,7 +234,7 @@ priv fn Follower.is_needed(f: Follower, n: u64) -> bool {
 }
 
 /// Goes on without the Gateway API, and asks for it again later. Ingresses do not depend on it.
-priv fn Follower.goes_without(mut f: Follower, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.goes_without(mut f: Follower, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     if why != "" && why != f.without { f.say(.Info, "Gateways are not followed: $why") }
     f.without = why.clone()
     if f.cluster.has_gateways { f.changed() }
@@ -268,7 +268,7 @@ priv fn Follower.waits_until(mut f: Follower, time: u64) {
 }
 
 /// Ends a connection. The next one begins after so many thousandths of a second.
-priv fn Follower.rest(mut f: Follower, n: u64, pause: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Engine } {
+priv fn Follower.rest(mut f: Follower, n: u64, pause: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Engine, std.os.Libc } {
     if f.callers[n].line >= 0 { let _ = tls.Engine.close(f.callers[n].line) }
     if f.callers[n].fd >= 0 {
         std.sys.Poll.deregister(mut f.poll, f.callers[n].fd) ?? ()
@@ -281,7 +281,7 @@ priv fn Follower.rest(mut f: Follower, n: u64, pause: u64) needs { std.sys.Net, 
     f.callers[n].next = steady() + pause
 }
 
-priv fn Follower.fails(mut f: Follower, n: u64, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.fails(mut f: Follower, n: u64, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     let failures = f.callers[n].failures + 1
     if n == WRITER && f.writing is .Some(write) { failures = (f.refusals.lookup(write.what) ?? (0, 0)).0 + 1 }
     f.callers[n].failures = failures
@@ -309,7 +309,7 @@ priv fn Follower.fails(mut f: Follower, n: u64, why: str) needs { std.sys.Net, s
 
 priv fn called(kind: controller.Kind) -> str { match kind { .Ingresses => "Ingresses", .Services => "Services", .Slices => "EndpointSlices", .Secrets => "Secrets", .Classes => "GatewayClasses", .Gateways => "Gateways", .HttpRoutes => "HTTPRoutes", .Grants => "ReferenceGrants", .Namespaces => "Namespaces" } }
 
-priv fn Follower.begin(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.begin(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     let (kind, now) = (f.callers[n].kind, steady())
     let request = "GET ${kind.path(f.wanted.space, f.callers[n].list.more, f.callers[n].version)} HTTP/1.1\r\n"
     let body = ""
@@ -351,7 +351,7 @@ priv fn Follower.watch(mut f: Follower, n: u64, bits: u8) needs { std.sys.Poll }
 }
 
 /// Something has happened on a connection.
-priv fn Follower.go_on(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.go_on(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     if f.callers[n].stage == .Connecting {
         let code = connected(f.callers[n].fd)
         if code == std.os.EAGAIN || code == std.os.EINPROGRESS { return }
@@ -395,7 +395,7 @@ priv fn Follower.go_on(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs,
     if f.callers[n].stage == .Talking { f.talks(n) }
 }
 
-priv fn Follower.talks(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.talks(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     let (fd, line) = (f.callers[n].fd, f.callers[n].line)
     while !f.callers[n].out.is_empty() {
         let sent = if line < 0 { send(fd, f.callers[n].out.view_of(), b"") } else { tls.Engine.write(line, f.callers[n].out.view_of(), b"") }
@@ -428,7 +428,7 @@ priv fn Follower.talks(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs,
 }
 
 /// Takes what an answer has said so far.
-priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine } {
+priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } {
     let status = f.callers[n].talk.status
     let (is_over, is_bad, kind) = (f.callers[n].talk.is_over, f.callers[n].talk.is_bad, f.callers[n].kind)
     if f.callers[n].is_watching && status == 200 {

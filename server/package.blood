@@ -3,6 +3,8 @@ Package {
     name: "bloodgate"
     src: "src"
     entry: "bloodgate.main"
+    // Only for descriptors that come as numbers, in `held`.
+    ffi: Ffi {}
     deps: [
         Dep { name: "compress" }
         Dep { name: "config", caps: [.Fs] }

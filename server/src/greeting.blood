@@ -2,7 +2,7 @@
 namespace bloodgate
 
 /// Goes on with the greeting of a visitor at a door for TLS.
-fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     if w.clients[i].line < 0 {
         let kind = tls.Engine.begins(w.clients[i].fd)
         if kind.to_i64() == tls.BLOCKED { return }
@@ -42,7 +42,7 @@ fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.
 }
 
 /// From now on requests come, and the first one is often here already.
-priv fn Worker.has_greeted(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+priv fn Worker.has_greeted(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     w.clients[i].phase = .Idle
     w.watch(i, R)
     w.limit(i, if w.is_leaving { MOMENT } else { w.clients[i].limits.first() })
@@ -92,7 +92,7 @@ priv fn Worker.decrypt(mut w: Worker, i: u64) -> i64 needs { tls.Engine } {
 }
 
 /// Adds what a visitor has sent to `rx`, as [[receive]] does.
-fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine } {
+fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if w.clients[i].stream != 0 { return w.carriers.all[w.clients[i].carrier].connection.read_stream(w.clients[i].stream, mut rx, CHUNK) }
     if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut rx, CHUNK) }
     let came = w.decrypt(i)
@@ -101,7 +101,7 @@ fn Worker.receive_from(mut w: Worker, i: u64, mut rx: std.bytes.Bytes) -> i64 ne
 }
 
 /// Adds it to what it has sent before.
-fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.Engine } {
+fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if w.clients[i].stream != 0 { return w.carriers.all[w.clients[i].carrier].connection.read_stream(w.clients[i].stream, mut w.clients[i].rx, CHUNK) }
     if w.clients[i].line < 0 { return receive(w.clients[i].fd, mut w.clients[i].rx, CHUNK) }
     let came = w.decrypt(i)
@@ -110,17 +110,17 @@ fn Worker.receive_more(mut w: Worker, i: u64) -> i64 needs { std.sys.Net, tls.En
 }
 
 /// Sends both parts to a visitor, as [[send]] does.
-fn send_to(client: Client, mut carriers: Carriers, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+fn send_to(client: Client, mut carriers: Carriers, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if client.stream != 0 { carriers.write(client, a, b) } else { send_plainly(client, a, b) }
 }
 
 /// The same for a visitor with a connection of its own.
-fn send_plainly(client: Client, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine } {
+fn send_plainly(client: Client, a: [u8], b: [u8]) -> i64 needs { std.sys.Net, tls.Engine, std.os.Libc } {
     if client.line < 0 { send(client.fd, a, b) } else { tls.Engine.write(client.line, a, b) }
 }
 
 /// Sends a part of a file to a visitor.
-fn Worker.send_part_to(mut w: Worker, i: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine } {
+fn Worker.send_part_to(mut w: Worker, i: u64, file: i32, at: u64, len: u64) -> i64 needs { std.sys.Net, std.sys.Fs, sys.Linux, tls.Engine, std.os.Libc } {
     let is_stream = w.clients[i].stream != 0
     if !is_stream && w.clients[i].line < 0 { return send_part(w.clients[i].fd, file, at, len) }
     if w.plain.is_empty() { w.plain = Vec.filled(tls.ROOM, 0) }

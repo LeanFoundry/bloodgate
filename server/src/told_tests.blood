@@ -76,7 +76,7 @@ priv fn after_head(answer: str) -> str {
 }
 
 test "a server in front says who comes" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let root = std.sys.Fs.read_link("/proc/self/cwd")?
         let place = "$root/local/server-test-told"
         std.sys.Fs.remove_tree(place) ?? ()

@@ -50,7 +50,7 @@ priv fn who(door: str, count: u64) -> str needs { sys.Linux, std.sys.Unix, std.s
 }
 
 test "checks say who gets requests" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-checks"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all(place)?

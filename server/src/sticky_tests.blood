@@ -56,7 +56,7 @@ priv fn visits(door: str, path: str, cookies: str) -> (str, str) needs { sys.Lin
 }
 
 /// Starts a server whose messages go to a file.
-priv fn keeps(place: str) -> i32 needs { sys.Linux, tls.Engine, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.os.Errno, std.Malformed } {
+priv fn keeps(place: str) -> i32 needs { sys.Linux, tls.Engine, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.os.Libc } fails { std.os.Errno, std.Malformed } {
     let keeper = sys.Linux.fork()?
     if keeper == 0 {
         let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str("$place/said"), sys.TO_ADD)?, 2)?
@@ -66,7 +66,7 @@ priv fn keeps(place: str) -> i32 needs { sys.Linux, tls.Engine, std.sys.Fs, std.
 }
 
 test "a visitor stays with the one that has answered first, also when it is paused or has no room" {
-    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-sticky"
         std.sys.Fs.remove_tree(place) ?? ()
         std.sys.Fs.make_dir_all(place)?

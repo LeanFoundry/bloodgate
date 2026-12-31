@@ -64,7 +64,7 @@ priv fn open_one(address: std.sys.SocketAddr, is_shared: bool) -> i32 needs { st
 }
 
 /// One socket for each worker at the same address. Another server of ours would share the port without a word, so one is tried alone first.
-priv fn open_all(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, sys.Linux } fails { std.sys.IoError } {
+priv fn open_all(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, sys.Linux, std.os.Libc } fails { std.sys.IoError } {
     hang_up(open_one(address, false)?)
     let sockets: Vec<i32> = [open_one(address, true)?]
     let own = address
@@ -81,7 +81,7 @@ priv fn open_all(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAd
     (own, sockets)
 }
 
-priv fn patiently(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, std.sys.Clock, sys.Linux } fails { std.sys.IoError } {
+priv fn patiently(address: std.sys.SocketAddr, workers: u64) -> (std.sys.SocketAddr, Vec<i32>) needs { std.sys.Net, std.sys.Clock, sys.Linux, std.os.Libc } fails { std.sys.IoError } {
     for _ in 1..TRIES {
         match (try open_all(address, workers)) {
             .Ok(found) => { return move found }
@@ -126,7 +126,7 @@ priv fn open_local(path: str) -> i32 needs { std.sys.Unix, std.sys.Net, std.sys.
 
 /// Opens what a configuration wants. Doors that are open already stay so, and those that are new have a place behind `before.len()`.
 /// If one cannot be opened, all is as it was.
-fn open_doors(model: config.Config, before: Vec<Door>, workers: u64) -> Vec<Door> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Shut } {
+fn open_doors(model: config.Config, before: Vec<Door>, workers: u64) -> Vec<Door> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux, std.os.Libc } fails { Shut } {
     let all: Vec<Door> = []
     match (try add_doors(model, before, workers, mut all)) {
         .Ok(_) => all
@@ -142,7 +142,7 @@ fn has_door(doors: Vec<Door>, wanted: str) -> bool {
     false
 }
 
-priv fn add_doors(model: config.Config, before: Vec<Door>, workers: u64, mut all: Vec<Door>) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Shut } {
+priv fn add_doors(model: config.Config, before: Vec<Door>, workers: u64, mut all: Vec<Door>) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, sys.Linux, std.os.Libc } fails { Shut } {
     for listener in 0..model.listeners.len() {
         let address: view config.Address = model.listeners[listener].address
         if address is .Unix(path) {
@@ -185,14 +185,14 @@ priv fn take_known(before: Vec<Door>, wanted: str, listener: u64, mut all: Vec<D
 }
 
 /// Nobody comes in here any more.
-fn Door.close(door: Door) needs { std.sys.Net, std.sys.Fs } {
+fn Door.close(door: Door) needs { std.sys.Net, std.sys.Fs, std.os.Libc } {
     for socket in door.sockets { hang_up(socket) }
     if door.path is .Some(path) { std.sys.Fs.remove(path) ?? () }
 }
 
 /// What one of so many workers gets of the doors. It closes the sockets of the others, or visitors would still get in there once the others
 /// have left. After a restart there may be fewer workers than sockets. Visitors wait at all of them, so some workers get several.
-fn ears(doors: Vec<Door>, worker: u64, workers: u64) -> Vec<Ear> needs { std.sys.Net } {
+fn ears(doors: Vec<Door>, worker: u64, workers: u64) -> Vec<Ear> needs { std.sys.Net, std.os.Libc } {
     let all: Vec<Ear> = []
     for door in doors {
         let count = door.sockets.len()

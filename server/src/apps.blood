@@ -374,7 +374,7 @@ fn Keeper.keep_paused(mut k: Keeper, next: config.Config) -> str needs { std.sys
 }
 
 /// Lets go of applications that are paused: their idle connections close, and what is under way ends if it has to.
-fn Worker.let_go(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine } {
+fn Worker.let_go(mut w: Worker, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {
     for party in 0..w.ups_of.parties.len() {
         for member in 0..w.ups_of.parties[party].members.len() {
             let health = w.ups_of.parties[party].members[member].health

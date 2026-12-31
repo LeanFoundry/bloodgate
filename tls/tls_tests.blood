@@ -6,6 +6,9 @@ priv fn side_with(checks: i32, authorities: str) -> i32 needs { Engine, std.sys.
 
 priv fn server_with(name: str) -> i32 needs { Engine, std.sys.Fs } { Engine.side(1, ANY, b"", text_of("$name.pem"), text_of("$name.key")) }
 
+/// A socket as the library wants it.
+priv fn held(raw: i32) -> std.os.Fd needs { std.os.Libc } { std.os.from_raw(raw) }
+
 /// Both ends of one connection.
 struct Ends {
     ours: i32
@@ -25,11 +28,11 @@ priv fn meet(client: i32, server: i32, name: str) -> Ends needs { Engine, std.sy
     ends
 }
 
-priv fn part(ends: Ends) needs { Engine, std.sys.Net } {
+priv fn part(ends: Ends) needs { Engine, std.sys.Net, std.os.Libc } {
     let _ = Engine.close(ends.ours)
     let _ = Engine.close(ends.theirs)
-    std.sys.Net.close_quiet(std.os.from_raw(ends.sockets.0))
-    std.sys.Net.close_quiet(std.os.from_raw(ends.sockets.1))
+    std.sys.Net.close_quiet(held(ends.sockets.0))
+    std.sys.Net.close_quiet(held(ends.sockets.1))
 }
 
 /// All that comes to a line now, and what the last read said.
@@ -45,7 +48,7 @@ priv fn all_from(line: i32) -> (std.bytes.Bytes, i64) needs { Engine } {
 }
 
 test "a certificate counts only with its authority, its name and its time" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         // Who is asked, who is trusted, with what name, and what comes of it.
         let table: Vec<(str, str, str, Option<Break>)> = [
             ("site", "ca.pem", "site.test", .None),
@@ -86,7 +89,7 @@ test "a certificate counts only with its authority, its name and its time" {
 }
 
 test "both parts of a long text arrive, however little the socket takes" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (client, server) = (side_with(CHECKED, "ca.pem"), server_with("site"))
         let ends = meet(client, server, "site.test")?
         let all = std.bytes.Bytes.new()
@@ -113,7 +116,7 @@ test "both parts of a long text arrive, however little the socket takes" {
 }
 
 test "an end that is said differs from one that is not" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (client, server) = (side_with(CHECKED, "ca.pem"), server_with("site"))
         for is_said in [true, false] {
             let ends = meet(client, server, "site.test")?
@@ -121,7 +124,7 @@ test "an end that is said differs from one that is not" {
             assert Engine.is_over(ends.ours) == 0
             assert Engine.write(ends.theirs, b"last", b" words") == 10
             if is_said { let _ = Engine.end(ends.theirs) } else {
-                let socket = std.os.from_raw(ends.sockets.1)
+                let socket = held(ends.sockets.1)
                 std.sys.Net.shutdown_write(socket) ?? ()
                 let _ = std.os.into_raw(move socket)
             }
@@ -136,7 +139,7 @@ test "an end that is said differs from one that is not" {
 }
 
 test "the next connection goes on with the session, but only to the same application" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (client, other, server) = (side_with(CHECKED, "ca.pem"), side_with(ANY, ""), server_with("site"))
         // Which side asks, by which name, and whether a session is known then.
         for (side, name, is_known) in [(client, "site.test", 0i32), (client, "site.test", 1), (client, "127.0.0.1", 0), (other, "site.test", 0), (client, "site.test", 1)] {
@@ -157,7 +160,7 @@ test "the next connection goes on with the session, but only to the same applica
 }
 
 test "files that are no good are refused" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.os.Libc } {
         let (broken, chain) = (text_of("ca.pem"), text_of("site.pem"))
         broken[30] = 'A'
         broken[31] = 'A'
@@ -176,7 +179,7 @@ test "files that are no good are refused" {
 }
 
 test "somebody who speaks no TLS is known as such" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         for (said, why) in [("HTTP/1.1 400 Bad Request\r\n\r\n", Break.NotTls), ("", Break.Closed)] {
             let (a, b) = std.sys.Unix.pair()?
             let line = Engine.open(side_with(ANY, ""), std.os.into_raw(move a), b"a.test", b"")
@@ -222,7 +225,7 @@ priv fn rules_for(side: i32, oldest: i32, newest: i32, is_safe: i32, ciphers: st
 }
 
 test "each name has its own certificate and rules" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (client, front) = (side_with(CHECKED, "ca.pem"), front())
         let (usual, old, safe, wrong) = (server_with("site"), server_with("site"), server_with("site"), server_with("self"))
         assert rules_for(usual, 12, 13, 0, "") == 0
@@ -251,7 +254,7 @@ test "each name has its own certificate and rules" {
 }
 
 test "a site can want to know who comes" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (stranger, front) = (side_with(CHECKED, "ca.pem"), front())
         let friend = Engine.side(0, CHECKED, text_of("ca.pem"), text_of("site.pem"), text_of("site.key"))
         let liar = Engine.side(0, CHECKED, text_of("ca.pem"), text_of("self.pem"), text_of("self.key"))
@@ -273,7 +276,7 @@ test "a site can want to know who comes" {
 }
 
 test "a ticket is good for a day at most, at every site with the same rules" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let (client, front) = (side_with(CHECKED, "ca.pem"), front())
         let (one, same, strict) = (server_with("site"), server_with("site"), Engine.side(1, CHECKED, text_of("ca.pem"), text_of("site.pem"), text_of("site.key")))
         let half_a_day: i64 = 43200
@@ -292,10 +295,10 @@ test "a ticket is good for a day at most, at every site with the same rules" {
 }
 
 test "what a visitor hears after the handshake comes without a question" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let ends = meet_front(side_with(CHECKED, "ca.pem"), front(), "site.test", [("site.test", server_with("site"))])?
         let more = std.bytes.Bytes.new()
-        let socket = std.os.from_raw(ends.sockets.0)
+        let socket = held(ends.sockets.0)
         assert (std.sys.Net.recv_upto(socket, mut more, 1000) ?? 0) > 0
         let _ = std.os.into_raw(move socket)
         part(ends)
@@ -303,7 +306,7 @@ test "what a visitor hears after the handshake comes without a question" {
 }
 
 test "the rest of a text may come in smaller parts than it did at first" {
-    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live } {
+    provide { Engine, std.sys.SystemFs, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let ends = meet(side_with(CHECKED, "ca.pem"), server_with("site"), "site.test")?
         let all = std.bytes.Bytes.new()
         for i in 0u64..700_000 { all.push_byte((i * 31 % 251).to_u8()) }

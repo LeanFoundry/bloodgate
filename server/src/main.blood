@@ -2,17 +2,17 @@ namespace bloodgate
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let folder: Option<str> = try std.sys.Fs.read_link("/proc/self/cwd")
-    provide { sys.Linux, tls.Engine } { if followed() is .Some(code) { return code } }
+    provide { sys.Linux, std.os.Libc, tls.Engine } { if followed() is .Some(code) { return code } }
     let args: Vec<str> = []
     for word in std.os.args() { args.push(copied(word)) }
     if served(args, folder ?? "/") is .Some(path) {
-        provide { sys.Linux, tls.Engine } { return keep(path) }
+        provide { sys.Linux, std.os.Libc, tls.Engine } { return keep(path) }
     }
     if !args.is_empty() && args[0] == "ingress" && !args.contains("--help") && !args.contains("-h") {
-        provide { sys.Linux, tls.Engine } { return follow(args[1..args.len()]) }
+        provide { sys.Linux, std.os.Libc, tls.Engine } { return follow(args[1..args.len()]) }
     }
     let answered = Answered {}
-    provide { sys.Linux, tls.Engine } { answered = answer(args, folder ?? "/") }
+    provide { sys.Linux, std.os.Libc, tls.Engine } { answered = answer(args, folder ?? "/") }
     // Somebody who closes the other end, like `head`, has read enough.
     let _: Option<()> = try std.sys.Stdio.write_out(answered.out)
     let _: Option<()> = try std.sys.Stdio.write_err_bytes(answered.err)
