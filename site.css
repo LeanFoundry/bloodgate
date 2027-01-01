@@ -70,8 +70,8 @@ pre code{font-size:1em}pre b{font-weight:400;color:#ff9dae}
 .proof{margin-top:4.5rem;display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:2rem 4rem;align-items:center}
 .proof h3{font-size:1.8rem;margin-bottom:.4rem}.proof p{color:var(--soft)}
 .tests{display:grid;grid-template-columns:repeat(18,minmax(0,1fr));gap:clamp(.25rem,.6vw,.7rem)}
-.tests i,.key i{aspect-ratio:1;border-radius:50%;background:radial-gradient(circle,#74091c 0 24%,#b3203b 46%,var(--blood) 72%)}
-.tests .more,.key .more{background:radial-gradient(circle,#1f4059 0 24%,#4577a0 46%,var(--vein) 72%)}
+.tests i,.key i{aspect-ratio:1;border-radius:50%;background:radial-gradient(circle,#135233 0 24%,#2f9460 46%,#1f7a4d 72%)}
+.tests .more,.key .more{background:radial-gradient(circle,#6fb48e 0 24%,#b4e0c6 46%,#94cfae 72%)}
 .key{display:flex;flex-wrap:wrap;gap:.4rem 1.75rem;margin-top:1rem}
 .key li{display:flex;align-items:center;gap:.55rem}.key i{width:1.1rem}
 .two{margin-top:4.5rem;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2.5rem 4rem}
