@@ -1,0 +1,59 @@
+{
+ "date": "2027-01-01",
+ "versions": {
+  "bloodgate": "0.5.0",
+  "NGINX Ingress Controller": "5.8.2",
+  "Traefik": "3.8.3"
+ },
+ "rounds": 5,
+ "seconds": 2,
+ "rest_mb": {
+  "bloodgate": 5.9,
+  "NGINX Ingress Controller": 83.9,
+  "Traefik": 112.1
+ },
+ "rows": [
+  {
+   "load": "HTTP/1.1",
+   "server": "bloodgate",
+   "rate": 25419,
+   "spread": 7,
+   "memory_mb": 6.1
+  },
+  {
+   "load": "HTTP/1.1",
+   "server": "NGINX Ingress Controller",
+   "rate": 18577,
+   "spread": 9,
+   "memory_mb": 84.5
+  },
+  {
+   "load": "HTTP/1.1",
+   "server": "Traefik",
+   "rate": 7135,
+   "spread": 10,
+   "memory_mb": 135.2
+  },
+  {
+   "load": "HTTP/2, encrypted",
+   "server": "bloodgate",
+   "rate": 33416,
+   "spread": 9,
+   "memory_mb": 9.0
+  },
+  {
+   "load": "HTTP/2, encrypted",
+   "server": "NGINX Ingress Controller",
+   "rate": 24915,
+   "spread": 7,
+   "memory_mb": 97.1
+  },
+  {
+   "load": "HTTP/2, encrypted",
+   "server": "Traefik",
+   "rate": 6336,
+   "spread": 3,
+   "memory_mb": 214.1
+  }
+ ]
+}

@@ -37,7 +37,7 @@ int main(int c, char **v) {
     end_n = sprintf(end, "%se\r\ndata: [DONE]\n\n\r\n0\r\n\r\n", event);
     int s = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1, e = epoll_create1(0);
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, 4);
-    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(atoi(v[1])), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(atoi(v[1])), .sin_addr.s_addr = c > 2 ? inet_addr(v[2]) : htonl(INADDR_LOOPBACK)};
     if (c < 2 || bind(s, (void *)&a, sizeof a) || listen(s, 4096)) return 1;
     struct epoll_event w = {.events = EPOLLIN, .data.fd = s}, got[256];
     epoll_ctl(e, EPOLL_CTL_ADD, s, &w);
