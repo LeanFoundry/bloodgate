@@ -3,7 +3,7 @@ namespace bloodgate
 
 test "what follows the Ingresses says what it does not understand" {
     let why: fn([str]) -> str = { args => match (try followed_by(args)) { .Ok(_) => "", .Err(e) => e.why } }
-    assert why(["--class", "x", "--once", "--address", "10.0.0.1", "--address", "a.test", "--publish-service", "a/b", "--certificate", "a/b"]) == ""
+    assert why(["--class", "x", "--once", "--external-names", "--address", "10.0.0.1", "--address", "a.test", "--publish-service", "a/b", "--certificate", "a/b"]) == ""
     assert why(["--clas", "x"]) == "\"bloodgate ingress\" has no use for \"--clas\". See: bloodgate help ingress"
     assert why(["--class"]).starts_with("--class needs a value") && why(["--class", "--once"]).starts_with("--class needs a value")
     assert why(["--certificate", "b"]) == "--certificate needs a namespace and a name: --certificate web/b"

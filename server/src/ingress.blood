@@ -102,6 +102,10 @@ fn followed_by(args: [str]) -> Followed fails { Unfit } {
             to.is_json = true
             continue
         }
+        if option == "--external-names" {
+            to.options.has_external = true
+            continue
+        }
         let is_known = false
         for one in ["--class", "--namespace", "--folder", "--server", "--api", "--certificate", "--address", "--publish-service", "--http-port", "--https-port"] { if one == option { is_known = true } }
         if !is_known { fail Unfit { why: "\"bloodgate ingress\" has no use for \"$option\". See: bloodgate help ingress" } }

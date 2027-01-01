@@ -32,7 +32,7 @@ bloodgate COMMAND
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
   ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--address ADDRESS]
-          [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--once] [--json]
+          [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--external-names] [--once] [--json]
                                   Follows the Ingresses of a Kubernetes cluster, and its Gateways and HTTPRoutes if it has the Gateway API. It writes routes.conf and the certificates into a folder,
                                   /run/bloodgate, for a configuration that includes that file, and has the server beside it take over
                                   every change. --class says whose Ingresses count, usually bloodgate. --certificate names a Secret for
@@ -63,7 +63,7 @@ const COMMANDS: [(str, u64, str); 16] = [
     ("reopen", 1, "-c"),
     ("quit", 1, "-c"),
     ("stop", 1, "-c"),
-    ("ingress", 0, "--class --namespace --folder --server --certificate --address --publish-service --http-port --https-port --api --once --json"),
+    ("ingress", 0, "--class --namespace --folder --server --certificate --address --publish-service --http-port --https-port --api --external-names --once --json"),
     ("version", 0, ""),
     ("help", 1, ""),
 ]

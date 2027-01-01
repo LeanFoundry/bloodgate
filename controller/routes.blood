@@ -12,6 +12,8 @@ pub struct Options {
     pub certificate: str = ""
     /// The service that visitors of Ingresses come through, as `namespace/name`. Each Gateway gets one like it.
     pub service: str = ""
+    /// Services of the type ExternalName count. Whoever may make one can then have the server ask any address that it reaches.
+    pub has_external: bool = false
 }
 
 /// A certificate and its key, for the files `name.pem` and `name.key`. Without a certificate, the key is a list of names and passwords.
@@ -388,15 +390,31 @@ priv fn Maker.does(mut m: Maker, cluster: Cluster, one: Ingress, backend: Backen
     let wanted = service.port.clone() ?? PortOf {}
     let whole = "${one.metadata.space}/${service.name}"
     let port: Option<ServicePort> = .None
+    let outside = ""
     if cluster.services.get_view(whole) is .Some(found) && found.spec is .Some(spec) {
         for each in spec.ports ?? [] {
             if port.is_none() && (if wanted.name != "" { each.name == wanted.name } else { each.port == wanted.number }) { port = .Some(each.clone()) }
+        }
+        if spec.kind == "ExternalName" {
+            outside = spec.external_name.ascii_lower_str().clone()
+            // Such a service need not name its ports.
+            if port.is_none() && wanted.number > 0 { port = .Some(ServicePort { port: wanted.number }) }
         }
     }
     let .Some(port) = port else {
         let named = if wanted.name != "" { "\"${wanted.name}\"" } else { "${wanted.number}" }
         m.say(key, "there is no service \"${service.name}\" with the port $named, so $shown answers 503")
         return "respond 503"
+    }
+    if outside != "" {
+        if outside.ends_with(".") { outside = outside[0..outside.len() - 1].clone() }
+        if !m.options.has_external || !is_host(outside) || outside.starts_with("*") {
+            m.say(key, if m.options.has_external { "${std.json.encode(outside)} is no host, so $shown answers 503" } else { "the service \"${service.name}\" stands for a host outside of the cluster, which only counts with --external-names, so $shown answers 503" })
+            return "respond 503"
+        }
+        let group = "${one.metadata.space}.${service.name}.${port.port}"
+        m.groups.insert(group.clone(), ["$outside:${port.port}"])
+        return "app $group"
     }
     let group = m.group(cluster, one.metadata.space, service.name, port)
     if m.groups.get_view(group) is .Some(pods) && pods.is_empty() { return "respond 503" }

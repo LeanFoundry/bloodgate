@@ -204,3 +204,13 @@ test "what a master of F5 says counts for the minions of its host" {
 test "the other form of a host sends visitors to the one that is served" {
     assert lacks([("${N}from-to-www-redirect", "true")], "/", ["\"www.a.test\" {\n    listen 8000\n", "redirect 308 \"{came}://a.test{uri}\"\n"]) == ""
 }
+
+test "a service that stands for a host elsewhere only counts if it is allowed" {
+    let cluster = stall()
+    cluster.services.insert("shop/away", std.json.decode<Service>("{\"metadata\":{\"name\":\"away\",\"namespace\":\"shop\"},\"spec\":{\"type\":\"ExternalName\",\"externalName\":\"api.example.com\"}}") ?? Service {})
+    noted(mut cluster, "one", [], "\"rules\":[${paths("a.test", [("/", "Prefix", "away")])}]")
+    let closed = routes(cluster, Options {})
+    assert expect(closed.text.contains("respond 503") && closed.said[0].contains("--external-names"), "${closed.said}") == ""
+    let open = routes(cluster, Options { has_external: true })
+    assert expect(open.said.is_empty() && open.text.contains("group shop.away.80 {\n    api.example.com:80\n}\n") && open.text.contains("/* app shop.away.80\n"), open.text) == ""
+}

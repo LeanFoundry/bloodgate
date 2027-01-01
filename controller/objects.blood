@@ -107,6 +107,8 @@ pub struct ServiceSpec {
     @std.Json(rename: "type") pub kind: str = ""
     @std.Json(rename: "clusterIP") pub address: str = ""
     @std.Json(rename: "externalTrafficPolicy") pub policy: str = ""
+    /// The host that a service of the type ExternalName stands for.
+    @std.Json(rename: "externalName") pub external_name: str = ""
     pub selector: Option<Map<str, str>> = .None
     pub ports: Option<Vec<ServicePort>> = .None
 }
