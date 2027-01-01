@@ -143,3 +143,13 @@ footer a{text-decoration-color:#ffffff80}
 .rivals tbody td::before{content:"";position:absolute;left:1.35rem;top:1.05rem;width:1rem;height:1rem;border-radius:50%;border:3px solid var(--vein)}
 .rivals .y::before{background:var(--vein)}.rivals .p::before{background:linear-gradient(90deg,var(--vein) 50%,transparent 50%)}.rivals .n::before{border-color:var(--other)}
 .rivals td.f{padding-left:1.25rem}.rivals td.f::before{display:none}.whole{white-space:nowrap}.dialects{align-self:center}.certs .alone{align-items:center;margin-top:3.5rem}
+
+/* On a phone, every row of the comparison is a short list of the three. */
+@media(max-width:800px){.art .store.tall{font-size:17px}.store.tall .when{font-size:19px}
+.rivals{min-width:0}.rivals,.rivals :is(tbody,tr,th,td){display:block}.rivals tr>:first-child{width:auto}
+.rivals thead{display:block}.rivals thead tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.rivals thead td{display:none}.rivals thead th{font-size:1rem;padding:.7rem .6rem}.rivals small{font-size:.9rem}
+.rivals tr:not(:first-child)>*{border-top:0}.rivals tbody tr:not(:first-child){border-top:1px solid var(--line);padding-block:.9rem}
+.rivals tbody th{padding:0 0 .35rem;font-weight:600}.rivals .of{padding-top:1.9rem}
+.rivals tbody td,.rivals tbody td.f{display:grid;grid-template-columns:1rem 5rem minmax(0,1fr);gap:.7rem;padding:.3rem .6rem}.rivals td.us{border-radius:.4rem}
+.rivals tbody td::before{position:static;order:-2;margin-top:.2rem}.rivals td.f::before{display:block;visibility:hidden}
+.rivals tbody td::after{order:-1;color:var(--soft)}.rivals td:nth-child(2)::after{content:"bloodgate"}.rivals td:nth-child(3)::after{content:"NGINX"}.rivals td:nth-child(4)::after{content:"Traefik"}.rivals tbody td.us::after{color:var(--ink);font-weight:600}}
