@@ -71,6 +71,20 @@ test "only Ingresses of this class count, also those that say it in the old way"
     assert unless(routes(cluster, Options {}).text.contains("/* app shop.web.80"), "the old way") == ""
 }
 
+test "without a class of its own, the one with the old name counts as well" {
+    let web = rule("a.test", [("/", "Prefix", "web")])
+    for class in ["gate", "bloodgate"] {
+        let cluster = shop()
+        let spec = "{\"ingressClassName\":\"$class\",\"rules\":[$web]}"
+        cluster.ingresses = Map.new()
+        add(mut cluster, "one", "2026-01-01T00:00:00Z", spec)
+        for (wanted, is_meant) in [("", true), ("$class", true), ("traefik", false), (if class == "gate" { "bloodgate" } else { "gate" }, false)] {
+            let text = routes(cluster, Options { class: wanted.clone() }).text
+            assert unless(text.contains("/* app shop.web.80") == is_meant, "$class for \"$wanted\"") == ""
+        }
+    }
+}
+
 test "without a pod that is ready, one that still answers is asked, and otherwise the answer is 503" {
     let cluster = shop()
     add(mut cluster, "one", "2026-01-01T00:00:00Z", "{\"ingressClassName\":\"gate\",\"rules\":[${rule("a.test", [("/", "Prefix", "web")])}]}")

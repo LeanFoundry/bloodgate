@@ -2,8 +2,8 @@
 namespace controller
 
 pub struct Options {
-    /// The class of the Ingresses that count.
-    pub class: str = "gate"
+    /// The class of the Ingresses that count. If it is empty, these are `gate` and the old name, `bloodgate`.
+    pub class: str = ""
     pub http_port: u16 = 8000
     pub https_port: u16 = 8443
     /// Where the files of certificates lie.
@@ -96,8 +96,9 @@ const SAYS_HTTPS: str = "    if {peer} is not {client} and {header.x-forwarded-p
 
 /// Whether an Ingress says that this class is meant.
 pub fn Ingress.is_of(one: Ingress, class: str) -> bool {
-    if one.spec is .Some(spec) && spec.ingress_class_name is .Some(named) { return named == class }
-    one.metadata.note(OLD_CLASS) == .Some(class.clone())
+    let named = one.metadata.note(OLD_CLASS) ?? ""
+    if one.spec is .Some(spec) && spec.ingress_class_name is .Some(name) { named = name.clone() }
+    if class == "" { named == "gate" || named == "bloodgate" } else { named == class }
 }
 
 pub fn routes(cluster: Cluster, options: Options) -> Routes {

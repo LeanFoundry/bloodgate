@@ -58,13 +58,14 @@ fn statuses(cluster: Cluster, options: Options, judged: Judged, trouble: str, no
         let .Some(route) = cluster.http_routes.get_view(one.key) else { continue }
         let old = (route.status.clone() ?? RouteStatus {}).parents ?? []
         // Each entry keeps its place. Otherwise two controllers could change the order back and forth for ever.
-        let new = old.filter({ each => each.controller != CONTROLLER || one.parents.any({ parent => parent.0 == each.parent }) })
+        let new = old.filter({ each => !is_our_name(each.controller) || one.parents.any({ parent => parent.0 == each.parent && cluster.controller_for(parent.0, route.metadata.space) == each.controller }) })
         for parent in one.parents {
             let before: Option<Vec<Condition>> = .None
+            let name = cluster.controller_for(parent.0, route.metadata.space)
             let at = new.len()
-            for n in 0..new.len() { if new[n].controller == CONTROLLER && new[n].parent == parent.0 { at = n } }
+            for n in 0..new.len() { if new[n].controller == name && new[n].parent == parent.0 { at = n } }
             if at < new.len() { before = new[at].conditions.clone() } else { new.push(RouteParent {}) }
-            new[at] = RouteParent { parent: parent.0.clone(), controller: CONTROLLER.clone(), conditions: .Some(merged(before, parent.1, route.metadata.generation, now)) }
+            new[at] = RouteParent { parent: parent.0.clone(), controller: name, conditions: .Some(merged(before, parent.1, route.metadata.generation, now)) }
         }
         if new != old { all.push(status_of("HTTPRoute", "httproutes", route.metadata, RouteStatus { parents: .Some(new) })) }
     }

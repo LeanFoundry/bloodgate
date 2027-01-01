@@ -4,6 +4,8 @@ namespace controller
 
 /// The name that a GatewayClass calls this program by.
 pub const CONTROLLER: str = "leanfoundry.github.io/gate"
+/// The name from before. A class cannot change it, so it counts for good.
+const FORMER_CONTROLLER: str = "leanfoundry.github.io/bloodgate"
 const GROUP: str = "gateway.networking.k8s.io"
 /// The ports on which the server listens for Gateways. Each port of a Gateway has one of its own, because two Gateways may both want port 80.
 const FIRST_PORT: u16 = 10000
@@ -89,7 +91,17 @@ priv fn Offer.worth(one: Offer) -> u64 {
 
 fn says(kind: str, is_so: bool, reason: str, message: str) -> Said { Said { kind: kind.clone(), is_so, reason: reason.clone(), message: message.clone() } }
 
-pub fn GatewayClass.is_ours(one: GatewayClass) -> bool { one.spec.controller == CONTROLLER }
+pub fn GatewayClass.is_ours(one: GatewayClass) -> bool { is_our_name(one.spec.controller) }
+
+fn is_our_name(name: str) -> bool { name == CONTROLLER || name == FORMER_CONTROLLER }
+
+/// The name under which a route gets its answer about a Gateway: the one that the class of that one has.
+fn Cluster.controller_for(cluster: Cluster, parent: ParentRef, space: str) -> str {
+    if cluster.gateways.get_view("${parent.space ?? space}/${parent.name}") is .Some(gateway) && cluster.classes.get_view("/${gateway.spec.class}") is .Some(class) && class.is_ours() {
+        return class.spec.controller.clone()
+    }
+    CONTROLLER.clone()
+}
 
 /// Whether a wish that is kept as its text says anything.
 fn is_there(raw: str) -> bool { raw != "" && raw != "null" && raw != "{}" && raw != "[]" && raw != "\"\"" }
@@ -184,7 +196,7 @@ fn Maker.judge(mut m: Maker, cluster: Cluster) -> Judged {
 }
 
 pub fn HttpRoute.has_word_of_ours(route: HttpRoute) -> bool {
-    if route.status is .Some(status) { for one in status.parents ?? [] { if one.controller == CONTROLLER { return true } } }
+    if route.status is .Some(status) { for one in status.parents ?? [] { if is_our_name(one.controller) { return true } } }
     false
 }
 

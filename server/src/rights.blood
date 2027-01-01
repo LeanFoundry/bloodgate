@@ -3,7 +3,7 @@
 namespace gate
 
 /// Who they become if nobody says it: the first of these that this machine has.
-priv const USUAL: [str; 3] = ["gate", "www-data", "nobody"]
+priv const USUAL: [str; 4] = ["gate", FORMER, "www-data", "nobody"]
 /// What the system calls nobody, for a container without any names.
 priv const NOBODY: u32 = 65534
 

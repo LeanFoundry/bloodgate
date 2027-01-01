@@ -404,6 +404,27 @@ test "what others say about a route stays, and what was said about a parent that
     assert written(all, "", "/httproutes/").ends_with("\"status\":{\"parents\":[$foreign]}}")
 }
 
+test "a class with the old name of the controller counts, and gets its answers under that name" {
+    let all = cluster()
+    let old = "leanfoundry.github.io/bloodgate"
+    // Nobody can change this name in a class that is there.
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"gate\"},\"spec\":{\"controllerName\":\"$old\"}}")
+    assert written(all, "", "/gatewayclasses/gate/status").contains("\"reason\":\"Accepted\"")
+    gate(mut all, "infra/g", HTTP)
+    let spec = "\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{${to("v1")}}]"
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{$spec}}")
+    let body = written(all, "", "/httproutes/r/status")
+    assert hopes(body.contains("\"controllerName\":\"$old\"") && !body.contains("github.io/gate\""), body) == ""
+    // What is there already is not written again.
+    let status = body[body.find("\"status\":") ?? 0..body.len() - 1].clone()
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{$spec},$status}")
+    assert hopes(written(all, "", "/httproutes/") == "", written(all, "", "/httproutes/")) == ""
+    // A class that was made again has the new name, and then the old answer goes.
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"gate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/gate\"}}")
+    let new = written(all, "", "/httproutes/r/status")
+    assert hopes(new.contains("\"controllerName\":\"leanfoundry.github.io/gate\"") && !new.contains(old), new) == ""
+}
+
 test "the entry for a route keeps its place among those of others" {
     let all = cluster()
     gate(mut all, "infra/g", HTTP)

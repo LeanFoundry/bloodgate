@@ -11,9 +11,11 @@ priv const FOR_A_RELOAD: u32 = 60
 priv const WHO: str = "who"
 
 /// Containers can share the network and with it these names, but each one numbers its processes by itself.
-priv fn office_of(process: str) -> str needs { std.sys.Fs } {
+priv fn office_of(process: str) -> str needs { std.sys.Fs } { office_as("gate", process) }
+
+priv fn office_as(program: str, process: str) -> str needs { std.sys.Fs } {
     let home = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
-    "gate/$process/${std.text.trim_matches(home, "pid:[]")}"
+    "$program/$process/${std.text.trim_matches(home, "pid:[]")}"
 }
 
 fn open_office() -> i32 needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
@@ -53,7 +55,11 @@ fn reply(line: i32, is_done: bool, text: str) needs { sys.Linux } {
 
 /// Says a word to a server, and returns whether it did it, and what it says about it.
 priv fn say_to(process: str, word: str, seconds: u32) -> (bool, str) needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
-    say_at(office_of(process), (std.num.parse_i32(process)) ?? 0, word, seconds)?
+    let number = (std.num.parse_i32(process)) ?? 0
+    let heard: std.Result<(bool, str), std.os.Errno> = try say_at(office_of(process), number, word, seconds)
+    // One that was started with the old name keeps its socket, also after a new program has taken over.
+    if heard is .Err(e) && e.code == std.os.ECONNREFUSED { return say_at(office_as(FORMER, process), number, word, seconds)? }
+    heard?
 }
 
 priv fn say_at(office: str, number: i32, word: str, seconds: u32) -> (bool, str) needs { sys.Linux } fails { std.os.Errno } {
@@ -71,15 +77,16 @@ priv fn say_at(office: str, number: i32, word: str, seconds: u32) -> (bool, str)
 
 /// The processes of all servers that can be reached from here, and their configurations.
 priv fn servers() -> Vec<(str, str)> needs { std.sys.Fs, sys.Linux } {
-    let ends = office_of("|").split("|")
+    let home = (office_of("").split("/"))[2].clone()
     let known: Vec<str> = []
     // While others open and close sockets, the kernel may leave a line out. It hardly does so twice in a row for the same one.
     for _ in 0..3 {
         for line in (std.sys.Fs.read_text("/proc/net/unix") ?? "").lines() {
             let words = line.split(" ")
             let name = words[words.len() - 1].clone()
-            if !name.starts_with("@${ends[0]}") || !name.ends_with(ends[1]) { continue }
-            let process = name[1 + ends[0].len()..name.len() - ends[1].len()].clone()
+            let parts = name.split("/")
+            if parts.len() != 3 || parts[0] != "@gate" && parts[0] != "@$FORMER" || parts[2] != home { continue }
+            let process = parts[1].clone()
             if !known.contains(process) { known.push(process) }
         }
     }
@@ -100,7 +107,7 @@ fn reload_beside(path: str) -> Option<(bool, str)> needs { std.sys.Fs, sys.Linux
         let words = line.split(" ")
         let name = words[words.len() - 1].clone()
         let parts = name.split("/")
-        if parts.len() != 3 || parts[0] != "@gate" { continue }
+        if parts.len() != 3 || parts[0] != "@gate" && parts[0] != "@$FORMER" { continue }
         let office = name[1..name.len()].clone()
         // The number of a process in another container means nothing here, and the system gives 0 instead.
         let process = if "gate//${parts[2]}" == home { (std.num.parse_i32(parts[1])) ?? 0 } else { 0 }

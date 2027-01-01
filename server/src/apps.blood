@@ -3,7 +3,6 @@
 namespace gate
 
 /// Where the server keeps what it has to know after a restart, if nobody says it.
-priv const STATE_FOLDER: str = "/var/lib/gate"
 /// The word for an application that has to end what is under way, in the list of those that are paused.
 priv const HAS_ENDED: str = "ended"
 
@@ -26,7 +25,10 @@ struct Row {
 }
 
 /// The folder for what the server has to know after a restart.
-fn state_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("GATE_STATE") ?? STATE_FOLDER.clone() }
+fn state_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("GATE_STATE") is .Some(folder) { return folder }
+    std.sys.Env.var_non_empty("BLOODGATE_STATE") ?? usual_folder("/var/lib")
+}
 
 fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
 

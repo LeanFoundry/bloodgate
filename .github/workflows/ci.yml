@@ -26,6 +26,8 @@ jobs:
           name=gate_${GITHUB_REF_NAME##*/}_linux_amd64
           mkdir -p "dist/$name/licenses"
           cp build/gate LICENSE NOTICE README.md "dist/$name/"
+          # The name until 0.4.0, for services and scripts that start it.
+          ln -s gate "dist/$name/bloodgate"
           cp tls/boringssl/source/LICENSE "dist/$name/licenses/BoringSSL.txt"
           cp build/blood/LICENSE "dist/$name/licenses/Blood.txt"
           cp build/blood/THIRD-PARTY-NOTICES.md "dist/$name/licenses/Blood-third-party.md"

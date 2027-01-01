@@ -7,8 +7,11 @@ namespace gate
 priv const LANGUAGE: u64 = 1
 /// Where the program finds out that there is one before it: `trial` or `now`, and the descriptor of the state.
 priv const BEFORE: str = "GATE_BEFORE"
+priv const FORMER_BEFORE: str = "BLOODGATE_BEFORE"
 /// The last line of a trial that has gone well.
 priv const IS_READY: str = "Gate is ready to take over"
+/// What a program with the old name waits for.
+priv const FORMER_IS_READY: str = "bloodgate is ready to take over"
 /// How long a trial may take.
 priv const TRIAL: u64 = 60_000
 /// So much of what a trial says is passed on.
@@ -221,7 +224,9 @@ priv fn Keeper.try_out(k: Keeper, state: i32) -> Option<str> needs { std.sys.Clo
 
 /// What the program leaves behind if it was started by the one before it, and None otherwise.
 fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
-    let .Some(word) = std.sys.Env.var(BEFORE) else { return .None }
+    // Who has come from the old name once still has that setting too.
+    let first_word = std.sys.Env.var(BEFORE)
+    let .Some(word) = (if first_word.is_some() { first_word } else { std.sys.Env.var(FORMER_BEFORE) }) else { return .None }
     let words = word.split(" ")
     let file = descriptor(words, 1)
     if file < 0 { return .None }
@@ -229,7 +234,7 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
     let first = (state.split("\n"))[0].split(" ")
     let is_trial = words[0] == "trial"
     // Somebody who starts a server with the same variables is nobody's heir.
-    if first[0] != "gate" || descriptor(first, 3) != (if is_trial { sys.Linux.parent() } else { sys.Linux.process() }) { return .None }
+    if first[0] != "gate" && first[0] != FORMER || descriptor(first, 3) != (if is_trial { sys.Linux.parent() } else { sys.Linux.process() }) { return .None }
     let _ = sys.Linux.close(file)
     if !is_trial { return .Some(go_on_with(state)) }
     let _ = sys.Linux.deaf() ?? 0
@@ -243,7 +248,7 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
         return .Some(1)
     } }
     for door in next.doors { if !has_door(k.doors, door.wanted) { door.close() } }
-    announce(IS_READY)
+    announce(if first[0] == FORMER { FORMER_IS_READY } else { IS_READY })
     .Some(0)
 }
 

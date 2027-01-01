@@ -22,7 +22,7 @@ priv const FOR_ITS_LISTS: u64 = 10_000
 priv const NAME: str = "routes.conf"
 
 struct Followed {
-    options: controller.Options = controller.Options { folder: "/run/gate" }
+    options: controller.Options = controller.Options {}
     /// The only namespace that is followed, or empty.
     space: str = ""
     /// The configuration of the server that is meant, or empty if there is only one.
@@ -151,7 +151,7 @@ fn followed_by(command: str, args: [str]) -> Followed fails { Unfit } {
         }
     }
     if to.options.store != "" && to.space != "" { fail Unfit { why: "--certificates and --namespace do not go together: with the second one, the certificates in another namespace are not seen" } }
-    if !to.options.folder.starts_with("/") { fail Unfit { why: "--folder needs a whole path, because the configuration names files in it" } }
+    if to.options.folder != "" && !to.options.folder.starts_with("/") { fail Unfit { why: "--folder needs a whole path, because the configuration names files in it" } }
     // The path becomes a word of the configuration.
     for c in std.bytes.of_str(to.options.folder) { if c <= ' ' || c == '"' || c == '{' || c == '}' || c == ';' { fail Unfit { why: "--folder needs a path without spaces, quotation marks, braces and semicolons" } } }
     to
@@ -170,6 +170,7 @@ fn follow(command: str, args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.
         announce(why)
         return 2
     } }
+    if wanted.options.folder == "" { wanted.options.folder = usual_folder("/run") }
     sys.Linux.call_it(std.bytes.of_str("gate: $command"))
     let is_json = wanted.is_json
     let f = begin_following(wanted) catch { Unfit { why } => {

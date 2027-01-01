@@ -47,7 +47,7 @@ fn Tries.write(tries: Tries) -> str {
 }
 
 /// The folder for all that one issuer gives.
-fn store_for(issuer: config.Issuer) -> str needs { std.sys.Env } {
+fn store_for(issuer: config.Issuer) -> str needs { std.sys.Env, std.sys.Fs } {
     let name = ""
     for c in std.bytes.of_str(issuer.directory.replace("https://", "")) { name.push(if std.text.is_ascii_alnum(c) || c == '.' { std.text.from_utf8_lossy([c]) } else { "-" }) }
     "${state_folder()}/certificates/$name"

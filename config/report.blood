@@ -24,6 +24,8 @@ pub fn check(path: str, options: Options) -> Checked needs { std.sys.Fs } {
     let files: Vec<str> = [path.clone()]
     if is_folder(path) {
         let main = std.path.join(path, "${options.product}.conf")
+        // The name from the time when Gate was called bloodgate.
+        if options.product == "gate" && !is_file(main) { main = std.path.join(path, "bloodgate.conf") }
         files = if is_file(main) { [main] } else { find_files(path, "*.conf") }
     }
     if files.is_empty() {

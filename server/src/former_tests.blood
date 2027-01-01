@@ -1,0 +1,103 @@
+/// Installs from the time when the program was called bloodgate.
+namespace gate
+
+test "a folder with the old name counts if there is none with the new name" {
+    provide { std.sys.MemFs } {
+        assert usual_folder("/run") == "/run/gate"
+        std.sys.Fs.make_dir_all("/run/bloodgate")?
+        assert usual_folder("/run") == "/run/bloodgate" && usual_folder("/etc") == "/etc/gate"
+        std.sys.Fs.make_dir_all("/run/gate")?
+        assert usual_folder("/run") == "/run/gate"
+    }
+}
+
+test "a configuration with the old name is found, and one with the new name goes first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
+        std.sys.Fs.make_dir_all("/etc/bloodgate")?
+        std.sys.write_text("/etc/bloodgate/bloodgate.conf", "http://old.test respond 200\n")?
+        // Only the main file counts, so this one is not read.
+        std.sys.write_text("/etc/bloodgate/part.conf", "http://part.test respond 200\n")?
+        let old = answer(["check"], "/")
+        assert old.code == 0 && old.out.starts_with("/etc/bloodgate is valid: 1 site in 1 file.\n\n  old.test ")
+        assert answer(["explain", "http://old.test/"], "/").code == 0
+        std.sys.Fs.make_dir_all("/etc/gate")?
+        std.sys.write_text("/etc/gate/bloodgate.conf", "http://moved.test respond 200\n")?
+        std.sys.write_text("/etc/gate/part.conf", "http://part.test respond 200\n")?
+        assert answer(["check"], "/").out.starts_with("/etc/gate is valid: 1 site in 1 file.\n\n  moved.test ")
+        std.sys.write_text("/etc/gate/gate.conf", "http://new.test respond 200\n")?
+        assert answer(["check"], "/").out.starts_with("/etc/gate is valid: 1 site in 1 file.\n\n  new.test ")
+    }
+}
+
+priv fn with(pairs: [(str, str)]) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?) } { state_folder() }
+}
+
+test "what the server remembers stays where it was" {
+    provide { std.sys.MemFs } {
+        assert with([])? == "/var/lib/gate"
+        std.sys.Fs.make_dir_all("/var/lib/bloodgate")?
+        assert with([])? == "/var/lib/bloodgate"
+        assert with([("BLOODGATE_STATE", "/old")])? == "/old" && with([("GATE_STATE", "/new")])? == "/new"
+        assert with([("BLOODGATE_STATE", "/old"), ("GATE_STATE", "/new")])? == "/new"
+        std.sys.Fs.make_dir_all("/var/lib/gate")?
+        assert with([])? == "/var/lib/gate"
+    }
+}
+
+test "workers become the user with the old name if there is none with the new name" {
+    let web = "www-data:x:33:33::/:/bin/sh\n"
+    let (old, new) = ("bloodgate:x:900:900::/:/bin/sh\n", "gate:x:901:901::/:/bin/sh\n")
+    assert find_rights(.None, "$web$old", "")? == .Some(Rights { name: "bloodgate", user: 900, groups: [900] })
+    assert find_rights(.None, "$web$old$new", "")? == .Some(Rights { name: "gate", user: 901, groups: [901] })
+}
+
+test "commands reach a server that was started with the old name" {
+    provide { sys.Linux, std.sys.SystemFs, std.sys.Clock.Live } {
+        let child = sys.Linux.fork()?
+        if child == 0 {
+            let home = std.text.trim_matches(std.sys.Fs.read_link("/proc/self/ns/pid") ?? "", "pid:[]")
+            let office = sys.Linux.office(std.bytes.of_str("bloodgate/${sys.Linux.process()}/$home").view_of()) ?? -1
+            while true {
+                if next_order(office) is .Some((line, word)) {
+                    reply(line, true, if word == "who" { "/a/former.conf" } else { "did $word" })
+                    let _ = sys.Linux.close(line)
+                } else { wait_a_moment() }
+            }
+        }
+        defer { let _ = sys.Linux.kill(child, sys.KILL) ?? 0 }
+        for _ in 0..200 { if (std.sys.Fs.read_text("/proc/net/unix") ?? "").contains("@bloodgate/$child/") { break } else { wait_a_moment() } }
+        assert (find_server(.Some("/a/former.conf"), "/") ?? "nobody") == "$child"
+        assert (find_server(.Some("$child"), "/") ?? "nobody") == "$child"
+        assert order("reopen", .Some("$child"), "/").out.contains("did reopen")
+        assert reload_beside("/a/former.conf") is .Some((true, _))
+    }
+}
+
+test "the program takes over from one with the old name, in the words of that one" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.os.Libc } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-former"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        std.sys.write_text("$place/a.conf", "http://a.test {\n listen unix:$place/door\n respond 200\n}\n")?
+        for (name, wanted) in [("bloodgate", "bloodgate is ready to take over"), ("gate", "Gate is ready to take over"), ("else", "")] {
+            let state = Keeper.new("$place/a.conf", "/", "/no program").written(-1)
+            let (file, said) = (sys.Linux.memory()?, sys.Linux.memory()?)
+            write_all(file, std.bytes.of_str("$name${state[4..state.len()]}").view_of())
+            let child = sys.Linux.fork()?
+            if child == 0 {
+                let _ = sys.Linux.instead(said, 2)?
+                let setting = if name == "bloodgate" { "BLOODGATE_BEFORE" } else { "GATE_BEFORE" }
+                let code = provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(setting, "trial $file")])?) } { followed() }
+                let _ = sys.Linux.leave(if code is .Some(code) { code.to_i32() } else { 9 })
+            }
+            let status: i32 = 0
+            while sys.Linux.ended_one(child, mut status)? == 0 { wait_a_moment() }
+            let text = std.text.trim(read_all(said, MOST_SAID)).clone()
+            expect(status >> 8 == (if wanted == "" { 9 } else { 0 }) && text == wanted, "$name: ${status >> 8} $text")?
+            let _ = sys.Linux.close(file)
+            let _ = sys.Linux.close(said)
+        }
+    }
+}

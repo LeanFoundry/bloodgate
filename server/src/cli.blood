@@ -1,9 +1,6 @@
 /// What the program answers to its commands.
 namespace gate
 
-/// Where the configuration is if nobody says it.
-priv const USUAL_PATH: str = "/etc/gate"
-
 const HELP: str = "gate, a web server
 
 gate PATH                         Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
@@ -35,7 +32,7 @@ gate COMMAND
           [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--external-names] [--once] [--json]
                                   Follows the Ingresses of a Kubernetes cluster, and its Gateways and HTTPRoutes if it has the Gateway API. It writes routes.conf and the certificates into a folder,
                                   /run/gate, for a configuration that includes that file, and has the server beside it take over
-                                  every change. --class says whose Ingresses count, usually gate. --certificate names a Secret for
+                                  every change. --class says whose Ingresses count, usually gate and its old name, bloodgate. --certificate names a Secret for
                                   hosts without a certificate of their own. --certificates names the namespace
                                   that \"gate certificates\" puts the ordered ones into. --address or --publish-service say what the status of the
                                   Ingresses shows. Each Gateway gets a service like that of --publish-service, beside it, and a port from
@@ -247,7 +244,7 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
     let name: Option<str> = if names.is_empty() { .None } else { .Some(names[0].clone()) }
     match command {
         "check" => {
-            let path = whole(name ?? USUAL_PATH, folder)
+            let path = whole(name ?? usual_folder("/etc"), folder)
             let checked = config.check(path, options)
             if checked.is_fine() && checked.config.clone() is .Some(model) {
                 try_start(model, checked.sources, path) catch { Unfit { why, at } => {
@@ -268,7 +265,7 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
         }
         "explain" => {
             let url = names[0].clone()
-            let path = whole(if names.len() > 1 { names[1].clone() } else { USUAL_PATH }, folder)
+            let path = whole(if names.len() > 1 { names[1].clone() } else { usual_folder("/etc") }, folder)
             let checked = config.check(path, options)
             if !checked.is_fine() { return Answered { code: 1, err: checked.report(path, false) } }
             let text = config.explain(checked, url) catch { config.Unexplained { why } => {

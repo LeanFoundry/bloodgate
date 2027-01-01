@@ -1,0 +1,10 @@
+/// What the program was called until version 0.4.0. Folders, settings and servers from then still count.
+namespace gate
+
+const FORMER: str = "bloodgate"
+
+/// The folder of the program in one of the system. The one with the old name counts if there is only that.
+fn usual_folder(place: str) -> str needs { std.sys.Fs } {
+    let (new, old) = ("$place/gate", "$place/$FORMER")
+    if !(std.sys.Fs.exists(new) ?? true) && (std.sys.Fs.exists(old) ?? false) { old } else { new }
+}

@@ -47,6 +47,24 @@ tar -xzf gate_v0.5.0_linux_amd64.tar.gz
 sudo install -m755 gate_v0.5.0_linux_amd64/gate /usr/local/bin/
 ```
 
+### Coming from bloodgate
+
+Until version 0.4.0, Gate was called bloodgate. What you have keeps working, so nothing has to move:
+
+- Without `/etc/gate`, `/var/lib/gate` or `/run/gate`, the folder with the old name counts. So do `bloodgate.conf`, `BLOODGATE_STATE`
+  and the user `bloodgate`.
+- In a cluster, the Ingress class `bloodgate` and a GatewayClass with the controller `leanfoundry.github.io/bloodgate` still
+  count. Do not run both programs in one cluster: both would write the status of the same Gateways.
+
+Services and scripts that start `bloodgate` need a link. With it, a running bloodgate 0.4.0 hands over to Gate without a stop:
+
+```sh
+sudo ln -sfn gate /usr/local/bin/bloodgate
+sudo gate restart
+```
+
+Only the names in `metrics` are different: `bloodgate_…` is now `gate_…`, so change your dashboards and alerts.
+
 ## Use
 
 Save this as `site.conf`:
