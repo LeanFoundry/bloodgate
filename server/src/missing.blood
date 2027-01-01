@@ -1,5 +1,5 @@
 /// What the configuration may ask for and this server cannot do yet. It does not start then, because an ignored line could let somebody in.
-namespace bloodgate
+namespace gate
 
 priv fn add(mut all: Vec<str>, what: str, title: str) {
     let line = if title == "" { what.clone() } else { "$what, in \"$title\"" }

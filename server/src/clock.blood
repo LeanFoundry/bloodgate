@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// What time it is, as answers and logs write it.
-namespace bloodgate
+namespace gate
 
 /// Looks at the clocks. `ahead` is what local time was ahead of UTC at the last look, and changes on the hour at most.
 fn look(before: Moment) -> Moment needs { std.sys.Clock } {

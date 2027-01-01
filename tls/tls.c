@@ -258,7 +258,7 @@ static void derive(uint8_t into[SHA256_DIGEST_LENGTH], const uint8_t from[SHA256
 }
 
 /* Changes the key for sessions if it is time. A key does not tell the ones before it, and is gone after two turns. */
-int32_t bloodgate_tls_renew(int64_t time) {
+int32_t gate_tls_renew(int64_t time) {
     int64_t turn = time / TURN;
     if (!secret.is_there) {
         if (RAND_bytes(secret.now, sizeof secret.now) != 1 || RAND_bytes(secret.before, sizeof secret.before) != 1)
@@ -274,7 +274,7 @@ int32_t bloodgate_tls_renew(int64_t time) {
 }
 
 /* Writes down the keys for sessions, so that the next program can go on with them. Returns the length, or 0 if there are none. */
-int32_t bloodgate_tls_keys(uint8_t *into, uint64_t room) {
+int32_t gate_tls_keys(uint8_t *into, uint64_t room) {
     if (!secret.is_there || room < sizeof secret)
         return 0;
     memcpy(into, &secret, sizeof secret);
@@ -282,7 +282,7 @@ int32_t bloodgate_tls_keys(uint8_t *into, uint64_t room) {
 }
 
 /* Goes on with the keys of the program before. */
-int32_t bloodgate_tls_use_keys(const uint8_t *from, uint64_t length) {
+int32_t gate_tls_use_keys(const uint8_t *from, uint64_t length) {
     if (length != sizeof secret)
         return -1;
     memcpy(&secret, from, sizeof secret);
@@ -292,7 +292,7 @@ int32_t bloodgate_tls_use_keys(const uint8_t *from, uint64_t length) {
 /* Gives the library the key for a ticket. */
 static int unlock(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *mac, int is_new) {
     (void)ssl;
-    if (bloodgate_tls_renew(time(NULL)))
+    if (gate_tls_renew(time(NULL)))
         return -1;
     for (int is_old = 0; is_old < 2; is_old++) {
         const uint8_t *from = is_old ? secret.before : secret.now;
@@ -471,7 +471,7 @@ static int32_t trust(struct side *s, const uint8_t *text, uint64_t length, int i
 }
 
 /* Until when a certificate is valid, in seconds since 1970, or -1. */
-int64_t bloodgate_tls_expires(const uint8_t *chain, uint64_t length) {
+int64_t gate_tls_expires(const uint8_t *chain, uint64_t length) {
     BIO *bio = length > INT_MAX ? NULL : BIO_new_mem_buf(chain, (int)length);
     X509 *one = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
     int64_t until = -1;
@@ -543,7 +543,7 @@ static void let_go(int32_t n) {
 
 /* What connections to applications have in common, or to visitors. `checks`: 0 takes every certificate, 1 those of the authorities,
  * and 2 also says so if one of these is broken. Without a chain it shows none. */
-int32_t bloodgate_tls_side(int32_t is_server, int32_t checks, const uint8_t *authorities, uint64_t authorities_length, const uint8_t *chain,
+int32_t gate_tls_side(int32_t is_server, int32_t checks, const uint8_t *authorities, uint64_t authorities_length, const uint8_t *chain,
                            uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
     struct side *s = begin() ? calloc(1, sizeof *s) : NULL;
     int32_t n = s ? place_in((void ***)&sides, &side_room) : -1;
@@ -576,7 +576,7 @@ int32_t bloodgate_tls_side(int32_t is_server, int32_t checks, const uint8_t *aut
             SSL_CTX_set_num_tickets(s->ctx, 1);
             SSL_CTX_set_session_psk_dhe_timeout(s->ctx, 2 * TURN);
             SSL_CTX_set_session_cache_mode(s->ctx, SSL_SESS_CACHE_OFF);
-            if (bloodgate_tls_renew(time(NULL)) || SSL_CTX_set_tlsext_ticket_key_cb(s->ctx, unlock) != 1)
+            if (gate_tls_renew(time(NULL)) || SSL_CTX_set_tlsext_ticket_key_cb(s->ctx, unlock) != 1)
                 result = NO_MEMORY;
         }
         if (checks && !result)
@@ -593,14 +593,14 @@ int32_t bloodgate_tls_side(int32_t is_server, int32_t checks, const uint8_t *aut
 }
 
 /* Another certificate for visitors who cannot use those before it. */
-int32_t bloodgate_tls_add(int32_t side, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
+int32_t gate_tls_add(int32_t side, const uint8_t *chain, uint64_t chain_length, const uint8_t *key, uint64_t key_length) {
     struct side *s = side_of(side);
     return s ? show(s, chain, chain_length, key, key_length) : NO_MEMORY;
 }
 
 /* What a side asks of visitors: versions are 12 or 13, and names of ciphers have a colon between them. A version without a cipher in
  * the list keeps all of its own. */
-int32_t bloodgate_tls_rules(int32_t side, int32_t oldest, int32_t newest, int32_t is_safe, int32_t needs_client, int32_t has_http2,
+int32_t gate_tls_rules(int32_t side, int32_t oldest, int32_t newest, int32_t is_safe, int32_t needs_client, int32_t has_http2,
                             const uint8_t *names, uint64_t length) {
     struct side *s = side_of(side);
     if (!s)
@@ -643,7 +643,7 @@ int32_t bloodgate_tls_rules(int32_t side, int32_t oldest, int32_t newest, int32_
 }
 
 /* The caller needs a side no more. Its lines go on. */
-int32_t bloodgate_tls_forget(int32_t side) {
+int32_t gate_tls_forget(int32_t side) {
     if (!side_of(side))
         return -1;
     let_go(side);
@@ -688,7 +688,7 @@ static int32_t why_of(const struct line *l, int error) {
 
 /* A connection on an open socket, which stays with the caller. It asks for `name` and checks it, which may be an address. `key` says which
  * application it is: the session of the last connection with the same name and key goes on. */
-int32_t bloodgate_tls_open(int32_t side, int32_t fd, const uint8_t *name, uint64_t name_length, const uint8_t *key, uint64_t key_length) {
+int32_t gate_tls_open(int32_t side, int32_t fd, const uint8_t *name, uint64_t name_length, const uint8_t *key, uint64_t key_length) {
     struct side *s = side_of(side);
     char text[256];
     if (!s || name_length >= sizeof text || memchr(name, 0, name_length) || key_length > 4096)
@@ -740,7 +740,7 @@ wrong:
 }
 
 /* Says whose certificate and rules a visitor gets, after a handshake that wants to know. */
-int32_t bloodgate_tls_choose(int32_t line, int32_t side) {
+int32_t gate_tls_choose(int32_t line, int32_t side) {
     struct line *l = line_of(line);
     struct side *s = side_of(side);
     if (!l || !s || !s->is_server || !s->has_certificate || l->chosen >= 0)
@@ -759,7 +759,7 @@ static int catch_up(struct line *l) {
 }
 
 /* Goes on with the handshake. */
-int32_t bloodgate_tls_shake(int32_t line) {
+int32_t gate_tls_shake(int32_t line) {
     struct line *l = line_of(line);
     if (!l)
         return BROKEN;
@@ -786,7 +786,7 @@ int32_t bloodgate_tls_shake(int32_t line) {
 }
 
 /* Reads all that is there and fits. There has to be room for more than a record. */
-int64_t bloodgate_tls_read(int32_t line, uint8_t *into, uint64_t room) {
+int64_t gate_tls_read(int32_t line, uint8_t *into, uint64_t room) {
     struct line *l = line_of(line);
     if (!l || room <= LONGEST || room > INT_MAX)
         return FAILED;
@@ -817,7 +817,7 @@ int64_t bloodgate_tls_read(int32_t line, uint8_t *into, uint64_t room) {
 }
 
 /* Sends two parts, one behind the other. What it did not take has to come again, with the same bytes in front, but maybe fewer. */
-int64_t bloodgate_tls_write(int32_t line, const uint8_t *a, uint64_t a_length, const uint8_t *b, uint64_t b_length) {
+int64_t gate_tls_write(int32_t line, const uint8_t *a, uint64_t a_length, const uint8_t *b, uint64_t b_length) {
     static uint8_t joined[RECORD];
     struct line *l = line_of(line);
     if (!l)
@@ -870,19 +870,19 @@ int64_t bloodgate_tls_write(int32_t line, const uint8_t *a, uint64_t a_length, c
 }
 
 /* Whether nothing more comes, also if the last read gave something. */
-int32_t bloodgate_tls_is_over(int32_t line) {
+int32_t gate_tls_is_over(int32_t line) {
     struct line *l = line_of(line);
     return !l || l->ending != 0;
 }
 
 /* Why a line is broken, or 0. */
-int32_t bloodgate_tls_why(int32_t line) {
+int32_t gate_tls_why(int32_t line) {
     struct line *l = line_of(line);
     return l ? l->why : 0;
 }
 
 /* Whether it goes on with the session of an older one. */
-int32_t bloodgate_tls_is_resumed(int32_t line) {
+int32_t gate_tls_is_resumed(int32_t line) {
     struct line *l = line_of(line);
     return l && SSL_session_reused(l->ssl);
 }
@@ -907,7 +907,7 @@ static int32_t hex(const uint8_t *from, size_t length, const char *digits, uint8
 }
 
 /* Tells something about a line, and gives the length of that. */
-int32_t bloodgate_tls_fact(int32_t line, int32_t which, uint8_t *into, uint64_t room) {
+int32_t gate_tls_fact(int32_t line, int32_t which, uint8_t *into, uint64_t room) {
     struct line *l = line_of(line);
     if (!l)
         return -1;
@@ -967,7 +967,7 @@ int32_t bloodgate_tls_fact(int32_t line, int32_t which, uint8_t *into, uint64_t 
 }
 
 /* Says that nothing more goes out. */
-int32_t bloodgate_tls_end(int32_t line) {
+int32_t gate_tls_end(int32_t line) {
     struct line *l = line_of(line);
     if (!l)
         return -1;
@@ -978,7 +978,7 @@ int32_t bloodgate_tls_end(int32_t line) {
 }
 
 /* The other side shall see that something is missing: nobody says goodbye. */
-int32_t bloodgate_tls_cut(int32_t line) {
+int32_t gate_tls_cut(int32_t line) {
     struct line *l = line_of(line);
     if (!l)
         return -1;
@@ -987,7 +987,7 @@ int32_t bloodgate_tls_cut(int32_t line) {
 }
 
 /* Whether what comes first on a socket is text, such as a request of somebody who does not speak TLS. */
-int32_t bloodgate_tls_begins(int32_t fd) {
+int32_t gate_tls_begins(int32_t fd) {
     uint8_t first;
     ssize_t n = recv(fd, &first, 1, MSG_PEEK | MSG_DONTWAIT);
     if (n < 0 && (errno == EAGAIN || errno == EINTR))
@@ -996,11 +996,11 @@ int32_t bloodgate_tls_begins(int32_t fd) {
 }
 
 /* Gives a line back. The socket stays open. */
-int32_t bloodgate_tls_close(int32_t line) {
+int32_t gate_tls_close(int32_t line) {
     struct line *l = line_of(line);
     if (!l)
         return -1;
-    bloodgate_tls_end(line);
+    gate_tls_end(line);
     SSL_free(l->ssl);
     let_go(l->side);
     if (l->chosen >= 0)
@@ -1011,7 +1011,7 @@ int32_t bloodgate_tls_close(int32_t line) {
 }
 
 /* The number of lines, for tests. */
-int32_t bloodgate_tls_count(void) {
+int32_t gate_tls_count(void) {
     int32_t count = 0;
     for (int32_t i = 0; i < line_room; i++)
         count += lines[i] != NULL;
@@ -1026,7 +1026,7 @@ static X509 *first_of(const uint8_t *chain, uint64_t length) {
 }
 
 /* From when on a certificate is good, in seconds since 1970, or -1. */
-int64_t bloodgate_tls_starts(const uint8_t *chain, uint64_t length) {
+int64_t gate_tls_starts(const uint8_t *chain, uint64_t length) {
     X509 *one = first_of(chain, length);
     int64_t from = -1;
     if (one && !ASN1_TIME_to_posix(X509_get0_notBefore(one), &from))
@@ -1044,7 +1044,7 @@ static int64_t give(const uint8_t *bytes, size_t length, uint8_t *into, uint64_t
 }
 
 /* What the first certificate of a chain says: its names with a line for each, the number of the key that has signed it, or its serial number. */
-int64_t bloodgate_tls_about(const uint8_t *chain, uint64_t length, int32_t which, uint8_t *into, uint64_t room) {
+int64_t gate_tls_about(const uint8_t *chain, uint64_t length, int32_t which, uint8_t *into, uint64_t room) {
     X509 *one = first_of(chain, length);
     int64_t result = FAILED;
     if (one && which == 0) {
@@ -1088,7 +1088,7 @@ static EVP_PKEY *key_in(const uint8_t *key, uint64_t length) {
 }
 
 /* Makes a key on the curve P-256, as a text. */
-int64_t bloodgate_tls_new_key(uint8_t *into, uint64_t room) {
+int64_t gate_tls_new_key(uint8_t *into, uint64_t room) {
     EC_KEY *key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
     EVP_PKEY *whole = EVP_PKEY_new();
     BIO *bio = BIO_new(BIO_s_mem());
@@ -1106,7 +1106,7 @@ int64_t bloodgate_tls_new_key(uint8_t *into, uint64_t room) {
 }
 
 /* The point of such a key that everybody may know: both of its numbers, with 32 bytes each. */
-int64_t bloodgate_tls_public(const uint8_t *key, uint64_t length, uint8_t *into, uint64_t room) {
+int64_t gate_tls_public(const uint8_t *key, uint64_t length, uint8_t *into, uint64_t room) {
     EVP_PKEY *whole = key_in(key, length);
     const EC_KEY *own = whole ? EVP_PKEY_get0_EC_KEY(whole) : NULL;
     uint8_t point[65];
@@ -1120,7 +1120,7 @@ int64_t bloodgate_tls_public(const uint8_t *key, uint64_t length, uint8_t *into,
 }
 
 /* Signs a text with such a key as ES256 wants it (RFC 7518, 3.4): two numbers with 32 bytes each. */
-int64_t bloodgate_tls_sign(const uint8_t *key, uint64_t length, const uint8_t *text, uint64_t text_length, uint8_t *into, uint64_t room) {
+int64_t gate_tls_sign(const uint8_t *key, uint64_t length, const uint8_t *text, uint64_t text_length, uint8_t *into, uint64_t room) {
     EVP_PKEY *whole = key_in(key, length);
     const EC_KEY *own = whole ? EVP_PKEY_get0_EC_KEY(whole) : NULL;
     uint8_t hash[SHA256_DIGEST_LENGTH], both[64];
@@ -1136,7 +1136,7 @@ int64_t bloodgate_tls_sign(const uint8_t *key, uint64_t length, const uint8_t *t
 }
 
 /* Asks for a certificate with this key for these names, of which each has a line (RFC 2986), in DER. */
-int64_t bloodgate_tls_request(const uint8_t *key, uint64_t length, const uint8_t *names, uint64_t names_length, uint8_t *into, uint64_t room) {
+int64_t gate_tls_request(const uint8_t *key, uint64_t length, const uint8_t *names, uint64_t names_length, uint8_t *into, uint64_t room) {
     EVP_PKEY *whole = key_in(key, length);
     X509_REQ *request = X509_REQ_new();
     GENERAL_NAMES *all = GENERAL_NAMES_new();

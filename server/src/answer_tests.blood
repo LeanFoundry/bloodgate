@@ -1,5 +1,5 @@
 /// What requests get, from the configuration to the head of the answer, without a connection.
-namespace bloodgate
+namespace gate
 
 /// One request after the other, as one connection would send them.
 priv struct Asker {

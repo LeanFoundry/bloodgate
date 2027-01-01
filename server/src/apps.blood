@@ -1,9 +1,9 @@
 // Translated from jetgate (Apache-2.0).
 /// The applications behind the server: how they are, and taking one out for a while.
-namespace bloodgate
+namespace gate
 
 /// Where the server keeps what it has to know after a restart, if nobody says it.
-priv const STATE_FOLDER: str = "/var/lib/bloodgate"
+priv const STATE_FOLDER: str = "/var/lib/gate"
 /// The word for an application that has to end what is under way, in the list of those that are paused.
 priv const HAS_ENDED: str = "ended"
 
@@ -26,7 +26,7 @@ struct Row {
 }
 
 /// The folder for what the server has to know after a restart.
-fn state_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODGATE_STATE") ?? STATE_FOLDER.clone() }
+fn state_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("GATE_STATE") ?? STATE_FOLDER.clone() }
 
 fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
 
@@ -151,7 +151,7 @@ fn Keeper.remember_paused(mut k: Keeper) needs { std.sys.Env, std.sys.Fs, std.sy
         for row in known { if row.address == one.address { is_known = true } }
         if !is_known { continue }
         rest_there(setup.config, one.address, true, one.is_ended)
-        k.say(.Warning, "${one.address} is still paused, for ${how_long(now.saturating_sub(one.since))} now. Send requests there again with: bloodgate resume ${one.address}")
+        k.say(.Warning, "${one.address} is still paused, for ${how_long(now.saturating_sub(one.since))} now. Send requests there again with: gate resume ${one.address}")
         k.paused.push(Resting { address: one.address.clone(), since: one.since, is_ended: one.is_ended })
     }
 }
@@ -166,7 +166,7 @@ priv fn Keeper.save_paused(k: Keeper) -> str needs { std.sys.Env, std.sys.Fs } {
     }
     match result {
         .Ok(_) => ""
-        .Err(e) => "After the next start, nothing will be known of this, because $file cannot be written: ${e.kind.message()}. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own.\n"
+        .Err(e) => "After the next start, nothing will be known of this, because $file cannot be written: ${e.kind.message()}. Start Gate as root, or with GATE_STATE=FOLDER for a folder of its own.\n"
     }
 }
 
@@ -223,7 +223,7 @@ fn Keeper.apps(k: Keeper) -> (bool, str) needs { std.sys.Clock, sys.Linux } {
         line.push("  ${cells.4}")
         out.push("${std.text.trim_end(line)}\n")
     }
-    if !k.paused.is_empty() { out.push("\nSend requests to one that is paused again with: bloodgate resume ADDRESS\n") }
+    if !k.paused.is_empty() { out.push("\nSend requests to one that is paused again with: gate resume ADDRESS\n") }
     let lost: Vec<str> = []
     for row in rows { if !has_other(rows, row.number, "", now) && !lost.contains(row.group) { lost.push(row.group.clone()) } }
     if lost.is_empty() { return (true, std.text.trim_end(out)) }
@@ -273,7 +273,7 @@ priv fn Keeper.pause(mut k: Keeper, text: str, is_forced: bool) -> str needs { s
         for row in rows {
             if is_forced || row.address != address || row.is_down || has_other(rows, row.number, address, steady()) { continue }
             let who = if row.group == address { "" } else { " in the group ${row.group}" }
-            fail Unfit { why: "Nobody else$who can answer now, so visitors would get an error. If that is right: bloodgate pause $address --force" }
+            fail Unfit { why: "Nobody else$who can answer now, so visitors would get an error. If that is right: gate pause $address --force" }
         }
         k.paused.push(Resting { address: address.clone(), since: seconds_now() })
     }
@@ -281,7 +281,7 @@ priv fn Keeper.pause(mut k: Keeper, text: str, is_forced: bool) -> str needs { s
     for one in k.paused { if one.address == address { is_ended = one.is_ended } }
     if k.setup is .Some(setup) { rest_there(setup.config, address, true, is_ended) }
     k.tell(PAUSES, -1)
-    k.say(.Info, "$address gets no requests any more, because somebody has said \"bloodgate pause\"")
+    k.say(.Info, "$address gets no requests any more, because somebody has said \"gate pause\"")
     let busy = busy_at(rows, address)
     let more = if busy > 0 { " It still works on ${count(busy, "request", "requests")}." } else { "" }
     std.text.trim_end("$address gets no new requests.$more\n${k.save_paused()}")
@@ -291,22 +291,22 @@ priv fn Keeper.pause(mut k: Keeper, text: str, is_forced: bool) -> str needs { s
 priv fn Keeper.end_there(mut k: Keeper, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Unfit } {
     let address = k.meant(text)?
     if k.paused_since(address).is_none() {
-        fail Unfit { why: "$address is not paused any more, so nothing has ended there. See how it is with: bloodgate apps" }
+        fail Unfit { why: "$address is not paused any more, so nothing has ended there. See how it is with: gate apps" }
     }
     let left = count(busy_at(k.rows(), address), "request", "requests")
     for one in mut k.paused { if one.address == address { one.is_ended = true } }
     if k.setup is .Some(setup) { rest_there(setup.config, address, true, true) }
     k.tell(PAUSES, -1)
-    k.say(.Info, "$address does not go on with what it had ($left), because somebody has said \"bloodgate pause --end\"")
+    k.say(.Info, "$address does not go on with what it had ($left), because somebody has said \"gate pause --end\"")
     std.text.trim_end("Ended there: $left.\n${k.save_paused()}")
 }
 
 priv fn Keeper.resume(mut k: Keeper, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Linux } fails { Unfit } {
     let address = k.meant(text)?
-    if k.paused_since(address).is_none() { return "$address was not paused. See how it is with: bloodgate apps" }
+    if k.paused_since(address).is_none() { return "$address was not paused. See how it is with: gate apps" }
     k.paused.retain({ one => one.address != address })
     if k.setup is .Some(setup) { rest_there(setup.config, address, false, false) }
-    k.say(.Info, "$address gets requests again, because somebody has said \"bloodgate resume\"")
+    k.say(.Info, "$address gets requests again, because somebody has said \"gate resume\"")
     let said = "$address gets requests again."
     for row in k.rows() {
         if row.address != address || row.health.state(steady()) != .Out { continue }
@@ -405,7 +405,7 @@ fn manage_app(command: str, address: str, name: Option<str>, folder: str, wait: 
         }
         return move first
     }
-    if wait.is_none() && !ends { return Answered { out: "${first.out}Wait until nothing is under way there with: bloodgate pause $address --wait\n" } }
+    if wait.is_none() && !ends { return Answered { out: "${first.out}Wait until nothing is under way there with: gate pause $address --wait\n" } }
     tell_people(first.out)
     let most: Option<u64> = wait ?? .Some(RIGHT_AWAY)
     if ends {

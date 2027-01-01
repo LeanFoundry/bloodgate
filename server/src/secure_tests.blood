@@ -1,5 +1,5 @@
 /// The server between visitors and an application that wants TLS, which the test plays.
-namespace bloodgate
+namespace gate
 
 priv fn wait_a_little() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
 

@@ -1,21 +1,21 @@
 {
  "date": "2027-01-01",
  "versions": {
-  "bloodgate": "0.5.0",
+  "gate": "0.5.0",
   "NGINX Ingress Controller": "5.8.2",
   "Traefik": "3.8.3"
  },
  "rounds": 5,
  "seconds": 2,
  "rest_mb": {
-  "bloodgate": 5.9,
+  "gate": 5.9,
   "NGINX Ingress Controller": 83.9,
   "Traefik": 112.1
  },
  "rows": [
   {
    "load": "HTTP/1.1",
-   "server": "bloodgate",
+   "server": "gate",
    "rate": 25419,
    "spread": 7,
    "memory_mb": 6.1
@@ -36,7 +36,7 @@
   },
   {
    "load": "HTTP/2, encrypted",
-   "server": "bloodgate",
+   "server": "gate",
    "rate": 33416,
    "spread": 9,
    "memory_mb": 9.0

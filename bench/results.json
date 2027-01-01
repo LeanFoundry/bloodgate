@@ -1,7 +1,7 @@
 {
  "date": "2026-12-30",
  "versions": {
-  "bloodgate": "0.4.0",
+  "gate": "0.4.0",
   "nginx": "1.28.3",
   "lighttpd": "1.4.85",
   "Traefik": "3.7.17"
@@ -9,7 +9,7 @@
  "rounds": 5,
  "seconds": 2,
  "rest_mb": {
-  "bloodgate": 5.42,
+  "gate": 5.42,
   "nginx": 11.18,
   "lighttpd": 5.59,
   "Traefik": 88.31
@@ -17,7 +17,7 @@
  "rows": [
   {
    "load": "page",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 68369,
    "spread": 22,
@@ -47,7 +47,7 @@
   },
   {
    "load": "style sheet",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 55884,
    "spread": 35,
@@ -77,7 +77,7 @@
   },
   {
    "load": "style sheet, not compressed",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 63200,
    "spread": 24,
@@ -107,7 +107,7 @@
   },
   {
    "load": "API",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 24093,
    "spread": 2,
@@ -147,7 +147,7 @@
   },
   {
    "load": "JSON, compressed on the way",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 14459,
    "spread": 2,
@@ -177,7 +177,7 @@
   },
   {
    "load": "events",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 256,
    "rate": 2123,
    "spread": 3,
@@ -217,7 +217,7 @@
   },
   {
    "load": "mix",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 512,
    "rate": 10853,
    "spread": 2,
@@ -247,7 +247,7 @@
   },
   {
    "load": "API over HTTPS",
-   "server": "bloodgate",
+   "server": "gate",
    "connections": 64,
    "rate": 26988,
    "spread": 4,

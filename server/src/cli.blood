@@ -1,14 +1,14 @@
 /// What the program answers to its commands.
-namespace bloodgate
+namespace gate
 
 /// Where the configuration is if nobody says it.
-priv const USUAL_PATH: str = "/etc/bloodgate"
+priv const USUAL_PATH: str = "/etc/gate"
 
-const HELP: str = "bloodgate, a web server
+const HELP: str = "gate, a web server
 
-bloodgate PATH                    Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
+gate PATH                         Serves what a configuration says, until it gets a signal: HUP reads the configuration again, USR1 opens
                                   the logs again, USR2 has a new version take over, QUIT ends after the last answers, and TERM ends soon.
-bloodgate COMMAND
+gate COMMAND
   check [PATH] [--all] [--json]   Says whether a configuration is right, and what to change if it is not.
   explain URL [PATH]              Says which site answers an address, and with what.
   words [NAME]                    Shows the words of a configuration, each with an example.
@@ -34,23 +34,23 @@ bloodgate COMMAND
   ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--certificates NAMESPACE] [--address ADDRESS]
           [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--external-names] [--once] [--json]
                                   Follows the Ingresses of a Kubernetes cluster, and its Gateways and HTTPRoutes if it has the Gateway API. It writes routes.conf and the certificates into a folder,
-                                  /run/bloodgate, for a configuration that includes that file, and has the server beside it take over
-                                  every change. --class says whose Ingresses count, usually bloodgate. --certificate names a Secret for
+                                  /run/gate, for a configuration that includes that file, and has the server beside it take over
+                                  every change. --class says whose Ingresses count, usually gate. --certificate names a Secret for
                                   hosts without a certificate of their own. --certificates names the namespace
-                                  that \"bloodgate certificates\" puts the ordered ones into. --address or --publish-service say what the status of the
+                                  that \"gate certificates\" puts the ordered ones into. --address or --publish-service say what the status of the
                                   Ingresses shows. Each Gateway gets a service like that of --publish-service, beside it, and a port from
                                   10000 on for each of its own. With --namespace, Gateways are not followed. It listens on 8000 and 8443 without other numbers. --server is the configuration of the server if there are several. --once ends after
                                   the first time, before a server starts. --api is where kubectl proxy listens, for a
                                   start outside of a cluster.
   certificates [--issuer \"ISSUER [E-MAIL]\"] [--certificates NAMESPACE] [--class NAME] [--api URL] [--json]
                                   Orders certificates for the hosts of a Kubernetes cluster that have none, and renews them in time. Each one
-                                  lies as a Secret in a namespace of its own, blood-certs, and stays there when the one that it was for goes.
+                                  lies as a Secret in a namespace of its own, gate-certs, and stays there when the one that it was for goes.
                                   --issuer has the same words as the line certificates of a configuration, usually letsencrypt. One of
                                   these runs beside all servers, which find the certificates with: ingress --certificates NAMESPACE
   version                         Shows the version of this program.
   help [COMMAND]                  Shows this list, or only what it says about one command.
 
-If several servers run, reload, restart, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/bloodgate. -c PATH
+If several servers run, reload, restart, apps, pause, resume, status, reopen, quit and stop need PATH, or the number of the process. For the other commands, PATH is a file or a folder. Without it, it is /etc/gate. -c PATH
 says the same as PATH.
 "
 
@@ -84,7 +84,7 @@ struct Answered {
 
 priv fn misused(why: str) -> Answered { Answered { code: 2, err: "$why\n" } }
 
-priv const ALL: str = "See all with: bloodgate help"
+priv const ALL: str = "See all with: gate help"
 
 priv fn command_of(word: str) -> Option<(str, u64, str)> {
     for command in COMMANDS { if command.0 == word { return .Some(command.clone()) } }
@@ -101,7 +101,7 @@ priv fn has_option(options: str, option: str) -> bool {
 priv fn unknown(word: str, before: str, otherwise: str) -> Answered {
     let names: Vec<str> = []
     for command in COMMANDS { names.push(command.0.clone()) }
-    if config.nearest(word, names) is .Some(near) { return misused("There is no command \"$word\". Did you mean: bloodgate $before$near") }
+    if config.nearest(word, names) is .Some(near) { return misused("There is no command \"$word\". Did you mean: gate $before$near") }
     misused("There is no command \"$word\"$otherwise. $ALL")
 }
 
@@ -109,7 +109,7 @@ priv fn unknown(word: str, before: str, otherwise: str) -> Answered {
 priv fn misplaced(who: str, option: str) -> Answered {
     if option == "-c" { return misused("$who does not take -c.") }
     let takers: Vec<str> = []
-    for command in COMMANDS { if has_option(command.2, option) { takers.push("\"bloodgate ${command.0}\"") } }
+    for command in COMMANDS { if has_option(command.2, option) { takers.push("\"gate ${command.0}\"") } }
     if takers.is_empty() {
         let near = config.nearest(option, ["--all", "--json", "--wait", "--force", "--end", "--help", "--version"])
         return misused("There is no option $option. ${if near is .Some(one) { "Did you mean: $one" } else { ALL.clone() }}")
@@ -129,8 +129,8 @@ priv fn help_for(name: str) -> str {
         if starts && (line.starts_with("  $name ")) {
             // What is too long for its column has the explanation on the next line.
             if line.len() > 34 && line[33..34] == " " && line[32..33] == " " {
-                out = "bloodgate ${line[2..34].trim()}\n\n${line[34..line.len()]}\n"
-            } else { out = "bloodgate ${line.trim()}\n\n" }
+                out = "gate ${line[2..34].trim()}\n\n${line[34..line.len()]}\n"
+            } else { out = "gate ${line.trim()}\n\n" }
         } else if out != "" { out = "$out${line.trim()}\n" }
     }
     out
@@ -181,7 +181,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
     if args.is_empty() { return Answered { code: 2, err: HELP } }
     let answered = carry_out(args, folder)
     if command_of(args[0]).is_some() && is_there(args[0], folder) {
-        answered.err = "There is also a file or folder named ${args[0]} here. If you mean that one: bloodgate ./${args[0]}\n${answered.err}"
+        answered.err = "There is also a file or folder named ${args[0]} here. If you mean that one: gate ./${args[0]}\n${answered.err}"
     }
     answered
 }
@@ -189,7 +189,7 @@ fn answer(args: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Cloc
 priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine } {
     let options = config.Options {}
     let (args, file) = without_file(given)
-    if args.is_empty() || (file ?? "-") == "" { return misused("-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf") }
+    if args.is_empty() || (file ?? "-") == "" { return misused("-c needs a file: gate -c /etc/gate/gate.conf") }
     let command = match args[0] {
         "-h" | "--help" => "help"
         "--version" => "version"
@@ -198,14 +198,14 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
     let .Some((_, most, taken)) = command_of(command) else {
         if command.starts_with("-") { return misplaced("A start", command) }
         if command == "start" || command == "run" {
-            return misused("There is no command \"$command\", because it starts without one: bloodgate PATH")
+            return misused("There is no command \"$command\", because it starts without one: gate PATH")
         }
         if !is_path(command) && !is_there(command, folder) { return unknown(command, "", ", and no file or folder with this name") }
         let more = if args.len() > 1 { args[1].clone() } else { file ?? "" }
         return if more.starts_with("-") { misplaced("A start", more) } else { misused("A start takes one path, so leave out \"$more\".") }
     }
     for arg in args[1..args.len()] { if arg == "-h" || arg == "--help" { return Answered { out: help_for(command) } } }
-    if file.is_some() && !has_option(taken, "-c") { return misplaced("\"bloodgate $command\"", "-c") }
+    if file.is_some() && !has_option(taken, "-c") { return misplaced("\"gate $command\"", "-c") }
     let is_json = false
     let is_all = false
     let (is_forced, ends) = (false, false)
@@ -226,7 +226,7 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
             names.push(arg.clone())
             continue
         }
-        if !has_option(taken, arg) { return misplaced("\"bloodgate $command\"", arg) }
+        if !has_option(taken, arg) { return misplaced("\"gate $command\"", arg) }
         match arg {
             "--wait" => {
                 wait = .Some(.None)
@@ -239,11 +239,11 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
         }
     }
     if (command == "pause" || command == "resume") && names.is_empty() {
-        return misused("Which application? See all of them with \"bloodgate apps\". For example: bloodgate $command 10.0.0.5:8080")
+        return misused("Which application? See all of them with \"gate apps\". For example: gate $command 10.0.0.5:8080")
     }
-    if command == "explain" && names.is_empty() { return misused("Which address? For example: bloodgate explain https://example.org/") }
+    if command == "explain" && names.is_empty() { return misused("Which address? For example: gate explain https://example.org/") }
     if file is .Some(path) { names.push(path.clone()) }
-    if names.len() > most { return misused("\"bloodgate $command\" has no use for \"${names[most]}\".") }
+    if names.len() > most { return misused("\"gate $command\" has no use for \"${names[most]}\".") }
     let name: Option<str> = if names.is_empty() { .None } else { .Some(names[0].clone()) }
     match command {
         "check" => {
@@ -283,7 +283,7 @@ priv fn carry_out(given: [str], folder: str) -> Answered needs { std.sys.Fs, std
         "apps" => order(if is_json { "apps json" } else { "apps" }, name, folder)
         "pause" | "resume" => {
             let address = names[0].clone()
-            if ends && wait is .Some(.None) { return misused("Say how long to wait before the rest is ended. For example: bloodgate pause $address --wait 30s --end") }
+            if ends && wait is .Some(.None) { return misused("Say how long to wait before the rest is ended. For example: gate pause $address --wait 30s --end") }
             manage_app(command, address, if names.len() > 1 { .Some(names[1].clone()) } else { .None }, folder, wait, is_forced, ends)
         }
         _ => {

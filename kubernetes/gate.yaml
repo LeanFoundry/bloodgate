@@ -1,8 +1,8 @@
-# bloodgate as the ingress controller of a whole cluster, for Ingresses with `ingressClassName: bloodgate`,
+# Gate as the ingress controller of a whole cluster, for Ingresses with `ingressClassName: gate`,
 # and for the Gateways of the class in gateway-class.yaml, if the cluster has the Gateway API.
 # Two containers share a folder in memory: `ingress` follows the cluster and writes routes.conf, `server` answers visitors.
 # Only the first one has a token for the API server.
-# "image: bloodgate" stands for the image from kubernetes/Dockerfile, under the name it has in your registry.
+# "image: gate" stands for the image from kubernetes/Dockerfile, under the name it has in your registry.
 #
 # Annotations count in the words of this project, of the community's ingress-nginx, of F5 NGINX and of Traefik: see README.md.
 # Secrets with passwords for visitors need the label leanfoundry.github.io/login=true. For services of the type ExternalName, add
@@ -13,21 +13,21 @@
 # A worker from before a change stays until its last WebSocket has ended.
 apiVersion: v1
 kind: Namespace
-metadata: {name: bloodgate}
+metadata: {name: gate}
 ---
 apiVersion: networking.k8s.io/v1
 kind: IngressClass
-metadata: {name: bloodgate}
-spec: {controller: leanfoundry.github.io/bloodgate}
+metadata: {name: gate}
+spec: {controller: leanfoundry.github.io/gate}
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: {name: bloodgate, namespace: bloodgate}
+metadata: {name: gate, namespace: gate}
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
-metadata: {name: bloodgate}
+metadata: {name: gate}
 rules:
   - {apiGroups: [networking.k8s.io], resources: [ingresses], verbs: [list, watch]}
   - {apiGroups: [networking.k8s.io], resources: [ingresses/status], verbs: [patch]}
@@ -42,28 +42,28 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
-metadata: {name: bloodgate}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: bloodgate}
-subjects: [{kind: ServiceAccount, name: bloodgate, namespace: bloodgate}]
+metadata: {name: gate}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: gate}
+subjects: [{kind: ServiceAccount, name: gate, namespace: gate}]
 ---
 # Each Gateway gets a service of its own in this namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: {name: bloodgate, namespace: bloodgate}
+metadata: {name: gate, namespace: gate}
 rules:
   - {apiGroups: [""], resources: [services], verbs: [create, patch, delete]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: {name: bloodgate, namespace: bloodgate}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: bloodgate}
-subjects: [{kind: ServiceAccount, name: bloodgate, namespace: bloodgate}]
+metadata: {name: gate, namespace: gate}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: gate}
+subjects: [{kind: ServiceAccount, name: gate, namespace: gate}]
 ---
 apiVersion: v1
 kind: ConfigMap
-metadata: {name: bloodgate, namespace: bloodgate}
+metadata: {name: gate, namespace: gate}
 data:
-  bloodgate.conf: |
+  gate.conf: |
     workers 2
     # Proxies in front of this one that may say who the visitor is, for example: trust 10.0.0.0/8 from X-Forwarded-For
     log /dev/stdout
@@ -72,19 +72,19 @@ data:
         = /healthz respond 200 ok
         /* respond 404
     }
-    include /run/bloodgate/routes.conf
+    include /run/gate/routes.conf
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: bloodgate, namespace: bloodgate, labels: {app: bloodgate}}
+metadata: {name: gate, namespace: gate, labels: {app: gate}}
 spec:
   replicas: 1
   strategy: {rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
-  selector: {matchLabels: {app: bloodgate}}
+  selector: {matchLabels: {app: gate}}
   template:
-    metadata: {labels: {app: bloodgate}}
+    metadata: {labels: {app: gate}}
     spec:
-      serviceAccountName: bloodgate
+      serviceAccountName: gate
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -96,25 +96,25 @@ spec:
       initContainers:
         # The server starts with everything that is there already.
         - name: first
-          image: bloodgate
-          args: [ingress, --publish-service, bloodgate/bloodgate, --once]
+          image: gate
+          args: [ingress, --publish-service, gate/gate, --once]
           securityContext: &locked {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: &small {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 128Mi}}
           volumeMounts: &both
-            - {name: routes, mountPath: /run/bloodgate}
+            - {name: routes, mountPath: /run/gate}
             - {name: token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
       containers:
         - name: ingress
-          image: bloodgate
-          args: [ingress, --publish-service, bloodgate/bloodgate]
+          image: gate
+          args: [ingress, --publish-service, gate/gate]
           securityContext: *locked
           resources: *small
           volumeMounts: *both
         - name: server
-          image: bloodgate
-          args: [/etc/bloodgate/bloodgate.conf]
+          image: gate
+          args: [/etc/gate/gate.conf]
           # Where it remembers which applications are paused.
-          env: [{name: BLOODGATE_STATE, value: /tmp}]
+          env: [{name: GATE_STATE, value: /tmp}]
           ports:
             - {name: http, containerPort: 8000}
             - {name: https, containerPort: 8443}
@@ -126,13 +126,13 @@ spec:
           securityContext: *locked
           resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 256Mi}}
           volumeMounts:
-            - {name: routes, mountPath: /run/bloodgate, readOnly: true}
-            - {name: config, mountPath: /etc/bloodgate, readOnly: true}
+            - {name: routes, mountPath: /run/gate, readOnly: true}
+            - {name: config, mountPath: /etc/gate, readOnly: true}
             - {name: temporary, mountPath: /tmp}
       volumes:
         - {name: routes, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
         - {name: temporary, emptyDir: {}}
-        - {name: config, configMap: {name: bloodgate}}
+        - {name: config, configMap: {name: gate}}
         - name: token
           projected:
             defaultMode: 0440
@@ -142,12 +142,12 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: {name: bloodgate, namespace: bloodgate}
+metadata: {name: gate, namespace: gate}
 spec:
   type: LoadBalancer
   # Otherwise the address of the visitor is lost on the way.
   externalTrafficPolicy: Local
-  selector: {app: bloodgate}
+  selector: {app: gate}
   ports:
     - {name: http, port: 80, targetPort: http}
     - {name: https, port: 443, targetPort: https}

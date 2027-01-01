@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// What is known about a request.
-namespace bloodgate
+namespace gate
 
 /// One moment, on the clock that never jumps and on the one of the people, in thousandths of a second.
 @derive(Copy)

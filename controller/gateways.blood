@@ -3,7 +3,7 @@
 namespace controller
 
 /// The name that a GatewayClass calls this program by.
-pub const CONTROLLER: str = "leanfoundry.github.io/bloodgate"
+pub const CONTROLLER: str = "leanfoundry.github.io/gate"
 const GROUP: str = "gateway.networking.k8s.io"
 /// The ports on which the server listens for Gateways. Each port of a Gateway has one of its own, because two Gateways may both want port 80.
 const FIRST_PORT: u16 = 10000
@@ -353,7 +353,7 @@ priv fn Maker.judge_route(mut m: Maker, cluster: Cluster, route: HttpRoute, key:
 
 /// How much configuration the routes of one namespace may make, and all of them, in bytes. Without a limit, one could take the memory of all others.
 /// Who comes last is refused, so what is served stays. A server that starts with 4 MB of conditions needs 256 MB of memory for a moment, which is
-/// all that kubernetes/bloodgate.yaml gives it. An ordinary route makes less than 1 KB.
+/// all that kubernetes/gate.yaml gives it. An ordinary route makes less than 1 KB.
 priv const MOST_OF_ONE: u64 = 500_000
 priv const MOST_OF_ALL: u64 = 2_000_000
 

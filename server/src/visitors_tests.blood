@@ -1,5 +1,5 @@
 /// The server and visitors who come with TLS, whom the test plays.
-namespace bloodgate
+namespace gate
 
 /// Time for other processes, which no clock of a test can move.
 priv fn rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
@@ -233,10 +233,10 @@ test "visitors come with TLS" {
         expect(talk(door, "\u{17}\u{3}\u{3}\u{0}\u{5}hello").starts_with("\u{15}"), "no greeting gets an alert")?
         let page = talk(plain, page_from("/numbers", "bare.test"))
         for kind in ["version=\"TLSv1.3\",resumed=\"no\"", "version=\"TLSv1.3\",resumed=\"yes\""] {
-            expect((number_in(told_as(page, "bloodgate_tls_handshakes_total{$kind}")) ?? 0) > 0, "handshakes with $kind: $page")?
+            expect((number_in(told_as(page, "gate_tls_handshakes_total{$kind}")) ?? 0) > 0, "handshakes with $kind: $page")?
         }
-        expect(told_as(page, "bloodgate_tls_handshake_failures_total") == "2", "the stranger and the one without a greeting: $page")?
-        expect(told_as(page, "bloodgate_certificate_expiry_timestamp_seconds{name=\"site.test\"}") == "4952102428", "the end of a certificate: $page")?
+        expect(told_as(page, "gate_tls_handshake_failures_total") == "2", "the stranger and the one without a greeting: $page")?
+        expect(told_as(page, "gate_certificate_expiry_timestamp_seconds{name=\"site.test\"}") == "4952102428", "the end of a certificate: $page")?
 
         // A connection that is encrypted cannot go to another worker. It has one more answer, as before the change.
         let stays = come_with_tls(door, stranger, "site.test")

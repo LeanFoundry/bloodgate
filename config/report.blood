@@ -206,7 +206,7 @@ priv fn Checked.mistakes(checked: Checked, path: str, shown: u64, mut out: str) 
     let program = checked.options.product.clone()
     out.push(count(sorted.len(), "mistake"))
     if !files.is_empty() { out.push(" in ${count(files.len(), "file")}") }
-    out.push(". $program does not start like this. If it is running, it goes on as before.\n")
+    out.push(". ${checked.options.called()} does not start like this. If it is running, it goes on as before.\n")
     out.push("Change the lines above, then look again with: $program check $path\n")
 }
 

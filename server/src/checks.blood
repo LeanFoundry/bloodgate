@@ -1,6 +1,6 @@
 // The rules and the sentences are translated from jetgate (Apache-2.0).
 /// Asks applications again and again whether they are well, as the line "check" of their group says it.
-namespace bloodgate
+namespace gate
 
 /// Tokens of `epoll` for these connections. Doors follow behind them.
 const PROBES: u64 = 0xffff_fff0_0000
@@ -11,7 +11,7 @@ priv const MOST_READ: u64 = 65536
 priv const SHORTEST: u64 = 25
 /// The rest of an answer has this long, so that the application does not see a broken connection each time.
 priv const REST_OF_ANSWER: u64 = 1000
-priv const CHECKER: str = "bloodgate-check"
+priv const CHECKER: str = "gate-check"
 priv const QUESTION: str = "the question about its health"
 
 @derive(Copy, Eq)

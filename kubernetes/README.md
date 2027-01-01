@@ -1,13 +1,13 @@
-# bloodgate in Kubernetes
+# Gate in Kubernetes
 
 | File | What it is for |
 | --- | --- |
 | [Dockerfile](Dockerfile) | The image. There is no public one yet, so build it first |
-| [bloodgate.yaml](bloodgate.yaml) | The server, with a controller for Ingress and the Gateway API beside it |
+| [gate.yaml](gate.yaml) | The server, with a controller for Ingress and the Gateway API beside it |
 | [gateway-class.yaml](gateway-class.yaml) | The class for Gateways |
 | [certificates.yaml](certificates.yaml) | Orders certificates and keeps them. Optional |
 
-The [website](https://leanfoundry.github.io/bloodgate/#deploy) goes through the steps.
+The [website](https://leanfoundry.github.io/gate/#deploy) goes through the steps.
 
 ## An Ingress
 
@@ -21,7 +21,7 @@ metadata:
     leanfoundry.github.io/https-redirect: "true"
     leanfoundry.github.io/upload: 20m
 spec:
-  ingressClassName: bloodgate
+  ingressClassName: gate
   tls: [{hosts: [shop.example.com]}]
   rules:
     - host: shop.example.com
@@ -36,11 +36,11 @@ spec:
 
 ## Certificates
 
-`bloodgate certificates` orders certificates from Let's Encrypt or another ACME issuer, renews them, and keeps each as a Secret in
-the namespace `blood-certs`. Every server finds them there.
+`gate certificates` orders certificates from Let's Encrypt or another ACME issuer, renews them, and keeps each as a Secret in
+the namespace `gate-certs`. Every server finds them there.
 
 1. Apply [certificates.yaml](certificates.yaml), with your image.
-2. In [bloodgate.yaml](bloodgate.yaml), add `--certificates, blood-certs` to `args` of both containers with `ingress`.
+2. In [gate.yaml](gate.yaml), add `--certificates, gate-certs` to `args` of both containers with `ingress`.
 
 | Who asks | How |
 | --- | --- |
@@ -49,18 +49,18 @@ the namespace `blood-certs`. Every server finds them there.
 
 - **They outlive the application.** Delete a namespace and create it again: its hosts have the same certificates at once, and nothing
   is ordered. Nobody deletes a certificate by itself. One that no host wants any more is no longer renewed.
-- **Keys stay in one place.** Only `bloodgate certificates` may write Secrets, and only in `blood-certs`. Applications do not see them.
+- **Keys stay in one place.** Only `gate certificates` may write Secrets, and only in `gate-certs`. Applications do not see them.
 - **Your own come first.** An existing Secret is used as it is, and an Ingress with an annotation of cert-manager is left to that.
 - The issuer asks at port 80 of the host, so its name has to lead to this cluster. Names with a star cannot be ordered.
-- Back up the namespace `blood-certs` if you move to another cluster.
+- Back up the namespace `gate-certs` if you move to another cluster.
 
 ## Annotations of an Ingress
 
-bloodgate reads four kinds, so an Ingress for another controller often needs only another `ingressClassName`:
+Gate reads four kinds, so an Ingress for another controller often needs only another `ingressClassName`:
 
 | Start of the name | Whose |
 | --- | --- |
-| `leanfoundry.github.io/` | bloodgate. These win over the others |
+| `leanfoundry.github.io/` | Gate. These win over the others |
 | `nginx.ingress.kubernetes.io/` | [ingress-nginx](https://github.com/kubernetes/ingress-nginx) of the Kubernetes project, retired in March 2026 |
 | `nginx.org/`, `nginx.com/` | [NGINX Ingress Controller](https://github.com/nginx/kubernetes-ingress) by F5 |
 | `traefik.ingress.kubernetes.io/` | [Traefik](https://doc.traefik.io/traefik/), at an Ingress and at a service |
@@ -68,7 +68,7 @@ bloodgate reads four kinds, so an Ingress for another controller often needs onl
 An annotation that is not supported is named in the log of the controller. If it may be about who gets in, such as a snippet, a
 middleware or a policy, its paths answer 503 until it is gone: better closed than open by mistake.
 
-Values are those of the lines that `bloodgate words` explains.
+Values are those of the lines that `gate words` explains.
 
 | `leanfoundry.github.io/…` | Example | What it does |
 | --- | --- | --- |
@@ -104,13 +104,13 @@ Values are those of the lines that `bloodgate words` explains.
 
 ### Secrets with passwords
 
-The Secret lies in the namespace of the Ingress and has the label `leanfoundry.github.io/login=true`. Without the label bloodgate
+The Secret lies in the namespace of the Ingress and has the label `leanfoundry.github.io/login=true`. Without the label Gate
 does not read it, and the path answers 503. It has the lines of a htpasswd file under `auth` or `htpasswd`. With `login-map: "true"`,
 each name is a key of its own.
 
 ### Services of the type ExternalName
 
-They count only with `--external-names` at `bloodgate ingress`: whoever may create such a service can then have the server ask any
+They count only with `--external-names` at `gate ingress`: whoever may create such a service can then have the server ask any
 address that it reaches.
 
 ## Not there yet
@@ -119,4 +119,4 @@ address that it reaches.
   the type ExternalName, and routes other than HTTPRoute. A route that asks for one of these says so in its status.
 - Connections with TCP or UDP that are not HTTP.
 - Snippets of nginx configuration, and middlewares of Traefik.
-- `blood-certs` for other controllers, such as Traefik and NGINX. This is planned.
+- `gate-certs` for other controllers, such as Traefik and NGINX. This is planned.

@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// The PROXY protocol: what a server in front says about a connection, before anything else comes on it.
-namespace bloodgate
+namespace gate
 
 /// The first bytes of the second version. No other protocol begins like this.
 priv const SIGN: [u8; 12] = [13, 10, 13, 10, 0, 13, 10, 81, 85, 73, 84, 10]

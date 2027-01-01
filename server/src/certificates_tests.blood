@@ -1,5 +1,5 @@
 /// Orders of certificates, with an issuer that lives in this file.
-namespace bloodgate
+namespace gate
 
 /// What the issuer has been asked, and which names it does not like.
 priv struct Issuing {

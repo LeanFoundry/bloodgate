@@ -1,6 +1,6 @@
 /// Visitors with HTTP/2. One connection carries many requests, and each of them has a place in the table of visitors, as if it had come on
 /// its own: what it sends and gets passes through [[http2.Connection]] instead of a socket.
-namespace bloodgate
+namespace gate
 
 /// A connection with HTTP/2.
 struct Carrier {

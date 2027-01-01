@@ -1,8 +1,8 @@
-/// The `bloodgate` program.
+/// The `gate` program.
 Package {
-    name: "bloodgate"
+    name: "gate"
     src: "src"
-    entry: "bloodgate.main"
+    entry: "gate.main"
     // Only for descriptors that come as numbers, in `held`.
     ffi: Ffi {}
     deps: [

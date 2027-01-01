@@ -1,5 +1,5 @@
 /// Applications that the test plays are well or not, and the server finds out.
-namespace bloodgate
+namespace gate
 
 /// Plays an application at a local socket. What it says about its health is in a file, and it writes down how it was asked.
 priv fn play_health(place: str, name: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
@@ -86,7 +86,7 @@ test "checks say who gets requests" {
         let one = who(door, 6)
         expect(one == "b", "only the other one answers: $one")?
         let asked = std.text.from_utf8_lossy(std.sys.Fs.read("$place/asked")?)
-        expect(asked == "GET /health HTTP/1.1\r\nhost: shop.test\r\nuser-agent: bloodgate-check\r\naccept: */*\r\nconnection: close\r\n\r\n", "the question: $asked")?
+        expect(asked == "GET /health HTTP/1.1\r\nhost: shop.test\r\nuser-agent: gate-check\r\naccept: */*\r\nconnection: close\r\n\r\n", "the question: $asked")?
 
         std.sys.write_text("$place/a.health", "200")?
         expect(until_said(said, "unix:$place/a in the group shop is back after "), "it is back")?

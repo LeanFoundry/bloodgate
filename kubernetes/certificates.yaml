@@ -1,6 +1,6 @@
-# Certificates from Let's Encrypt for the hosts of a cluster, beside bloodgate.yaml. It takes two steps:
+# Certificates from Let's Encrypt for the hosts of a cluster, beside gate.yaml. It takes two steps:
 #   1. kubectl apply -f certificates.yaml
-#   2. In bloodgate.yaml, add "--certificates, blood-certs" to "args" of both containers with "ingress".
+#   2. In gate.yaml, add "--certificates, gate-certs" to "args" of both containers with "ingress".
 #
 # Who gets one: every host under "tls" of an Ingress whose Secret is not there, and every HTTPS listener of a Gateway with
 #   tls: {options: {leanfoundry.github.io/certificate: order}}
@@ -9,20 +9,20 @@
 #
 # Each certificate lies in this namespace as a Secret with the name of its host, and nobody deletes it. Delete the namespace of an
 # application and create it again: it has the same certificate at once, and nothing is ordered. Keys never go to other namespaces.
-# Whoever deletes the namespace blood-certs itself deletes them all.
+# Whoever deletes the namespace gate-certs itself deletes them all.
 apiVersion: v1
 kind: Namespace
-metadata: {name: blood-certs}
+metadata: {name: gate-certs}
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: {name: blood-certs, namespace: blood-certs}
+metadata: {name: gate-certs, namespace: gate-certs}
 automountServiceAccountToken: false
 ---
 # It only reads the cluster, to know which hosts want a certificate.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
-metadata: {name: blood-certs}
+metadata: {name: gate-certs}
 rules:
   - {apiGroups: [networking.k8s.io], resources: [ingresses], verbs: [list, watch]}
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
@@ -31,35 +31,35 @@ rules:
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
-metadata: {name: blood-certs}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: blood-certs}
-subjects: [{kind: ServiceAccount, name: blood-certs, namespace: blood-certs}]
+metadata: {name: gate-certs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: gate-certs}
+subjects: [{kind: ServiceAccount, name: gate-certs, namespace: gate-certs}]
 ---
 # The only place where it may write.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata: {name: blood-certs, namespace: blood-certs}
+metadata: {name: gate-certs, namespace: gate-certs}
 rules:
   - {apiGroups: [""], resources: [secrets], verbs: [create, patch]}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata: {name: blood-certs, namespace: blood-certs}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blood-certs}
-subjects: [{kind: ServiceAccount, name: blood-certs, namespace: blood-certs}]
+metadata: {name: gate-certs, namespace: gate-certs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: gate-certs}
+subjects: [{kind: ServiceAccount, name: gate-certs, namespace: gate-certs}]
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: {name: blood-certs, namespace: blood-certs, labels: {app: blood-certs}}
+metadata: {name: gate-certs, namespace: gate-certs, labels: {app: gate-certs}}
 spec:
   # Two of them would order everything twice. While none runs, the certificates that are there stay in use.
   replicas: 1
   strategy: {type: Recreate}
-  selector: {matchLabels: {app: blood-certs}}
+  selector: {matchLabels: {app: gate-certs}}
   template:
-    metadata: {labels: {app: blood-certs}}
+    metadata: {labels: {app: gate-certs}}
     spec:
-      serviceAccountName: blood-certs
+      serviceAccountName: gate-certs
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -69,15 +69,15 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: certificates
-          image: bloodgate
+          image: gate
           # letsencrypt-staging is for trying it out: nobody trusts its certificates, and it allows many more. An e-mail address may
           # follow the name: "letsencrypt me@example.com". Others: zerossl, google, or the https:// address of an ACME directory.
           args: [certificates, --issuer, letsencrypt]
-          env: [{name: BLOODGATE_STATE, value: /run/bloodgate}]
+          env: [{name: GATE_STATE, value: /run/gate}]
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 128Mi}}
           volumeMounts:
-            - {name: orders, mountPath: /run/bloodgate}
+            - {name: orders, mountPath: /run/gate}
             - {name: token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
       volumes:
         # Keys lie only in memory here. The Secrets are what stays.

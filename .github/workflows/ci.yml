@@ -19,13 +19,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: ./build.sh
       - run: build/blood/blood check && build/blood/blood lint
-      - run: BLOODGATE_TEST_PROGRAM="$PWD/build/bloodgate" build/blood/blood test
+      - run: GATE_TEST_PROGRAM="$PWD/build/gate" build/blood/blood test
       - name: Pack
         run: |
           set -eu
-          name=bloodgate_${GITHUB_REF_NAME##*/}_linux_amd64
+          name=gate_${GITHUB_REF_NAME##*/}_linux_amd64
           mkdir -p "dist/$name/licenses"
-          cp build/bloodgate LICENSE NOTICE README.md "dist/$name/"
+          cp build/gate LICENSE NOTICE README.md "dist/$name/"
           cp tls/boringssl/source/LICENSE "dist/$name/licenses/BoringSSL.txt"
           cp build/blood/LICENSE "dist/$name/licenses/Blood.txt"
           cp build/blood/THIRD-PARTY-NOTICES.md "dist/$name/licenses/Blood-third-party.md"
@@ -51,4 +51,4 @@ jobs:
           path: dist
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag --title "bloodgate $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --verify-tag --title "Gate $GITHUB_REF_NAME" --generate-notes

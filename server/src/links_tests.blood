@@ -1,5 +1,5 @@
 /// The server between a visitor with gRPC and applications that answer it. Both ends are played by the test.
-namespace bloodgate
+namespace gate
 
 /// A connection that the application has.
 struct Callee {

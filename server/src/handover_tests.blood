@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace gate
 
 test "the next program reads all that this one has written down" {
     provide { sys.Linux, tls.Engine } {
@@ -75,7 +75,7 @@ test "a new program takes over, and one that does not work harms nobody" {
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
         let me: Option<str> = .Some("$keeper")
         expect(comes(door, LAST_ONE, "one").ends_with("one"), "it answers")?
-        expect(order("status", me, "/").out.contains("The program was changed since then. Have the new one take over with: bloodgate restart"), "another program is there")?
+        expect(order("status", me, "/").out.contains("The program was changed since then. Have the new one take over with: gate restart"), "another program is there")?
 
         for (script, wanted) in [
             ("#!/bin/sh\necho 'no such library' >&2\nexit 7\n", "no such library\n"),
@@ -91,8 +91,8 @@ test "a new program takes over, and one that does not work harms nobody" {
             expect(talk(door, LAST_ONE).ends_with("one"), "the one before goes on")?
         }
 
-        let .Some(real) = std.sys.Env.var("BLOODGATE_TEST_PROGRAM") else {
-            announce("not tried without BLOODGATE_TEST_PROGRAM: that a real program takes over")
+        let .Some(real) = std.sys.Env.var("GATE_TEST_PROGRAM") else {
+            announce("not tried without GATE_TEST_PROGRAM: that a real program takes over")
             return
         }
         put(program, real)?
@@ -122,7 +122,7 @@ test "a new program takes over, and one that does not work harms nobody" {
         for (text, workers) in [("two", 2u64), ("three", 1), ("four", 3)] {
             std.sys.write_text("$place/a.conf", site_with(door, text, workers))?
             let done = order("restart", me, "/")
-            expect(done.code == 0 && done.out.contains("bloodgate $VERSION has taken over as process $keeper."), "it takes over: ${done.out}${done.err}")?
+            expect(done.code == 0 && done.out.contains("Gate $VERSION has taken over as process $keeper."), "it takes over: ${done.out}${done.err}")?
             expect(talk(door, LAST_ONE).ends_with(text), "the new one answers")?
             let how = order("status", me, "/").out
             expect(how.contains("as process $keeper,") && how.contains("\n  Workers        $workers") && !how.contains("The program was changed"), "status: $how")?
@@ -140,10 +140,10 @@ test "a new program takes over, and one that does not work harms nobody" {
         expect(status == 0, "every visitor gets an answer, but: ${status >> 8}")?
 
         // Lists of processes say who is who.
-        expect(name_shown("$keeper") == "bloodgate: parent", "the name of the parent: ${name_shown("$keeper")}")?
+        expect(name_shown("$keeper") == "gate: parent", "the name of the parent: ${name_shown("$keeper")}")?
         let names: Vec<str> = []
         for child in std.text.trim(std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?).split(" ") { names.push(name_shown(child)) }
-        expect(names.contains("bloodgate: worker 1") && names.contains("bloodgate: worker 2"), "the names of the workers: ${std.text.join(names, ", ")}")?
+        expect(names.contains("gate: worker 1") && names.contains("gate: worker 2"), "the names of the workers: ${std.text.join(names, ", ")}")?
 
         // Nothing piles up from one program to the next.
         let open: Vec<u64> = []
@@ -164,8 +164,8 @@ test "a new program takes over, and one that does not work harms nobody" {
 test "a server that is started with a command keeps its words when it gets a name" {
     provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio } {
         assert copied("/a path/a.conf") == "/a path/a.conf"
-        let .Some(real) = std.sys.Env.var("BLOODGATE_TEST_PROGRAM") else {
-            announce("not tried without BLOODGATE_TEST_PROGRAM: that a real program starts with a command")
+        let .Some(real) = std.sys.Env.var("GATE_TEST_PROGRAM") else {
+            announce("not tried without GATE_TEST_PROGRAM: that a real program starts with a command")
             return
         }
         let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-words"
@@ -179,7 +179,7 @@ test "a server that is started with a command keeps its words when it gets a nam
         for _ in 0..100 { if std.sys.Fs.exists("$place/number")? { break } else { wait_a_moment() } }
         let keeper = std.text.trim(std.sys.Fs.read_text("$place/number")?).clone()
         defer { let _ = sys.Linux.kill(std.num.parse_i32(keeper) ?? 0, sys.KILL) ?? 0 }
-        expect(name_shown(keeper) == "bloodgate: parent", "its name: ${name_shown(keeper)}")?
+        expect(name_shown(keeper) == "gate: parent", "its name: ${name_shown(keeper)}")?
         for (word, text) in [("reload", "two"), ("restart", "three"), ("reload", "four")] {
             std.sys.write_text(config, site_with(door, text, 1))?
             let done = order(word, .Some(config.clone()), "/")

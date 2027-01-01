@@ -458,14 +458,14 @@ test "an application can speak gRPC" {
 
 test "a site with HTTPS needs a certificate of its own" {
     let said = refusal("example.com files /var/www")
-    assert said.contains("this site needs a certificate, and bloodgate orders none unless \"certificates letsencrypt\" stands above the sites")
+    assert said.contains("this site needs a certificate, and Gate orders none unless \"certificates letsencrypt\" stands above the sites")
     assert said.contains("certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key")
     assert refusal("example.com, *.example.com { files /var/www }").contains("orders none unless")
     assert refusal("example.com { certificate off; files /var/www }").contains("orders none unless")
     assert refusal("example.com { certificate a.pem a.key; files /var/www }") == ""
     assert refusal("http://example.com files /var/www") == ""
     let said = refusal("example.com { certificate a.pem a.key renew; files /var/www }")
-    assert said.contains("bloodgate does not renew the certificates of others") && said.contains("1 mistake ")
+    assert said.contains("Gate does not renew the certificates of others") && said.contains("1 mistake ")
 }
 
 /// The names that each site orders a certificate for.
@@ -527,7 +527,7 @@ test "what is left out says so" {
         ("tls://a.test { app :1 }", "tls://"),
     ] {
         let said = refusal(case.0)
-        assert said.contains("bloodgate ") && said.contains(case.1) && said.contains("Take this ")
+        assert said.contains("Gate ") && said.contains(case.1) && said.contains("Take this ")
         assert !said.contains("there is no line")
     }
     for one in LEFT_OUT_VALUES {
@@ -618,15 +618,15 @@ test "nobody breaks a share of all requests" {
 test "files of others stand in the place of the line" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/web/sites")?
-        std.sys.write_text("/etc/web/bloodgate.conf", "include sites/*.conf\n")?
+        std.sys.write_text("/etc/web/gate.conf", "include sites/*.conf\n")?
         std.sys.write_text("/etc/web/sites/b.conf", "http://b.test respond 200\n")?
         std.sys.write_text("/etc/web/sites/a.conf", "http://a.test respond 200\n")?
         std.sys.write_text("/etc/web/round.conf", "include round.conf\n")?
         std.sys.write_text("/etc/web/typo.conf", "include sites/a.cnf\n")?
         let found = check("/etc/web", Options {})
         assert found.is_fine()
-        assert found.files() == ["/etc/web/bloodgate.conf", "/etc/web/sites/a.conf", "/etc/web/sites/b.conf"]
-        assert found.report("/etc/web", false) == "/etc/web is valid: 2 sites in 3 files.\n\n  a.test  http  answers 200\n  b.test  http  answers 200\n\nStart it with: bloodgate /etc/web\n"
+        assert found.files() == ["/etc/web/gate.conf", "/etc/web/sites/a.conf", "/etc/web/sites/b.conf"]
+        assert found.report("/etc/web", false) == "/etc/web is valid: 2 sites in 3 files.\n\n  a.test  http  answers 200\n  b.test  http  answers 200\n\nStart it with: gate /etc/web\n"
         assert check("/etc/web/round.conf", Options {}).problems[0].text == "these files include each other without end"
         let typo = check("/etc/web/typo.conf", Options {}).problems[0].clone()
         assert typo.text == "there is no file /etc/web/sites/a.cnf"

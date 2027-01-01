@@ -1,5 +1,5 @@
 /// Visitors stay with the application that answered them first.
-namespace bloodgate
+namespace gate
 
 /// An application that answers with its name and the cookies that it got. `/hold` takes until there is a file that allows it.
 priv fn play_named(place: str, name: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
@@ -60,7 +60,7 @@ priv fn keeps(place: str) -> i32 needs { sys.Linux, tls.Engine, std.sys.Fs, std.
     let keeper = sys.Linux.fork()?
     if keeper == 0 {
         let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str("$place/said"), sys.TO_ADD)?, 2)?
-        let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODGATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
+        let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
     }
     keeper
 }

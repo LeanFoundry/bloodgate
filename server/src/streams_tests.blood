@@ -1,5 +1,5 @@
 /// The server and visitors with HTTP/2, whom the test plays frame by frame.
-namespace bloodgate
+namespace gate
 
 priv const DATA_FRAME: u8 = 0
 priv const HEAD_FRAME: u8 = 1

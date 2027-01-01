@@ -115,7 +115,7 @@ fn ask_over_net(method: str, url: str, body: str, trusted: str) -> Answer needs 
     }
     let place = if host.contains(":") { "[$host]" } else { host.clone() }
     let request = std.bytes.Bytes.new()
-    request.push_str("$method $path HTTP/1.1\r\nhost: $place${if port == 443 { "" } else { ":$port" }}\r\nuser-agent: bloodgate\r\nconnection: close\r\n")
+    request.push_str("$method $path HTTP/1.1\r\nhost: $place${if port == 443 { "" } else { ":$port" }}\r\nuser-agent: gate\r\nconnection: close\r\n")
     if method == "POST" { request.push_str("content-type: application/jose+json\r\ncontent-length: ${body.len()}\r\n") }
     request.push_str("\r\n$body")
     while !request.is_empty() {

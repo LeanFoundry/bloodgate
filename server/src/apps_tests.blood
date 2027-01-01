@@ -1,5 +1,5 @@
 /// Somebody takes applications out for a while, while visitors use them.
-namespace bloodgate
+namespace gate
 
 test "times are said in words" {
     for (seconds, said) in [(0u64, "0 seconds"), (1, "1 second"), (125, "2 minutes"), (3600, "1 hour"), (7260, "2 hours and 1 minute"), (90_000, "1 day and 1 hour"), (172_800, "2 days")] {
@@ -86,7 +86,7 @@ test "an application is paused, waited for, ended and resumed" {
         let keeper = sys.Linux.fork()?
         if keeper == 0 {
             let _ = sys.Linux.instead(sys.Linux.open(sys.HERE, std.bytes.of_str(said), sys.TO_ADD)?, 2)?
-            let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODGATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
+            let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("GATE_STATE", "$place/state")])?) } { keep("$place/a.conf").to_i32() })
         }
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
         expect(until_said(said, "listening on "), "it starts")?
@@ -109,7 +109,7 @@ test "an application is paused, waited for, ended and resumed" {
         for _ in 0..500 { if std.sys.Fs.exists("$place/a.waits") ?? false { break } else { rest_a_little() } }
 
         let refused = run("pause $a ME", me)
-        expect(refused.code == 1 && refused.err == "Nobody else in the group shop can answer now, so visitors would get an error. If that is right: bloodgate pause $a --force\n", "the last one: ${refused.err}")?
+        expect(refused.code == 1 && refused.err == "Nobody else in the group shop can answer now, so visitors would get an error. If that is right: gate pause $a --force\n", "the last one: ${refused.err}")?
         let back = run("resume $b ME --wait 5s", me)
         expect(back.code == 0 && back.out == "It is well.\n", "the second is back: ${back.err}")?
         let paused = run("pause $a ME", me)
@@ -145,7 +145,7 @@ test "an application is paused, waited for, ended and resumed" {
         expect(run("pause $b ME --force", me).code == 0, "nobody is left")?
         let nobody = talk(door, LAST_ONE)
         expect(nobody.starts_with("HTTP/1.1 503 "), "an error: $nobody")?
-        expect(until_said(said, "all of them are paused, so nobody answers. To send requests again: bloodgate resume $a"), "the cure")?
+        expect(until_said(said, "all of them are paused, so nobody answers. To send requests again: gate resume $a"), "the cure")?
         let lost = run("apps ME", me)
         expect(lost.code == 1 && lost.err == "" && lost.out.ends_with("Nobody can answer for shop, other, so visitors get an error there.\n"), "the end of the list: ${lost.out}")?
 

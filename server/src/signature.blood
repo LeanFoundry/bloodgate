@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Links that are only good with the right signature.
-namespace bloodgate
+namespace gate
 
 /// Whether this is the signature of a text, in base64 of both kinds or in hexadecimal digits.
 fn is_signed(signature: [u8], text: [u8], is_md5: bool) -> bool {

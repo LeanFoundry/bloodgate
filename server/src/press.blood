@@ -1,5 +1,5 @@
 /// Texts get smaller on their way to a visitor: which ones, for whom, and what is kept for the next one.
-namespace bloodgate
+namespace gate
 
 /// Stands behind the name of a content that has been made smaller, so that nobody takes one form for the other.
 const SMALLER: str = "~gate"
@@ -149,7 +149,7 @@ priv fn Worker.changes_of(mut w: Worker, j: u64, head: http.Head, all: [u8]) -> 
     if head.status == 206 { return .None }
     if head.find(all, "content-encoding", 0) is .Some(at) && !http.same(head.value(all, at), "identity") {
         let how = std.text.from_utf8_lossy(head.value(all, at).to_vec())
-        w.desk.said.say(w.setup, w.jobs[j].visit, "An application compresses its answers with $how although it is not asked to, and \"replace\" finds no text in them. Switch that off in the application: bloodgate compresses them for visitors")
+        w.desk.said.say(w.setup, w.jobs[j].visit, "An application compresses its answers with $how although it is not asked to, and \"replace\" finds no text in them. Switch that off in the application: Gate compresses them for visitors")
         return .None
     }
     changes

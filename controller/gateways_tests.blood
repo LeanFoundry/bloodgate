@@ -20,7 +20,7 @@ priv fn meta(key: str) -> str {
 /// A cluster with our class, the namespaces "infra" and "web" (which is labelled), and in "infra" the services v1, v2 and v3 with a pod each.
 priv fn cluster() -> Cluster {
     let all = Cluster { has_gateways: true }
-    put(mut all, .Classes, "{\"metadata\":{\"name\":\"bloodgate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\"}}")
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"gate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/gate\"}}")
     put(mut all, .Classes, "{\"metadata\":{\"name\":\"other\"},\"spec\":{\"controllerName\":\"example.com/other\"}}")
     put(mut all, .Namespaces, "{\"metadata\":{\"name\":\"infra\"}}")
     put(mut all, .Namespaces, "{\"metadata\":{\"name\":\"web\",\"labels\":{\"team\":\"web\",\"tier\":\"1\"}}}")
@@ -39,7 +39,7 @@ priv fn provides(mut all: Cluster, key: str, pods: [str]) {
 
 /// Adds a Gateway together with its service, whose ports the server knows from 10000 on.
 priv fn gate(mut all: Cluster, key: str, listeners: str) {
-    put(mut all, .Gateways, "{${meta(key)},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[$listeners]}}")
+    put(mut all, .Gateways, "{${meta(key)},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[$listeners]}}")
     opens(mut all, key)
 }
 
@@ -332,7 +332,7 @@ test "an encrypted listener serves its hosts with its certificate, and routes co
 test "each Gateway has a service of its own, and ports that no other has" {
     let all = cluster()
     let two = "${HTTP},{\"name\":\"more\",\"port\":8080,\"protocol\":\"HTTP\"}"
-    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]}}")
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}]}}")
     let asked = doors(all, HOME, routes(all, HOME).judged)
     assert asked.len() == 1 && asked[0].method == "POST" && asked[0].path == "/api/v1/namespaces/gate/services"
     assert hopes(asked[0].body.ends_with(",\"labels\":{},\"annotations\":{\"leanfoundry.github.io/gateway\":\"infra/g\",\"leanfoundry.github.io/wanted\":\"{\\\"labels\\\":[],\\\"annotations\\\":[]}\"}},\"spec\":{\"type\":\"LoadBalancer\",\"selector\":{\"app\":\"gate\"},\"externalTrafficPolicy\":\"Local\",\"ports\":[{\"name\":\"port-80\",\"port\":80,\"targetPort\":10000,\"protocol\":\"TCP\"}]}}"), asked[0].body) == ""
@@ -343,7 +343,7 @@ test "each Gateway has a service of its own, and ports that no other has" {
     gate(mut all, "web/g", HTTP)
     assert text(all).contains("listen 10001") && doors(all, HOME, routes(all, HOME).judged).is_empty()
     // A new port gets a new place, and the old one keeps its own.
-    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[$two]}}")
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[$two]}}")
     let more = doors(all, HOME, routes(all, HOME).judged)
     assert more.len() == 1 && more[0].method == "PATCH" && more[0].body.contains("\"port\":80,\"targetPort\":10000") && more[0].body.contains("\"port\":8080,\"targetPort\":10002")
     // A Gateway that is gone takes its service with it, and nobody else's.
@@ -365,10 +365,10 @@ priv fn written(all: Cluster, trouble: str, part: str) -> str {
 
 test "a class says that it is accepted and what it can do" {
     let all = cluster()
-    let body = written(all, "", "/gatewayclasses/bloodgate/status")
+    let body = written(all, "", "/gatewayclasses/gate/status")
     assert hopes(body.contains("\"supportedFeatures\":[{\"name\":\"Gateway\"},") && body.contains("{\"type\":\"Accepted\",\"status\":\"True\",\"observedGeneration\":0,\"lastTransitionTime\":\"2026-01-02T00:00:00Z\",\"reason\":\"Accepted\""), body) == ""
     assert written(all, "", "/gatewayclasses/other") == ""
-    put(mut all, .Classes, "{\"metadata\":{\"name\":\"bloodgate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/bloodgate\",\"parametersRef\":{\"name\":\"x\"}}}")
+    put(mut all, .Classes, "{\"metadata\":{\"name\":\"gate\"},\"spec\":{\"controllerName\":\"leanfoundry.github.io/gate\",\"parametersRef\":{\"name\":\"x\"}}}")
     assert written(all, "", "/gatewayclasses/").contains("\"reason\":\"InvalidParameters\"")
 }
 
@@ -380,7 +380,7 @@ test "a Gateway is ready when the server has its configuration, and what is righ
     assert hopes(body.starts_with("{\"metadata\":{\"resourceVersion\":\"7\"},\"status\":{\"addresses\":[{\"type\":\"IPAddress\",\"value\":\"192.0.2.1\"}]") && body.contains(ready), body) == ""
     assert !written(all, "not yet", "/gateways/").contains(ready)
     // The API server keeps it, and somebody else says something too.
-    let kept = body.replace("{\"metadata\":{\"resourceVersion\":\"7\"},", "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]},")
+    let kept = body.replace("{\"metadata\":{\"resourceVersion\":\"7\"},", "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}]},")
     kept = kept.replace("\"conditions\":[{\"type\":\"Accepted\"", "\"conditions\":[{\"type\":\"Foreign\",\"status\":\"True\",\"lastTransitionTime\":\"2020-01-01T00:00:00Z\",\"reason\":\"x\",\"message\":\"y\"},{\"type\":\"Accepted\"").replace("2026-01-02", "2026-01-01")
     put(mut all, .Gateways, kept)
     assert hopes(written(all, "", "/gateways/") == "", written(all, "", "/gateways/")) == ""
@@ -399,8 +399,8 @@ test "what others say about a route stays, and what was said about a parent that
     let spec = "\"rules\":[{${to("v1")}}]"
     put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"g\"},{\"name\":\"else\"}],$spec},\"status\":{\"parents\":[$foreign]}}")
     let body = written(all, "", "/httproutes/r/status")
-    assert hopes(body.contains("\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\""), body) == ""
-    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"else\"}],$spec},\"status\":{\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\"}]}}")
+    assert hopes(body.contains("\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/gate\""), body) == ""
+    put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"else\"}],$spec},\"status\":{\"parents\":[$foreign,{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/gate\"}]}}")
     assert written(all, "", "/httproutes/").ends_with("\"status\":{\"parents\":[$foreign]}}")
 }
 
@@ -408,7 +408,7 @@ test "the entry for a route keeps its place among those of others" {
     let all = cluster()
     gate(mut all, "infra/g", HTTP)
     let foreign: fn(str) -> str = { name => "{\"parentRef\":{\"group\":\"\",\"kind\":\"Service\",\"name\":\"$name\"},\"controllerName\":\"example.com/other\",\"conditions\":[]}" }
-    let ours = "{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/bloodgate\",\"conditions\":[]}"
+    let ours = "{\"parentRef\":{\"name\":\"g\"},\"controllerName\":\"leanfoundry.github.io/gate\",\"conditions\":[]}"
     put(mut all, .HttpRoutes, "{${meta("infra/r")},\"spec\":{\"parentRefs\":[{\"name\":\"g\"}],\"rules\":[{${to("v1")}}]},\"status\":{\"parents\":[${foreign("a")},$ours,${foreign("b")}]}}")
     let body = written(all, "", "/httproutes/")
     assert hopes(body.contains("\"parents\":[${foreign("a")},{\"parentRef\":{\"name\":\"g\"}") && body.ends_with(",${foreign("b")}]}}"), body) == ""
@@ -483,7 +483,7 @@ test "what would protect a listener and is not known here is refused, and an emp
         assert hopes(judged.gateways[0].listeners[0].said[0].is_so == (one.1 == "true"), one.0) == ""
     }
     for one in [("\"addresses\":[{\"type\":\"IPAddress\",\"routability\":\"Cluster\"}]", "UnsupportedAddress", "address"), ("\"tls\":{}", "Accepted", ""), ("\"allowedListeners\":{\"namespaces\":{\"from\":\"Same\"}}", "Accepted", "ListenerSets"), ("\"allowedListeners\":{\"namespaces\":{\"from\":\"None\"}}", "Accepted", ""), ("\"defaultScope\":\"All\"", "Accepted", "defaultScope")] {
-        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],${one.0}}}")
+        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}],${one.0}}}")
         let said = routes(all, HOME).judged.gateways[0].said[0].clone()
         assert hopes(said.reason == one.1 && said.message.contains(one.2) && (one.2 != "" || said.message == ""), "${one.0} ${said.reason} ${said.message}") == ""
     }
@@ -493,12 +493,12 @@ test "a Gateway keeps its service while something is wrong with it or its class,
     let all = cluster()
     gate(mut all, "infra/g", HTTP)
     opens(mut all, "infra/g")
-    let class = all.classes.lookup("/bloodgate") ?? GatewayClass {}
-    let _ = all.classes.remove("/bloodgate")
+    let class = all.classes.lookup("/gate") ?? GatewayClass {}
+    let _ = all.classes.remove("/gate")
     assert doors(all, HOME, routes(all, HOME).judged).is_empty()
-    all.classes.insert("/bloodgate", class)
-    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],\"addresses\":[{\"value\":\"1.2.3.4\"}]}}")
-    put(mut all, .Gateways, "{${meta("infra/other")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}]}}")
+    all.classes.insert("/gate", class)
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}],\"addresses\":[{\"value\":\"1.2.3.4\"}]}}")
+    put(mut all, .Gateways, "{${meta("infra/other")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}]}}")
     let asked = doors(all, HOME, routes(all, HOME).judged)
     assert hopes(asked.len() == 1 && asked[0].method == "POST" && asked[0].body.contains("\"targetPort\":10001"), "${asked.len()}") == ""
     let _ = all.gateways.remove("infra/other")
@@ -529,7 +529,7 @@ test "a Gateway says that its service is refused" {
 
 test "what a Gateway wants on its service is there, and goes when it is no longer wanted" {
     let all = cluster()
-    let wants: fn(str) -> str = { marks => "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[${HTTP}],\"infrastructure\":{$marks}}}" }
+    let wants: fn(str) -> str = { marks => "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[${HTTP}],\"infrastructure\":{$marks}}}" }
     put(mut all, .Gateways, wants("\"labels\":{\"b\":\"2\",\"a\":\"1\"},\"annotations\":{\"lb.test/internal\":\"true\",\"leanfoundry.github.io/gateway\":\"x/y\"}"))
     let asked = doors(all, HOME, routes(all, HOME).judged)
     assert hopes(asked[0].body.contains("\"labels\":{\"a\":\"1\",\"b\":\"2\"},\"annotations\":{\"lb.test/internal\":\"true\",\"leanfoundry.github.io/gateway\":\"infra/g\","), asked[0].body) == ""
@@ -546,7 +546,7 @@ test "Gateways of other classes, and those with wishes that nobody fulfils, get 
     assert routes(all, HOME).judged.gateways.is_empty() && doors(all, HOME, routes(all, HOME).judged).is_empty()
     for one in [("\"tls\":{\"frontend\":{}}", "Invalid"), ("\"addresses\":[{\"value\":\"1.2.3.4\"}]", "UnsupportedAddress"), ("\"addresses\":[{\"type\":\"Hostname\"}]", "UnsupportedAddress"), ("\"infrastructure\":{\"parametersRef\":{\"name\":\"x\"}}", "InvalidParameters"), ("\"listeners\":[]", "ListenersNotValid")] {
         let listeners = if one.0.contains("listeners") { "" } else { "\"listeners\":[${HTTP}]," }
-        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",$listeners${one.0}}}")
+        put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",$listeners${one.0}}}")
         let judged = routes(all, HOME).judged
         assert hopes(!judged.gateways[0].said[0].is_so && judged.gateways[0].said[0].reason == one.1 && doors(all, HOME, judged).is_empty(), one.0) == ""
     }

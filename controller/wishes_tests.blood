@@ -13,7 +13,7 @@ priv fn paths(host: str, all: [(str, str, str)]) -> str {
 priv fn noted(mut cluster: Cluster, name: str, notes: [(str, str)], spec: str) {
     let all: Vec<str> = []
     for note in notes { all.push("${std.json.encode(note.0)}:${std.json.encode(note.1)}") }
-    let one = std.json.decode<Ingress>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"creationTimestamp\":\"$name\",\"annotations\":{${std.text.join(all, ",")}}},\"spec\":{\"ingressClassName\":\"bloodgate\",$spec}}") ?? Ingress {}
+    let one = std.json.decode<Ingress>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"creationTimestamp\":\"$name\",\"annotations\":{${std.text.join(all, ",")}}},\"spec\":{\"ingressClassName\":\"gate\",$spec}}") ?? Ingress {}
     cluster.ingresses.insert(one.metadata.key(), one)
 }
 

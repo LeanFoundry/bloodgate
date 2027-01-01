@@ -1,5 +1,5 @@
 /// Limits, with all that they count, on a server with two workers.
-namespace bloodgate
+namespace gate
 
 priv const FORM: str = "POST"
 

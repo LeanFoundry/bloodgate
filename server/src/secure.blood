@@ -1,5 +1,5 @@
 /// What encrypted connections need, made once for all workers.
-namespace bloodgate
+namespace gate
 
 /// Where the authorities of most systems are.
 priv const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"

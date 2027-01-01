@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// The applications behind this server: who gets the next request, how they are, and where they are.
-namespace bloodgate
+namespace gate
 
 /// So many addresses that are known only with the request are kept at once.
 priv const MOST_OTHERS: u64 = 1000

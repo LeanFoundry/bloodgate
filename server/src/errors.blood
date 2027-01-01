@@ -1,7 +1,7 @@
 // Translated from jetgate (Apache-2.0).
 /// What people read who get an error instead of a page: what has happened, whether it is their fault, and what to do now. A site with
 /// pages of its own for errors never shows this one. Programs get it in their own form.
-namespace bloodgate
+namespace gate
 
 priv const ERROR_PAGE: str = r#"<!doctype html>
 <html lang="en">

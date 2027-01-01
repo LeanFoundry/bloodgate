@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Requests of the server's own that go out beside that of a visitor: the question whether it may pass, and copies of it.
-namespace bloodgate
+namespace gate
 
 /// So much of an answer waits until it is clear who gets it.
 priv const MOST_ASIDE: u64 = 1_048_576

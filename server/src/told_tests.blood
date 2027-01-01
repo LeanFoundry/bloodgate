@@ -1,5 +1,5 @@
 /// What the PROXY protocol says, with the examples of jetgate.
-namespace bloodgate
+namespace gate
 
 priv const FIRST_KIND: str = "PROXY TCP4 192.0.2.1 198.51.100.1 50000 443\r\n"
 

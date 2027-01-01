@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Fills in texts with what is known about a request.
-namespace bloodgate
+namespace gate
 
 /// Tables that lead to each other in a circle say nothing.
 priv const DEEPEST: u64 = 8

@@ -1,12 +1,12 @@
 /// Certificates that are ordered for a cluster: who wants one, and what becomes of it.
 namespace controller
 
-const STORED: Options = Options { store: "blood-certs", proof: "thumb" }
+const STORED: Options = Options { store: "gate-certs", proof: "thumb" }
 priv const HOME_OF: str = "https://ca.test/dir"
 
 priv fn secure(mut all: Cluster, name: str, notes: str, host: str, secret: str) {
     let tls = "\"tls\":[{\"hosts\":[\"$host\"]${if secret == "" { "" } else { ",\"secretName\":\"$secret\"" }}}]"
-    let one = ingress("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"annotations\":{$notes}},\"spec\":{\"ingressClassName\":\"bloodgate\",$tls,\"rules\":[${rule(host, [("/", "Prefix", "web")])}]}}")
+    let one = ingress("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"annotations\":{$notes}},\"spec\":{\"ingressClassName\":\"gate\",$tls,\"rules\":[${rule(host, [("/", "Prefix", "web")])}]}}")
     all.ingresses.insert(one.metadata.key(), one)
 }
 
@@ -25,11 +25,11 @@ test "a host without a certificate of its own gets the ordered one, and the issu
     assert made.wanted == ["a.example.com"] && made.said.is_empty() && !made.text.contains(" tls")
     assert made.text.contains("    \"/.well-known/acme-challenge/*\" {\n        separate\n        if {path} ~ \"^/.well-known/acme-challenge/([-_A-Za-z0-9]+)$$\" { respond 200 \"{1}.thumb\" }\n        respond 404\n    }\n")
     assert unless(config.check_text("routes.conf", made.text, config.Options {}).is_fine(), made.text) == ""
-    assert routes(all, Options { store: "blood-certs" }).said[0].contains("nobody orders a certificate for \"a.example.com\" yet")
+    assert routes(all, Options { store: "gate-certs" }).said[0].contains("nobody orders a certificate for \"a.example.com\" yet")
     // Whoever deletes the namespace and comes back finds it there.
-    holds(mut all, "blood-certs/a.example.com", "")
+    holds(mut all, "gate-certs/a.example.com", "")
     let made = routes(all, STORED)
-    assert made.wanted == ["a.example.com"] && made.text.contains("certificate /blood-certs.a.example.com.") && made.text.contains("acme-challenge")
+    assert made.wanted == ["a.example.com"] && made.text.contains("certificate /gate-certs.a.example.com.") && made.text.contains("acme-challenge")
     // What the namespace has itself comes first.
     holds(mut all, "shop/its-own", "")
     let made = routes(all, STORED)
@@ -50,7 +50,7 @@ test "nobody orders for names that are not public, with a star, or that cert-man
 
 test "the issuer gets its answer also where everybody else is sent to another name or to HTTPS" {
     let all = shop()
-    let one = ingress("{\"metadata\":{\"name\":\"one\",\"namespace\":\"shop\",\"annotations\":{\"leanfoundry.github.io/www\":\"true\",\"leanfoundry.github.io/https-redirect\":\"true\"}},\"spec\":{\"ingressClassName\":\"bloodgate\",\"tls\":[{\"hosts\":[\"example.com\",\"www.example.com\"]}],\"rules\":[${rule("example.com", [("/", "Prefix", "web")])}]}}")
+    let one = ingress("{\"metadata\":{\"name\":\"one\",\"namespace\":\"shop\",\"annotations\":{\"leanfoundry.github.io/www\":\"true\",\"leanfoundry.github.io/https-redirect\":\"true\"}},\"spec\":{\"ingressClassName\":\"gate\",\"tls\":[{\"hosts\":[\"example.com\",\"www.example.com\"]}],\"rules\":[${rule("example.com", [("/", "Prefix", "web")])}]}}")
     all.ingresses.insert(one.metadata.key(), one)
     let made = routes(all, STORED)
     assert made.wanted == ["example.com", "www.example.com"] && made.text.split("acme-challenge/*").len() == 3
@@ -63,37 +63,37 @@ test "a listener of a Gateway says that its certificate is ordered" {
     let wish = "\"tls\":{\"options\":{\"leanfoundry.github.io/certificate\":\"order\"}}"
     let secure = "{\"name\":\"s\",\"port\":443,\"protocol\":\"HTTPS\",\"hostname\":\"a.example.com\",$wish}"
     let listeners = "$secure,{\"name\":\"p\",\"port\":80,\"protocol\":\"HTTP\"}"
-    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"bloodgate\",\"listeners\":[$listeners]}}")
+    put(mut all, .Gateways, "{${meta("infra/g")},\"spec\":{\"gatewayClassName\":\"gate\",\"listeners\":[$listeners]}}")
     assert routes(all, HOME).wanted.is_empty()
     let options = HOME
-    options.store = "blood-certs"
+    options.store = "gate-certs"
     options.proof = "thumb"
     for write in doors(all, options, routes(all, options).judged) { if write.method == "POST" { put(mut all, .Services, write.body) } }
     let made = routes(all, options)
     assert unless(made.wanted == ["a.example.com"] && made.text.contains("\"a.example.com\" {\n    listen ") && made.text.split("acme-challenge/*").len() == 2, made.text) == ""
     let said = made.judged.gateways[0].listeners[0].said[2].clone()
     assert unless(!said.is_so && said.message == "the certificate for a.example.com is being ordered", said.message) == ""
-    holds(mut all, "blood-certs/a.example.com", "")
+    holds(mut all, "gate-certs/a.example.com", "")
     let made = routes(all, options)
     assert made.judged.gateways[0].listeners[0].said[2].is_so && made.text.contains(" tls\n    certificate ")
     assert unless(config.check_text("routes.conf", made.text, config.Options {}).is_fine(), made.text) == ""
     gate(mut all, "infra/g", secure)
-    let _ = all.secrets.remove("blood-certs/a.example.com")
+    let _ = all.secrets.remove("gate-certs/a.example.com")
     assert routes(all, options).judged.gateways[0].listeners[0].said[2].message.contains("no listener with HTTP has this host there")
 }
 
 test "a certificate goes into the cluster once, with who has given it" {
     let all = shop()
-    let new = all.keep("blood-certs", "a.example.com", HOME_OF, std.bytes.of_str("c"), std.bytes.of_str("k"))
-    assert new.method == "POST" && new.path == "/api/v1/namespaces/blood-certs/secrets"
-    assert new.body == "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"kubernetes.io/tls\",\"metadata\":{\"name\":\"a.example.com\",\"namespace\":\"blood-certs\",\"annotations\":{\"leanfoundry.github.io/issuer\":\"https://ca.test/dir\"}},\"data\":{\"tls.crt\":\"Yw==\",\"tls.key\":\"aw==\"}}"
-    holds(mut all, "blood-certs/a.example.com", "\"leanfoundry.github.io/issuer\":\"$HOME_OF\"")
-    let next = all.keep("blood-certs", "a.example.com", HOME_OF, std.bytes.of_str("c"), std.bytes.of_str("k"))
+    let new = all.keep("gate-certs", "a.example.com", HOME_OF, std.bytes.of_str("c"), std.bytes.of_str("k"))
+    assert new.method == "POST" && new.path == "/api/v1/namespaces/gate-certs/secrets"
+    assert new.body == "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"type\":\"kubernetes.io/tls\",\"metadata\":{\"name\":\"a.example.com\",\"namespace\":\"gate-certs\",\"annotations\":{\"leanfoundry.github.io/issuer\":\"https://ca.test/dir\"}},\"data\":{\"tls.crt\":\"Yw==\",\"tls.key\":\"aw==\"}}"
+    holds(mut all, "gate-certs/a.example.com", "\"leanfoundry.github.io/issuer\":\"$HOME_OF\"")
+    let next = all.keep("gate-certs", "a.example.com", HOME_OF, std.bytes.of_str("c"), std.bytes.of_str("k"))
     assert next.method == "PATCH" && next.path.ends_with("/secrets/a.example.com") && next.version != new.version
-    assert all.ordered("blood-certs", "a.example.com", HOME_OF) == .Some((std.bytes.of_str("c"), std.bytes.of_str("k")))
+    assert all.ordered("gate-certs", "a.example.com", HOME_OF) == .Some((std.bytes.of_str("c"), std.bytes.of_str("k")))
     // One from the test server of an issuer is of no use at the real one.
-    assert all.ordered("blood-certs", "a.example.com", "https://other.test/dir") == .None
-    assert all.account("blood-certs").is_empty() && keep_account("blood-certs", std.bytes.of_str("k")).body.contains("\"tls.crt\":\"\"")
-    holds(mut all, "blood-certs/bloodgate-account", "")
-    assert all.account("blood-certs") == std.bytes.of_str("k")
+    assert all.ordered("gate-certs", "a.example.com", "https://other.test/dir") == .None
+    assert all.account("gate-certs").is_empty() && keep_account("gate-certs", std.bytes.of_str("k")).body.contains("\"tls.crt\":\"\"")
+    holds(mut all, "gate-certs/gate-account", "")
+    assert all.account("gate-certs") == std.bytes.of_str("k")
 }

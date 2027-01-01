@@ -3,7 +3,7 @@ namespace controller
 
 pub struct Options {
     /// The class of the Ingresses that count.
-    pub class: str = "bloodgate"
+    pub class: str = "gate"
     pub http_port: u16 = 8000
     pub https_port: u16 = 8443
     /// Where the files of certificates lie.
@@ -486,7 +486,7 @@ priv fn Maker.files_for(mut m: Maker, cluster: Cluster, one: Ingress, spec: Ingr
     }
     if !is_wanted { return "" }
     let files = m.stored(cluster, host)
-    if files == "" && m.options.proof == "" { m.say(one.metadata.key(), "nobody orders a certificate for \"$host\" yet: \"bloodgate certificates\" has put no account into the namespace \"${m.options.store}\"") }
+    if files == "" && m.options.proof == "" { m.say(one.metadata.key(), "nobody orders a certificate for \"$host\" yet: \"gate certificates\" has put no account into the namespace \"${m.options.store}\"") }
     files
 }
 

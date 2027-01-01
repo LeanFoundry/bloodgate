@@ -1,7 +1,7 @@
-bloodgate
+Gate
 Copyright 2026 Fajar Nugraha
 
-bloodgate is inspired by jetgate (https://github.com/blackshrub/jetgate). Its
+Gate is inspired by jetgate (https://github.com/blackshrub/jetgate). Its
 configuration language, many of its messages and much of its source code are
 translated from jetgate, commit 017d456d5186aea44c24f48299bb7e6b950d6d0c of
 2026-12-28, which was published under the Apache License 2.0. Those parts are
@@ -9,5 +9,5 @@ Copyright the jetgate authors, and were changed: from Rust to Blood, with
 another server design and fewer functions. Most files with translated code say
 so in their first lines.
 
-bloodgate is an independent project. The authors of jetgate do not maintain or
+Gate is an independent project. The authors of jetgate do not maintain or
 endorse it.

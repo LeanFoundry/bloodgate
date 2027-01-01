@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Passes requests on to applications, and their answers back. Like the rest of a worker, it moves from state to state and never waits.
-namespace bloodgate
+namespace gate
 
 /// From here on, tokens of `epoll` are connections to applications.
 const UPS: u64 = 0x100_0000_0000
@@ -682,7 +682,7 @@ priv fn Worker.go_to(mut w: Worker, j: u64, choice: Choice, mut s: Scratch) need
                 let names: Vec<str> = []
                 for member in w.ups_of.parties[party].members { if member.health.is(PAUSED) { names.push(member.name.clone()) } }
                 let all = if names.len() == 1 { "it is" } else { "all of them are" }
-                w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all paused, so nobody answers. To send requests again: bloodgate resume ${names[0]}")
+                w.desk.said.say(w.setup, w.jobs[j].visit, "${std.text.join(names, ", ")}: $all paused, so nobody answers. To send requests again: gate resume ${names[0]}")
             }
             w.settle(j, .Refuse(503), mut s)
             return

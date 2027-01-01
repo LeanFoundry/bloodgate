@@ -1,7 +1,7 @@
 // Translated from jetgate (Apache-2.0).
 /// Visitors who stay with the application that answered them first. A cookie says which one it was, as a hash that only this server can
 /// make, so nobody learns an address from it or can try whether a guess is right.
-namespace bloodgate
+namespace gate
 
 priv const STICKY_FILE: str = "sticky.key"
 priv const LONG_ENOUGH: u64 = 32
@@ -39,7 +39,7 @@ priv fn sticky_key(is_json: bool) -> Vec<u8> needs { std.sys.Env, std.sys.Clock,
 }
 
 priv fn complain_of_key(is_json: bool, path: str, why: str) needs { std.sys.Clock, sys.Linux } {
-    report(is_json, .Warning, "After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies cannot be kept in $path: $why. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own.")
+    report(is_json, .Warning, "After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies cannot be kept in $path: $why. Start Gate as root, or with GATE_STATE=FOLDER for a folder of its own.")
 }
 
 /// What is in this file. If there is none yet, `new` is put there.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds build/bloodgate for Linux. It needs clang 16 or newer, g++, cmake, ninja, git and curl.
+# Builds build/gate for Linux. It needs clang 16 or newer, g++, cmake, ninja, git and curl.
 # The Blood compiler comes from BLOOD, or is fetched into build/blood. BoringSSL is built once into tls/boringssl.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -22,4 +22,4 @@ if [ -z "${BLOOD:-}" ]; then
 fi
 [ -f tls/boringssl/lib/libssl.a ] || tls/boringssl.sh
 "$BLOOD" pkg fetch
-"$BLOOD" build bloodgate.main -o build/bloodgate
+"$BLOOD" build gate.main -o build/gate

@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Texts in answers that others take the place of.
-namespace bloodgate
+namespace gate
 
 priv fn changes_of(pairs: [(str, str, bool)]) -> Changes {
     let all: Vec<Pair> = []

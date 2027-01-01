@@ -1,9 +1,9 @@
 // Translated from jetgate (Apache-2.0).
 /// Who the workers are. They open files for visitors, so they should be able to read no more than what visitors may see.
-namespace bloodgate
+namespace gate
 
 /// Who they become if nobody says it: the first of these that this machine has.
-priv const USUAL: [str; 3] = ["bloodgate", "www-data", "nobody"]
+priv const USUAL: [str; 3] = ["gate", "www-data", "nobody"]
 /// What the system calls nobody, for a container without any names.
 priv const NOBODY: u32 = 65534
 

@@ -1,6 +1,6 @@
 /// Certificates that the server orders by itself: when one is due, and how it comes. A process of its own orders them, so nobody waits
 /// for an issuer. All that it has to tell the keeper lies in files.
-namespace bloodgate
+namespace gate
 
 /// How many orders one process does, and how long it may take until it begins with no other one.
 priv const MOST_ORDERS: u64 = 10
@@ -250,7 +250,7 @@ fn ready_to_prove(issuer: config.Issuer) -> str needs { std.sys.Env, std.sys.Fs,
     let path = "${store_for(issuer)}/account.key"
     let new = acme.new_key() catch { acme.Problem { why, .. } => { fail Unfit { why } } }
     let key = kept_key(path, new) catch { std.sys.IoError { kind, .. } => {
-        fail Unfit { why: "certificates are ordered here, but the key for that cannot be kept in $path: ${kind.message()}. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own", at: issuer.at }
+        fail Unfit { why: "certificates are ordered here, but the key for that cannot be kept in $path: ${kind.message()}. Start Gate as root, or with GATE_STATE=FOLDER for a folder of its own", at: issuer.at }
     } }
     let proof = acme.thumbprint(key)
     if proof == "" { fail Unfit { why: "there is no key in $path. Take the file away, and there will be a new one", at: issuer.at } }
@@ -304,7 +304,7 @@ fn Keeper.send_clerk(mut k: Keeper) needs { std.sys.Net, std.sys.Env, std.sys.Fs
         return
     }
     let _ = sys.Linux.deaf() ?? 0
-    sys.Linux.call_it(b"bloodgate: orders")
+    sys.Linux.call_it(b"gate: orders")
     // Nobody may wait at a door, or for a word, that only this process still holds open.
     for door in k.doors { for socket in door.sockets { hang_up(socket) } }
     for line in k.callers { let _ = sys.Linux.close(line) }

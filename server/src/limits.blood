@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Counts requests and connections for all workers together, and holds those back that are too many.
-namespace bloodgate
+namespace gate
 
 /// So many rows of places all workers share. A row takes memory once somebody in it is counted.
 priv const ROWS: u64 = 16384

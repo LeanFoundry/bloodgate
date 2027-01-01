@@ -1,7 +1,7 @@
 // Translated from jetgate (Apache-2.0).
 /// The numbers of the server, as Prometheus reads them. Each worker counts in its own part of [[sys.Linux.cells]], and only if `metrics`
 /// stands somewhere. They are added up when somebody asks.
-namespace bloodgate
+namespace gate
 
 /// These cells every worker has, beside those for the state of the server.
 const NOT_GREETED: u32 = 4
@@ -373,50 +373,50 @@ priv fn members_of(setup: Setup, sum: Total) -> Vec<Labeled> needs { sys.Linux }
 fn numbers_page(setup: Setup, now: Moment) -> std.bytes.Bytes needs { std.sys.Fs, sys.Linux } {
     let sum = Total.new()
     let page = Page {}
-    page.about("bloodgate_info", "gauge", "Version of the server.")
+    page.about("gate_info", "gauge", "Version of the server.")
     page.line("", label("version", VERSION), "1")
-    page.one("bloodgate_workers", "gauge", "Worker processes that serve requests.", sys.Linux.cell(OF_KEEPER, WORKERS))
-    page.one("bloodgate_configuration_accepted", "gauge", "1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use.", 1 - sys.Linux.cell(OF_KEEPER, IS_REFUSED))
-    page.one("bloodgate_configuration_timestamp_seconds", "gauge", "Time at which the current configuration took effect, in seconds since 1970.", sys.Linux.cell(OF_KEEPER, READ_AT))
-    page.one("bloodgate_faults_total", "counter", "Workers that ended by a fault since this server started. Each one is described in the log, and is worth a report.", sys.Linux.cell(OF_KEEPER, FAULTS))
-    page.one("bloodgate_connections", "gauge", "Open client connections.", sum.of_all(OPEN))
+    page.one("gate_workers", "gauge", "Worker processes that serve requests.", sys.Linux.cell(OF_KEEPER, WORKERS))
+    page.one("gate_configuration_accepted", "gauge", "1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use.", 1 - sys.Linux.cell(OF_KEEPER, IS_REFUSED))
+    page.one("gate_configuration_timestamp_seconds", "gauge", "Time at which the current configuration took effect, in seconds since 1970.", sys.Linux.cell(OF_KEEPER, READ_AT))
+    page.one("gate_faults_total", "counter", "Workers that ended by a fault since this server started. Each one is described in the log, and is worth a report.", sys.Linux.cell(OF_KEEPER, FAULTS))
+    page.one("gate_connections", "gauge", "Open client connections.", sum.of_all(OPEN))
     let workers = parts_of_workers()
-    page.about("bloodgate_worker_connections", "gauge", "Open client connections of each worker.")
+    page.about("gate_worker_connections", "gauge", "Open client connections of each worker.")
     for n in 0..workers.len() { page.line("", label("worker", "${n + 1}"), "${visitors_at(workers[n])}") }
-    page.one("bloodgate_connections_total", "counter", "Client connections accepted.", sum.of_all(CAME))
-    page.about("bloodgate_tls_handshakes_total", "counter", "Completed TLS handshakes, by version. A resumed handshake is that of a returning client.")
+    page.one("gate_connections_total", "counter", "Client connections accepted.", sum.of_all(CAME))
+    page.about("gate_tls_handshakes_total", "counter", "Completed TLS handshakes, by version. A resumed handshake is that of a returning client.")
     for (cell, version, resumed) in [(0u32, "1.2", "no"), (2u32, "1.2", "yes"), (1u32, "1.3", "no"), (3u32, "1.3", "yes")] {
         let count = sum.of_all(GREETED + cell)
         if count > 0 { page.line("", "version=\"TLSv$version\",resumed=\"$resumed\"", "$count") }
     }
-    page.one("bloodgate_tls_handshake_failures_total", "counter", "TLS handshakes that were not completed, including those that the client abandoned.", sum.of_all(NOT_GREETED))
+    page.one("gate_tls_handshake_failures_total", "counter", "TLS handshakes that were not completed, including those that the client abandoned.", sum.of_all(NOT_GREETED))
 
     let sites = sites_of(setup)
-    page.about("bloodgate_requests_total", "counter", "Answered requests.")
+    page.about("gate_requests_total", "counter", "Answered requests.")
     for site in sites {
         for (which, count) in sum.answers(site.number) { page.line("", "${site.labels},protocol=\"${PROTOCOLS[(which >> 16) - 1]}\",code=\"${which & 0xffff}\"", "$count") }
     }
-    page.of_each(sum, sites, SITE_CELLS, ONGOING, "bloodgate_requests_in_progress", "gauge", "Requests that are being answered.")
-    page.about("bloodgate_request_duration_seconds", "histogram", "Time from the header of a request to the end of its response, without WebSocket connections and event streams.")
+    page.of_each(sum, sites, SITE_CELLS, ONGOING, "gate_requests_in_progress", "gauge", "Requests that are being answered.")
+    page.about("gate_request_duration_seconds", "histogram", "Time from the header of a request to the end of its response, without WebSocket connections and event streams.")
     for site in sites { page.times(site.labels, sum.block(site.number, SITE_CELLS).view_of()[SITE_TIMES.to_u64()..]) }
-    page.of_each(sum, sites, SITE_CELLS, RECEIVED, "bloodgate_received_bytes_total", "counter", "Bytes received with answered requests, without encryption.")
-    page.of_each(sum, sites, SITE_CELLS, SENT, "bloodgate_sent_bytes_total", "counter", "Bytes sent in responses, without encryption.")
+    page.of_each(sum, sites, SITE_CELLS, RECEIVED, "gate_received_bytes_total", "counter", "Bytes received with answered requests, without encryption.")
+    page.of_each(sum, sites, SITE_CELLS, SENT, "gate_sent_bytes_total", "counter", "Bytes sent in responses, without encryption.")
 
     let members = members_of(setup, sum)
-    page.about("bloodgate_application_requests_total", "counter", "Responses of the application servers, by status.")
+    page.about("gate_application_requests_total", "counter", "Responses of the application servers, by status.")
     for member in members {
         for (status, count) in sum.answers(member.number) { page.line("", "${member.labels},code=\"$status\"", "$count") }
     }
-    page.about("bloodgate_application_failures_total", "counter", "Requests that an application server did not answer properly, by reason.")
+    page.about("gate_application_failures_total", "counter", "Requests that an application server did not answer properly, by reason.")
     for member in members {
         let block = sum.block(member.number, MEMBER_CELLS)
         for at in 0..REASONS.len() { page.line("", "${member.labels},reason=\"${REASONS[at]}\"", "${block[FAILURES.to_u64() + at]}") }
     }
-    page.about("bloodgate_application_answer_seconds", "histogram", "Time from the delivery of a request to an application server until the header of its response.")
+    page.about("gate_application_answer_seconds", "histogram", "Time from the delivery of a request to an application server until the header of its response.")
     for member in members { page.times(member.labels, sum.block(member.number, MEMBER_CELLS).view_of()[MEMBER_TIMES.to_u64()..]) }
-    page.about("bloodgate_application_busy", "gauge", "Requests in progress on an application server, and connections forwarded to it.")
+    page.about("gate_application_busy", "gauge", "Requests in progress on an application server, and connections forwarded to it.")
     for member in members { if member.health is .Some(health) { page.line("", member.labels, "${health.fact(UNDER_WAY)}") } }
-    page.about("bloodgate_worker_application_busy", "gauge", "Requests and forwarded connections that each worker has in progress on an application server. By these, pick least-busy decides.")
+    page.about("gate_worker_application_busy", "gauge", "Requests and forwarded connections that each worker has in progress on an application server. By these, pick least-busy decides.")
     for member in members {
         let .Some(health) = member.health else { continue }
         for n in 0..workers.len() {
@@ -425,18 +425,18 @@ fn numbers_page(setup: Setup, now: Moment) -> std.bytes.Bytes needs { std.sys.Fs
             page.line("", "${member.labels},${label("worker", "${n + 1}")}", "$busy")
         }
     }
-    page.about("bloodgate_application_idle_connections", "gauge", "Open connections to an application server that are waiting for a request.")
+    page.about("gate_application_idle_connections", "gauge", "Open connections to an application server that are waiting for a request.")
     for member in members { if member.health.is_some() { page.line("", member.labels, "${sum.block(member.number, MEMBER_CELLS)[IDLE.to_u64()]}") } }
-    page.about("bloodgate_application_up", "gauge", "0 while an application server receives no requests because it has failed, otherwise 1.")
+    page.about("gate_application_up", "gauge", "0 while an application server receives no requests because it has failed, otherwise 1.")
     for member in members {
         if member.health is .Some(health) && !member.is_down && !health.is(PAUSED) {
             let state = health.state(now.steady)
             page.line("", member.labels, if state == .Well || state == .Unsure { "1" } else { "0" })
         }
     }
-    page.about("bloodgate_application_paused", "gauge", "1 for an application server that was paused with: bloodgate pause")
+    page.about("gate_application_paused", "gauge", "1 for an application server that was paused with: gate pause")
     for member in members { if member.health is .Some(health) { page.line("", member.labels, if health.is(PAUSED) { "1" } else { "0" }) } }
-    page.about("bloodgate_certificate_expiry_timestamp_seconds", "gauge", "Time at which a certificate expires, in seconds since 1970.")
+    page.about("gate_certificate_expiry_timestamp_seconds", "gauge", "Time at which a certificate expires, in seconds since 1970.")
     for one in setup.certificates { page.line("", label("name", one.0), "${one.1}") }
     page.processes(sum)
     page.out.clone()

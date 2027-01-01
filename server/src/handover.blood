@@ -1,14 +1,14 @@
 /// A new version of the program takes the place of this one, in the same process. So whoever watches over the server sees no change, the doors
 /// stay open, and the workers of before finish what they have begun.
-namespace bloodgate
+namespace gate
 
 /// What the new program has to understand: the state here, the words between a keeper and its workers, how visitors are handed on, and where
 /// numbers lie in the shared memory. It gets another number when one of these changes.
 priv const LANGUAGE: u64 = 1
 /// Where the program finds out that there is one before it: `trial` or `now`, and the descriptor of the state.
-priv const BEFORE: str = "BLOODGATE_BEFORE"
+priv const BEFORE: str = "GATE_BEFORE"
 /// The last line of a trial that has gone well.
-priv const IS_READY: str = "bloodgate is ready to take over"
+priv const IS_READY: str = "Gate is ready to take over"
 /// How long a trial may take.
 priv const TRIAL: u64 = 60_000
 /// So much of what a trial says is passed on.
@@ -54,7 +54,7 @@ priv fn hidden(text: str) -> str { std.enc.hex_str(std.bytes.of_str(text).view_o
 
 /// All that the next program has to know, one thing in each line. `asked` is where somebody waits for an answer, or -1.
 fn Keeper.written(k: Keeper, asked: i32) -> str needs { sys.Linux, tls.Engine } {
-    let out = "bloodgate $LANGUAGE ${sys.Linux.layout()} ${sys.Linux.process()} ${hidden(VERSION)}\n"
+    let out = "gate $LANGUAGE ${sys.Linux.layout()} ${sys.Linux.process()} ${hidden(VERSION)}\n"
     out.push("path ${hidden(k.path)}\nprogram ${hidden(k.program)}\n")
     out.push("times ${k.began} ${k.read} ${k.round} ${k.workers}\n")
     out.push("lines ${k.office} ${k.passage.0} ${k.passage.1} $asked\n")
@@ -229,12 +229,12 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
     let first = (state.split("\n"))[0].split(" ")
     let is_trial = words[0] == "trial"
     // Somebody who starts a server with the same variables is nobody's heir.
-    if first[0] != "bloodgate" || descriptor(first, 3) != (if is_trial { sys.Linux.parent() } else { sys.Linux.process() }) { return .None }
+    if first[0] != "gate" || descriptor(first, 3) != (if is_trial { sys.Linux.parent() } else { sys.Linux.process() }) { return .None }
     let _ = sys.Linux.close(file)
     if !is_trial { return .Some(go_on_with(state)) }
     let _ = sys.Linux.deaf() ?? 0
     if figure(first, 1) != LANGUAGE || figure(first, 2) != sys.Linux.layout() {
-        announce("bloodgate $VERSION cannot take over from bloodgate ${text_in(first, 4)}. End this one with \"bloodgate stop\", and start the new one.")
+        announce("Gate $VERSION cannot take over from Gate ${text_in(first, 4)}. End this one with \"gate stop\", and start the new one.")
         return .Some(1)
     }
     let (k, _) = keeper_from(state)
@@ -249,7 +249,7 @@ fn followed() -> Option<u8> needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.s
 
 /// Goes on where the program before has stopped. Its workers still answer until there are others.
 priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
-    sys.Linux.call_it(b"bloodgate: parent")
+    sys.Linux.call_it(b"gate: parent")
     let (k, asked) = keeper_from(state)
     for one in descriptors(state) { let _ = sys.Linux.inherit(one, 0) ?? 0 }
     for line in state.lines() {
@@ -268,7 +268,7 @@ priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.
     let done = k.take_over()
     let text = done.1.clone()
     if done.0 {
-        text = "${config.Options {}.product} $VERSION has taken over as process ${sys.Linux.process()}."
+        text = "Gate $VERSION has taken over as process ${sys.Linux.process()}."
         k.say(.Info, text)
         let left: u64 = 0
         for mate in k.mates { if mate.place.is_none() { left += sys.Linux.cell(mate.seat, OPEN) } }

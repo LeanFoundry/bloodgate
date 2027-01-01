@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// The way from a command to the server that runs: a local socket with a name and no file.
-namespace bloodgate
+namespace gate
 
 /// How many seconds a server waits for a command that has begun, and a command for a server to say which one it is.
 priv const FOR_A_COMMAND: u32 = 1
@@ -13,7 +13,7 @@ priv const WHO: str = "who"
 /// Containers can share the network and with it these names, but each one numbers its processes by itself.
 priv fn office_of(process: str) -> str needs { std.sys.Fs } {
     let home = std.sys.Fs.read_link("/proc/self/ns/pid") ?? ""
-    "bloodgate/$process/${std.text.trim_matches(home, "pid:[]")}"
+    "gate/$process/${std.text.trim_matches(home, "pid:[]")}"
 }
 
 fn open_office() -> i32 needs { std.sys.Fs, sys.Linux } fails { std.os.Errno } {
@@ -100,10 +100,10 @@ fn reload_beside(path: str) -> Option<(bool, str)> needs { std.sys.Fs, sys.Linux
         let words = line.split(" ")
         let name = words[words.len() - 1].clone()
         let parts = name.split("/")
-        if parts.len() != 3 || parts[0] != "@bloodgate" { continue }
+        if parts.len() != 3 || parts[0] != "@gate" { continue }
         let office = name[1..name.len()].clone()
         // The number of a process in another container means nothing here, and the system gives 0 instead.
-        let process = if "bloodgate//${parts[2]}" == home { (std.num.parse_i32(parts[1])) ?? 0 } else { 0 }
+        let process = if "gate//${parts[2]}" == home { (std.num.parse_i32(parts[1])) ?? 0 } else { 0 }
         let is_known = false
         for one in meant { if one.0 == office { is_known = true } }
         if is_known { continue }

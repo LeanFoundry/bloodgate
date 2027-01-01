@@ -1,5 +1,5 @@
 /// What all workers know about an application, with the examples of jetgate.
-namespace bloodgate
+namespace gate
 
 priv const PAUSE_OF_TEN: u64 = 10_000
 

@@ -1,7 +1,7 @@
 // Translated from jetgate (Apache-2.0).
 /// What is known about each application: whether it is well, and whether it may be asked at all. All workers share it, so what one of
 /// them finds out holds for the others at once, and it stays when the configuration changes.
-namespace bloodgate
+namespace gate
 
 /// Left out until its checks pass.
 const OUT: u64 = 0xffff_ffff_ffff_ffff

@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// One worker: a loop over `epoll` that moves each connection from state to state.
-namespace bloodgate
+namespace gate
 
 /// Marks a place in a table that nobody has.
 const NONE: u64 = 0xffff_ffff

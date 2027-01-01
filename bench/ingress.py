@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Loads three ingress controllers with the same requests, each with all its processes on one core: bloodgate, F5's NGINX Ingress Controller and Traefik.
+"""Loads three ingress controllers with the same requests, each with all its processes on one core: Gate, F5's NGINX Ingress Controller and Traefik.
 
-usage: sudo bench/ingress.py --bloodgate PATH --nginx-ingress FOLDER [--only NAME,...] [--rounds N] [--seconds N] [--out FILE]
+usage: sudo bench/ingress.py --gate PATH --nginx-ingress FOLDER [--only NAME,...] [--rounds N] [--seconds N] [--out FILE]
 
 FOLDER is the unpacked image nginx/nginx-ingress. A small Kubernetes API inside this script gives all of them the same Ingress,
 service, endpoints and certificate. Needs Linux with 8 cores, Python 3.9, a C compiler, openssl, wrk, h2load and Traefik.
@@ -12,12 +12,12 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 args = argparse.ArgumentParser()
-args.add_argument("--bloodgate", required=True)
+args.add_argument("--gate", required=True)
 args.add_argument("--nginx-ingress", required=True)
 args.add_argument("--traefik", default="traefik")
 args.add_argument("--wrk", default="wrk")
 args.add_argument("--h2load", default="h2load")
-args.add_argument("--only", default="bloodgate,NGINX Ingress Controller,Traefik")
+args.add_argument("--only", default="gate,NGINX Ingress Controller,Traefik")
 args.add_argument("--rounds", type=int, default=5)
 args.add_argument("--seconds", type=int, default=2)
 args.add_argument("--out")
@@ -43,8 +43,8 @@ names.touch()
 subprocess.run(["mount", "--bind", F / "hosts", names], check=True)
 
 # Name: port for HTTP, port for HTTPS.
-PORTS = {"bloodgate": (38421, 38422), "NGINX Ingress Controller": (80, 443), "Traefik": (38441, 38442)}
-CLASSES = {"bloodgate": "leanfoundry.github.io/bloodgate", "nginx": "nginx.org/ingress-controller", "traefik": "traefik.io/ingress-controller"}
+PORTS = {"gate": (38421, 38422), "NGINX Ingress Controller": (80, 443), "Traefik": (38441, 38442)}
+CLASSES = {"gate": "leanfoundry.github.io/gate", "nginx": "nginx.org/ingress-controller", "traefik": "traefik.io/ingress-controller"}
 
 
 def make_certificates():
@@ -150,12 +150,12 @@ def start(cores, command, out=subprocess.DEVNULL, **more):
     return p.pid
 
 
-def bloodgate(d, log, plain, safe):
+def gate(d, log, plain, safe):
     """Two processes, as in the pod: one follows the cluster, one serves."""
     (d / "site.conf").write_text(f"workers 1\nuser root\nlog {log}\ntemporary-files {d}\ninclude {d}/routes/routes.conf\n")
-    follow = [o.bloodgate, "ingress", "--api", f"http://127.0.0.1:{API}", "--folder", d / "routes", "--http-port", plain, "--https-port", safe]
+    follow = [o.gate, "ingress", "--api", f"http://127.0.0.1:{API}", "--folder", d / "routes", "--http-port", plain, "--https-port", safe]
     subprocess.run([*map(str, follow), "--once"], check=True, timeout=20, stdout=subprocess.DEVNULL)
-    return [start("2", [o.bloodgate, d / "site.conf"], env={**os.environ, "BLOODGATE_STATE": str(d)}), start("2", follow)]
+    return [start("2", [o.gate, d / "site.conf"], env={**os.environ, "GATE_STATE": str(d)}), start("2", follow)]
 
 
 def nginx(d, log, plain, safe):
@@ -186,7 +186,7 @@ def traefik(d, log, plain, safe):
     return [start("2", [o.traefik, *(f"--{k}={v}" for k, v in say.items())])]
 
 
-MAKE = {"bloodgate": bloodgate, "NGINX Ingress Controller": nginx, "Traefik": traefik}
+MAKE = {"gate": gate, "NGINX Ingress Controller": nginx, "Traefik": traefik}
 
 
 def family(pid):
@@ -280,7 +280,7 @@ def main():
             print(f"{title:20}{n:26}{round(middle):9,}/s, spread {rows[-1]['spread']}%, {rows[-1]['memory_mb']} MB", flush=True)
     if o.out:
         text = lambda *a: re.search(r"\d+\.\d+\.\d+", (r := subprocess.run(a, capture_output=True, text=True, stdin=subprocess.DEVNULL)).stdout + r.stderr)[0]
-        versions = {"bloodgate": text(o.bloodgate, "version"), "NGINX Ingress Controller": text("chroot", o.nginx_ingress, "/nginx-ingress", "-version"), "Traefik": text(o.traefik, "version")}
+        versions = {"gate": text(o.gate, "version"), "NGINX Ingress Controller": text("chroot", o.nginx_ingress, "/nginx-ingress", "-version"), "Traefik": text(o.traefik, "version")}
         Path(o.out).write_text(json.dumps({"date": time.strftime("%Y-%m-%d"), "versions": versions, "rounds": o.rounds, "seconds": o.seconds, "rest_mb": rest, "rows": rows}, indent=1) + "\n")
 
 

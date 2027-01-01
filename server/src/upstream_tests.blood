@@ -1,4 +1,4 @@
-namespace bloodgate
+namespace gate
 
 /// Members of a group with this name, which the tests of this file do not share.
 priv fn some(group: str, count: u64, move pick: config.Pick) -> Party needs { sys.Linux } {

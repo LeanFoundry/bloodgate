@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Writes what an application is asked, and what a visitor gets of its answer.
-namespace bloodgate
+namespace gate
 
 /// How a body is told from what comes after it.
 @derive(Copy, Eq, Show)

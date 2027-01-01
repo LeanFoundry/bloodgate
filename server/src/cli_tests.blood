@@ -1,15 +1,15 @@
 /// What people see when they type a command.
-namespace bloodgate
+namespace gate
 
 test "commands say what they found" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
-        std.sys.Fs.make_dir_all("/etc/bloodgate")?
+        std.sys.Fs.make_dir_all("/etc/gate")?
         std.sys.Fs.make_dir_all("/home/a")?
-        std.sys.write_text("/etc/bloodgate/bloodgate.conf", "http://a.test respond 200\n")?
+        std.sys.write_text("/etc/gate/gate.conf", "http://a.test respond 200\n")?
         std.sys.write_text("/home/a/wrong.conf", "http://a.test respnd 200\n")?
         let usual = answer(["check"], "/home/a")
         assert usual.code == 0 && usual.err == ""
-        assert usual.out == "/etc/bloodgate is valid: 1 site in 1 file.\n\n  a.test  http  answers 200\n\nStart it with: bloodgate /etc/bloodgate\n"
+        assert usual.out == "/etc/gate is valid: 1 site in 1 file.\n\n  a.test  http  answers 200\n\nStart it with: gate /etc/gate\n"
         let wrong = answer(["check", "wrong.conf"], "/home/a")
         assert wrong.code == 1 && wrong.out == ""
         assert wrong.err.starts_with("/home/a/wrong.conf:1:15: there is no line \"respnd\"")
@@ -57,38 +57,38 @@ test "words and values are shown" {
         assert !answer(["words"], "/").out.contains("jetgate")
         assert answer(["values", "host"], "/").out == "The name that the visitor asked for, in small letters.\n    {host}\n\n"
         assert answer(["help"], "/").out == HELP
-        for word in ["version", "--version"] { assert answer([word.clone()], "/").out == "bloodgate $VERSION\n" }
+        for word in ["version", "--version"] { assert answer([word.clone()], "/").out == "gate $VERSION\n" }
     }
 }
 
 test "wrong commands say so" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         for case in [
-            ("bogus", "There is no command \"bogus\", and no file or folder with this name. See all with: bloodgate help"),
-            ("chekc", "There is no command \"chekc\". Did you mean: bloodgate check"),
-            ("relaod a.conf", "There is no command \"relaod\". Did you mean: bloodgate reload"),
-            ("start", "There is no command \"start\", because it starts without one: bloodgate PATH"),
+            ("bogus", "There is no command \"bogus\", and no file or folder with this name. See all with: gate help"),
+            ("chekc", "There is no command \"chekc\". Did you mean: gate check"),
+            ("relaod a.conf", "There is no command \"relaod\". Did you mean: gate reload"),
+            ("start", "There is no command \"start\", because it starts without one: gate PATH"),
             ("--jsn", "There is no option --jsn. Did you mean: --json"),
-            ("-x", "There is no option -x. See all with: bloodgate help"),
+            ("-x", "There is no option -x. See all with: gate help"),
             ("check --jsn", "There is no option --jsn. Did you mean: --json"),
-            ("--force", "A start does not take --force. This belongs to \"bloodgate pause\"."),
-            ("a.conf --all", "A start does not take --all. This belongs to \"bloodgate check\"."),
+            ("--force", "A start does not take --force. This belongs to \"gate pause\"."),
+            ("a.conf --all", "A start does not take --all. This belongs to \"gate check\"."),
             ("a.conf check", "A start takes one path, so leave out \"check\"."),
-            ("words --json", "\"bloodgate words\" does not take --json. This belongs to \"bloodgate check\", \"bloodgate apps\", \"bloodgate ingress\" and \"bloodgate certificates\"."),
-            ("words -c a.conf", "\"bloodgate words\" does not take -c."),
-            ("check a b", "\"bloodgate check\" has no use for \"b\"."),
-            ("check a -c b", "\"bloodgate check\" has no use for \"b\"."),
-            ("version a", "\"bloodgate version\" has no use for \"a\"."),
-            ("-c", "-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf"),
-            ("check -c", "-c needs a file: bloodgate -c /etc/bloodgate/bloodgate.conf"),
-            ("help chekc", "There is no command \"chekc\". Did you mean: bloodgate help check"),
-            ("help bogus", "There is no command \"bogus\". See all with: bloodgate help"),
-            ("explain", "Which address? For example: bloodgate explain https://example.org/"),
-            ("explain -c a.conf", "Which address? For example: bloodgate explain https://example.org/"),
-            ("pause", "Which application? See all of them with \"bloodgate apps\". For example: bloodgate pause 10.0.0.5:8080"),
-            ("pause a:1 --wait --end", "Say how long to wait before the rest is ended. For example: bloodgate pause a:1 --wait 30s --end"),
+            ("words --json", "\"gate words\" does not take --json. This belongs to \"gate check\", \"gate apps\", \"gate ingress\" and \"gate certificates\"."),
+            ("words -c a.conf", "\"gate words\" does not take -c."),
+            ("check a b", "\"gate check\" has no use for \"b\"."),
+            ("check a -c b", "\"gate check\" has no use for \"b\"."),
+            ("version a", "\"gate version\" has no use for \"a\"."),
+            ("-c", "-c needs a file: gate -c /etc/gate/gate.conf"),
+            ("check -c", "-c needs a file: gate -c /etc/gate/gate.conf"),
+            ("help chekc", "There is no command \"chekc\". Did you mean: gate help check"),
+            ("help bogus", "There is no command \"bogus\". See all with: gate help"),
+            ("explain", "Which address? For example: gate explain https://example.org/"),
+            ("explain -c a.conf", "Which address? For example: gate explain https://example.org/"),
+            ("pause", "Which application? See all of them with \"gate apps\". For example: gate pause 10.0.0.5:8080"),
+            ("pause a:1 --wait --end", "Say how long to wait before the rest is ended. For example: gate pause a:1 --wait 30s --end"),
             ("pause a:1 --wait 30", "A time needs its unit: --wait 30s. The process of a server stands before --wait."),
-            ("resume a:1 --force", "\"bloodgate resume\" does not take --force. This belongs to \"bloodgate pause\"."),
+            ("resume a:1 --force", "\"gate resume\" does not take --force. This belongs to \"gate pause\"."),
         ] {
             let answered = answer(words_of(case.0), "/")
             expect(answered.code == 2 && answered.out == "" && answered.err == "${case.1}\n", "${case.0}: ${answered.err}")?
@@ -110,7 +110,7 @@ test "what is there is a path, unless it has the name of a command" {
         }
         let checked = answer(["check", "good"], "/a")
         assert checked.code == 0 && checked.out.starts_with("/a/good is valid")
-        assert checked.err == "There is also a file or folder named check here. If you mean that one: bloodgate ./check\n"
+        assert checked.err == "There is also a file or folder named check here. If you mean that one: gate ./check\n"
         for asked in ["check -c good", "check -cgood", "explain http://a.test/ -c good"] { assert answer(words_of(asked), "/a").code == 0 }
         assert answer(["check", "-c", "good"], "/a").out == checked.out
     }
@@ -119,11 +119,11 @@ test "what is there is a path, unless it has the name of a command" {
 test "one command is explained alone" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
         let shown = answer(["help", "resume"], "/").out
-        assert shown == "bloodgate resume ADDRESS [PATH] [--wait [TIME]]\n\nSends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough\nfor an ADDRESS if no other application has it.\n"
+        assert shown == "gate resume ADDRESS [PATH] [--wait [TIME]]\n\nSends requests there again. --wait comes back once it can answer. For pause and resume, the port is enough\nfor an ADDRESS if no other application has it.\n"
         for asked in ["resume -h", "resume --help", "--help resume", "-h resume", "resume a:1 --wait 5s -h"] { assert answer(words_of(asked), "/").out == shown }
-        assert answer(["help", "version"], "/").out == "bloodgate version\n\nShows the version of this program.\n"
+        assert answer(["help", "version"], "/").out == "gate version\n\nShows the version of this program.\n"
         // Whatever the list names can be asked for, and the other way round.
-        for command in COMMANDS { assert answer(["help", command.0.clone()], "/").out.starts_with("bloodgate ${command.0}") }
+        for command in COMMANDS { assert answer(["help", command.0.clone()], "/").out.starts_with("gate ${command.0}") }
         for asked in ["-h", "--help"] { assert answer([asked.clone()], "/").out == HELP }
     }
 }

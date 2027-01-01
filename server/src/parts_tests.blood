@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// The parts of the server that need no connection.
-namespace bloodgate
+namespace gate
 
 priv fn text_of(out: std.bytes.Bytes) -> str { std.text.from_utf8_lossy(out.view_of().to_vec()) }
 

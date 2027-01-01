@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Puts an answer together: its head, but for the lines about the connection, and where its body comes from.
-namespace bloodgate
+namespace gate
 
 /// What follows a head.
 enum Given {

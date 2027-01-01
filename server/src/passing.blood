@@ -1,5 +1,5 @@
 /// Visitors who wait for nothing when the configuration changes: a worker that leaves hands their connections to one that has just begun.
-namespace bloodgate
+namespace gate
 
 /// More of a head that has begun does not go along.
 priv const MOST_OF_A_HEAD: u64 = 8192

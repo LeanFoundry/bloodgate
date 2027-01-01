@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Loads bloodgate, nginx, lighttpd and Traefik with the same requests, one worker on one core each.
+"""Loads Gate, nginx, lighttpd and Traefik with the same requests, one worker on one core each.
 
-usage: sudo bench/run.py --bloodgate PATH [--only NAME,...] [--loads "NAME;..."] [--rounds N] [--seconds N] [--out FILE]
-       sudo bench/run.py --http2 --bloodgate PATH ...    HTTP/2 and gRPC, encrypted. Needs h2load and Go too, and no wrk or lighttpd.
+usage: sudo bench/run.py --gate PATH [--only NAME,...] [--loads "NAME;..."] [--rounds N] [--seconds N] [--out FILE]
+       sudo bench/run.py --http2 --gate PATH ...    HTTP/2 and gRPC, encrypted. Needs h2load and Go too, and no wrk or lighttpd.
 
 Needs Linux with 8 cores, Python 3.9, a C compiler, openssl, wrk, and the servers. Everything runs in a network of its own,
 and what the servers write stays in memory. The servers get core 2, the applications 4 and 5, and wrk 6 and 7.
@@ -11,7 +11,7 @@ import argparse, contextlib, gzip, http.client, json, os, random, re, resource, 
 from pathlib import Path
 
 args = argparse.ArgumentParser()
-args.add_argument("--bloodgate", required=True)
+args.add_argument("--gate", required=True)
 args.add_argument("--nginx", default="nginx")
 args.add_argument("--lighttpd", default="lighttpd")
 args.add_argument("--traefik", default="traefik")
@@ -19,7 +19,7 @@ args.add_argument("--wrk", default="wrk")
 args.add_argument("--h2load", default="h2load")
 args.add_argument("--go", default="go")
 args.add_argument("--http2", action="store_true")
-args.add_argument("--only", default="bloodgate,nginx,lighttpd,Traefik")
+args.add_argument("--only", default="gate,nginx,lighttpd,Traefik")
 args.add_argument("--loads", default="")
 args.add_argument("--rounds", type=int, default=5)
 args.add_argument("--seconds", type=int, default=2)
@@ -36,7 +36,7 @@ F = Path("/mnt/bench")
 WWW = F / "www"
 (WWW / "assets").mkdir(parents=True)
 
-PORTS = {"bloodgate": 38301, "nginx": 38302, "lighttpd": 38303, "Traefik": 38304}
+PORTS = {"gate": 38301, "nginx": 38302, "lighttpd": 38303, "Traefik": 38304}
 APPS, SECURE, RPC = (38311, 38312), 38321, 38331
 ORIGIN = "https://app.example.com"
 METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
@@ -64,7 +64,7 @@ def write_files():
         (WWW / f"{path}.gz").write_bytes(gzip.compress(text.encode(), 9, mtime=0))
 
 
-def bloodgate(port, d):
+def gate(port, d):
     (d / "site.conf").write_text(f"""workers 1
 log-format json "{{\\"time\\":\\"{{time.iso}}\\",\\"client\\":\\"{{client}}\\",\\"method\\":\\"{{method}}\\",\\"host\\":\\"{{header.host}}\\",\\"path\\":\\"{{path}}\\",\\"status\\":{{status}},\\"bytes\\":{{sent.body}},\\"seconds\\":{{seconds}},\\"agent\\":\\"{{header.user-agent}}\\"}}"
 map {{origin}} from {{header.origin}} {{ {ORIGIN} {ORIGIN}; else "" }}
@@ -103,7 +103,7 @@ group secure {{ 127.0.0.1:{SECURE} }}
     /assets/* {{ files {WWW}/assets; ready-made on; header Cache-Control "{FOREVER}" }}
 }}
 """)
-    return [o.bloodgate, str(d / "site.conf")]
+    return [o.gate, str(d / "site.conf")]
 
 
 def nginx(port, d):
@@ -213,7 +213,7 @@ def traefik(port, d):
     return [o.traefik, *(f"--{k}={v}" for k, v in say.items())]
 
 
-MAKE = {"bloodgate": bloodgate, "nginx": nginx, "lighttpd": lighttpd, "Traefik": traefik}
+MAKE = {"gate": gate, "nginx": nginx, "lighttpd": lighttpd, "Traefik": traefik}
 BROWSER = {"Host": "app.example.com", "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Firefox/145.0", "X-Forwarded-For": "203.0.113.9"}
 ZIPPED = {**BROWSER, "Accept-Encoding": "gzip"}
 CLIENT = {**BROWSER, "Authorization": "Bearer 0123456789abcdef0123456789abcdef", "Origin": ORIGIN}
@@ -393,7 +393,7 @@ def main():
     if o.out:
         say = lambda *a: subprocess.run(a, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         text = lambda r: re.search(r"\d+\.\d+\.\d+", r.stdout + r.stderr)[0]
-        versions = {n: text(say(p, w)) for n, p, w in (("bloodgate", o.bloodgate, "version"), ("nginx", o.nginx, "-v"), ("lighttpd", o.lighttpd, "-v"), ("Traefik", o.traefik, "version")) if n in pids}
+        versions = {n: text(say(p, w)) for n, p, w in (("gate", o.gate, "version"), ("nginx", o.nginx, "-v"), ("lighttpd", o.lighttpd, "-v"), ("Traefik", o.traefik, "version")) if n in pids}
         result = {"date": time.strftime("%Y-%m-%d"), "versions": versions, "rounds": o.rounds, "seconds": o.seconds, "rest_mb": rest, "rows": rows}
         Path(o.out).write_text(json.dumps(result, indent=1) + "\n")
 
@@ -401,9 +401,9 @@ def main():
 def http2_servers():
     """The same three routes for everyone, without an access log."""
     cert, key = F / "app.pem", F / "app.key"
-    (F / "bloodgate.conf").write_text(f"""workers 1
+    (F / "gate.conf").write_text(f"""workers 1
 group app {{ 127.0.0.1:{APPS[0]}; 127.0.0.1:{APPS[1]} }}
-https://127.0.0.1:{PORTS["bloodgate"]} {{
+https://127.0.0.1:{PORTS["gate"]} {{
     certificate {cert} {key}
     /assets/* {{ files {WWW}/assets; ready-made on }}
     /v1/* app app
@@ -433,7 +433,7 @@ http {{
         "serversTransports": {"app": {"maxIdleConnsPerHost": 1024}}}, "tls": {"certificates": [{"certFile": str(cert), "keyFile": str(key)}]}}))
     say = {"entrypoints.web.address": f"127.0.0.1:{PORTS['Traefik']}", "entrypoints.web.transport.respondingtimeouts.readtimeout": "0", "providers.file.filename": F / "routes.yaml",
            "experimental.fastproxy": "true", "global.checknewversion": "false", "global.sendanonymoususage": "false", "log.level": "ERROR"}
-    return {"bloodgate": [o.bloodgate, F / "bloodgate.conf"], "nginx": [o.nginx, "-e", "stderr", "-c", F / "nginx.conf"], "Traefik": [o.traefik, *(f"--{k}={v}" for k, v in say.items())]}
+    return {"gate": [o.gate, F / "gate.conf"], "nginx": [o.nginx, "-e", "stderr", "-c", F / "nginx.conf"], "Traefik": [o.traefik, *(f"--{k}={v}" for k, v in say.items())]}
 
 
 def load_http2(name, pids, path, more, size):

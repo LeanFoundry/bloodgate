@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// The first process. It holds the doors open, starts the workers, and starts another one when one of them falls.
-namespace bloodgate
+namespace gate
 
 /// How long the last answers may take if somebody wants the server to end soon.
 priv const SOON: u64 = 5000
@@ -128,7 +128,7 @@ priv fn read_configuration(path: str) -> (config.Config, config.Sources) needs {
 priv fn refuse_missing(model: config.Config, path: str) fails { Unfit } {
     let absent = missing(model)
     if absent.is_empty() { return }
-    let text = "${config.Options {}.product} cannot do this yet, so it does not start with $path:"
+    let text = "Gate cannot do this yet, so it does not start with $path:"
     for one in absent { text = "$text\n  $one" }
     fail Unfit { why: text }
 }
@@ -226,7 +226,7 @@ priv fn Keeper.start(mut k: Keeper, place: u64) needs { std.sys.Net, std.sys.Fs,
     }
     let code: i32 = 1
     let _ = sys.Linux.deaf() ?? 0
-    sys.Linux.call_it(std.bytes.of_str("bloodgate: worker ${place + 1}").view_of())
+    sys.Linux.call_it(std.bytes.of_str("gate: worker ${place + 1}").view_of())
     let _ = sys.Linux.sit(seat)
     let _ = sys.Linux.set_cell(seat, PROCESS, sys.Linux.process().to_u64())
     let _ = sys.Linux.set_cell(seat, NUMBER, place + 1)
@@ -328,7 +328,7 @@ fn Keeper.prepare(mut k: Keeper, is_known: bool) -> Coming needs { std.sys.Net, 
             k.rights = find_rights(model.user, std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") catch { Unknown { why } => { fail Unfit { why } } }
         }
     } else if (model.workers ?? k.workers) != k.workers {
-        said = "What stands behind \"workers\" counts from the next start on: bloodgate restart\n"
+        said = "What stands behind \"workers\" counts from the next start on: gate restart\n"
     }
     let open = open_numbers(model, sources)
     if k.setup.is_none() && k.rights is .Some(own) { open.append_move(own.complain(model)) }
@@ -422,7 +422,7 @@ priv fn Keeper.write_number(mut k: Keeper) needs { std.sys.Fs, sys.Linux } fails
     k.remove_number()
     let .Some(path) = wanted else { return }
     std.sys.write_text(path, "${sys.Linux.process()}\n") catch { std.sys.IoError { kind, .. } => {
-        let cure = "Start bloodgate as root, or write another path behind \"pid-file\""
+        let cure = "Start Gate as root, or write another path behind \"pid-file\""
         fail Unfit { why: "the number of the process cannot be written to $path: ${kind.message()}. $cure" }
     } }
     k.pid_file = .Some(path.clone())
@@ -499,7 +499,7 @@ fn keep(path: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.
 
 /// Runs a server that another program takes over from when somebody wants that.
 fn keep_as(path: str, program: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
-    sys.Linux.call_it(b"bloodgate: parent")
+    sys.Linux.call_it(b"gate: parent")
     let k = begin_keeper(path, program) catch { Unfit { why } => {
         announce(why)
         return 1
@@ -550,7 +550,7 @@ priv fn begin_keeper(path: str, program: str) -> Keeper needs { std.sys.Net, std
     k.sources = move sources
     for line in open { report(setup.config.messages_json, .Warning, line) }
     k.office = open_office() catch { std.os.Errno { code } => {
-        report(setup.config.messages_json, .Warning, "commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
+        report(setup.config.messages_json, .Warning, "commands like \"gate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
         -1i32
     } }
     let _ = sys.Linux.line(mut k.passage.0, mut k.passage.1) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }

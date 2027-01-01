@@ -7,7 +7,7 @@ priv const ISSUER: str = "leanfoundry.github.io/issuer"
 /// The option of a listener that has its certificate ordered.
 priv const ORDERS: str = "leanfoundry.github.io/certificate"
 /// The Secret with the key of the account. No host has a name without a dot, so it is never in the way of one.
-priv const ACCOUNT: str = "bloodgate-account"
+priv const ACCOUNT: str = "gate-account"
 /// Where an issuer looks for its answer (RFC 8555, 8.3).
 priv const CHALLENGE: str = "/.well-known/acme-challenge"
 

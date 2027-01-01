@@ -1,22 +1,22 @@
 # Benchmark
 
-`run.py` starts bloodgate, nginx, lighttpd and Traefik on one core each, with the
+`run.py` starts Gate, nginx, lighttpd and Traefik on one core each, with the
 same routes, headers, time limits and a JSON access log, and sends all of them
-the same requests. The numbers on the [website](https://leanfoundry.github.io/bloodgate/)
+the same requests. The numbers on the [website](https://leanfoundry.github.io/gate/)
 come from `results.json`, `results-http2.json` and `results-ingress.json`.
 
 ```sh
-sudo bench/run.py --bloodgate build/bloodgate --out results.json
+sudo bench/run.py --gate build/gate --out results.json
 ```
 
 It needs Linux with 8 cores, Python 3.9 or newer, a C compiler, openssl, wrk and
 the servers. `--nginx`, `--lighttpd`, `--traefik` and `--wrk` name programs that
-are not in `PATH`, `--only nginx,bloodgate` leaves servers out, and
+are not in `PATH`, `--only nginx,gate` leaves servers out, and
 `--loads "API;mix"` picks loads. A full run
 takes about 6 minutes. Nothing else should run on the machine.
 
 ```sh
-sudo bench/run.py --http2 --bloodgate build/bloodgate --out results-http2.json
+sudo bench/run.py --http2 --gate build/gate --out results-http2.json
 ```
 
 This measures HTTP/2 and gRPC with TLS 1.3, without an access log: 64 connections
@@ -26,10 +26,10 @@ lighttpd. `results-http2.json` holds a run with `--rounds 11`.
 ```sh
 id=$(docker create nginx/nginx-ingress:5.8.2)
 mkdir nginx-ingress && docker export $id | sudo tar -x -C nginx-ingress
-sudo bench/ingress.py --bloodgate build/bloodgate --nginx-ingress nginx-ingress --out results-ingress.json
+sudo bench/ingress.py --gate build/gate --nginx-ingress nginx-ingress --out results-ingress.json
 ```
 
-This compares bloodgate with F5's NGINX Ingress Controller and Traefik as ingress
+This compares Gate with F5's NGINX Ingress Controller and Traefik as ingress
 controllers, over HTTP/1.1 and HTTP/2, in about 2 minutes. A small Kubernetes API
 inside the script gives all of them the same Ingress, so it needs no cluster.
 All processes of a controller count, also those that follow the cluster. NGINX

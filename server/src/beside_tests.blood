@@ -1,5 +1,5 @@
 /// Requests of the server's own that go out beside those of visitors.
-namespace bloodgate
+namespace gate
 
 /// Says what the header `X-Key` of a request stands for.
 priv fn gate(request: str) -> str {

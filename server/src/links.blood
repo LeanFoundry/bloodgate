@@ -1,7 +1,7 @@
 /// Applications with gRPC. One connection with HTTP/2 carries many calls, and each of them has a place in the table of connections to
 /// applications, as if it had one of its own: what it sends and gets passes through [[http2.Connection]] instead of a socket.
 // The rules and the sentences are translated from jetgate (Apache-2.0).
-namespace bloodgate
+namespace gate
 
 /// A connection with HTTP/2 to an application.
 struct Link {

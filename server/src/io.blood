@@ -1,5 +1,5 @@
 /// Socket calls on plain descriptors. A call gives a number of bytes, [[BLOCKED]] or [[FAILED]].
-namespace bloodgate
+namespace gate
 
 const BLOCKED: i64 = -1
 const FAILED: i64 = -2

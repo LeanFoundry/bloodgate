@@ -1,5 +1,5 @@
 /// Texts that get smaller on their way to a visitor.
-namespace bloodgate
+namespace gate
 
 /// A text of this length, as an application would give it.
 priv fn listed(length: u64) -> str {

@@ -47,21 +47,21 @@ static int name_of(const uint8_t *name, uint64_t length, char *into) {
     return 0;
 }
 
-int32_t bloodgate_fork(void) { return fork(); }
+int32_t gate_fork(void) { return fork(); }
 
 /* The next child that has ended, or 0. */
-int32_t bloodgate_ended(int32_t *status) {
+int32_t gate_ended(int32_t *status) {
     pid_t child = waitpid(-1, status, WNOHANG);
     return child < 0 && errno == ECHILD ? 0 : child;
 }
 
-int32_t bloodgate_kill(int32_t process, int32_t signal) { return kill(process, signal); }
+int32_t gate_kill(int32_t process, int32_t signal) { return kill(process, signal); }
 
-int32_t bloodgate_process(void) { return getpid(); }
+int32_t gate_process(void) { return getpid(); }
 
-int32_t bloodgate_parent(void) { return getppid(); }
+int32_t gate_parent(void) { return getppid(); }
 
-uint32_t bloodgate_user(void) { return geteuid(); }
+uint32_t gate_user(void) { return geteuid(); }
 
 static void heard(sigset_t *set) {
     sigemptyset(set);
@@ -75,7 +75,7 @@ static void heard(sigset_t *set) {
 }
 
 /* From now on these signals arrive at the descriptor that this returns. */
-int32_t bloodgate_signals(void) {
+int32_t gate_signals(void) {
     sigset_t set;
     heard(&set);
     signal(SIGPIPE, SIG_IGN);
@@ -85,7 +85,7 @@ int32_t bloodgate_signals(void) {
 }
 
 /* The next signal, or 0. */
-int32_t bloodgate_signal(int32_t from) {
+int32_t gate_signal(int32_t from) {
     struct signalfd_siginfo info;
     ssize_t length = read(from, &info, sizeof info);
     if (length < 0)
@@ -94,7 +94,7 @@ int32_t bloodgate_signal(int32_t from) {
 }
 
 /* A worker hears about everything from its keeper, so signals for the whole group pass it by. */
-int32_t bloodgate_deaf(void) {
+int32_t gate_deaf(void) {
     sigset_t set;
     heard(&set);
     signal(SIGHUP, SIG_IGN);
@@ -107,7 +107,7 @@ int32_t bloodgate_deaf(void) {
 }
 
 /* Two ends of a line that keeps messages apart. */
-int32_t bloodgate_line(int32_t *one, int32_t *other) {
+int32_t gate_line(int32_t *one, int32_t *other) {
     int ends[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, ends) < 0)
         return -1;
@@ -117,7 +117,7 @@ int32_t bloodgate_line(int32_t *one, int32_t *other) {
 }
 
 /* Sends these bytes, and a descriptor with them unless that is negative. */
-int32_t bloodgate_hand(int32_t line, int32_t with, const uint8_t *bytes, uint64_t length) {
+int32_t gate_hand(int32_t line, int32_t with, const uint8_t *bytes, uint64_t length) {
     struct iovec part = {(void *)bytes, length};
     union {
         struct cmsghdr head;
@@ -137,7 +137,7 @@ int32_t bloodgate_hand(int32_t line, int32_t with, const uint8_t *bytes, uint64_
 }
 
 /* How many bytes have come, perhaps with a descriptor, or 0 when the other end is gone. */
-int64_t bloodgate_take(int32_t line, int32_t *with, uint8_t *room, uint64_t length) {
+int64_t gate_take(int32_t line, int32_t *with, uint8_t *room, uint64_t length) {
     struct iovec part = {room, length};
     union {
         struct cmsghdr head;
@@ -155,16 +155,16 @@ int64_t bloodgate_take(int32_t line, int32_t *with, uint8_t *room, uint64_t leng
 }
 
 /* Sends a word, and a descriptor with it unless that is negative. */
-int32_t bloodgate_tell(int32_t line, uint64_t word, int32_t with) { return bloodgate_hand(line, with, (const uint8_t *)&word, sizeof word); }
+int32_t gate_tell(int32_t line, uint64_t word, int32_t with) { return gate_hand(line, with, (const uint8_t *)&word, sizeof word); }
 
 /* 1 with a word and perhaps a descriptor, 0 when the other end is gone. */
-int32_t bloodgate_hear(int32_t line, uint64_t *word, int32_t *with) {
-    int64_t came = bloodgate_take(line, with, (uint8_t *)word, sizeof *word);
+int32_t gate_hear(int32_t line, uint64_t *word, int32_t *with) {
+    int64_t came = gate_take(line, with, (uint8_t *)word, sizeof *word);
     return came < 0 ? -1 : came == sizeof *word;
 }
 
 /* Opens a name in a folder. `ways` are the bits of `sys.Way`. */
-int32_t bloodgate_open(int32_t folder, const uint8_t *name, uint64_t length, uint32_t ways) {
+int32_t gate_open(int32_t folder, const uint8_t *name, uint64_t length, uint32_t ways) {
     char text[4096];
     int flags = O_CLOEXEC | O_NOCTTY;
     if (name_of(name, length, text) < 0)
@@ -182,13 +182,13 @@ int32_t bloodgate_open(int32_t folder, const uint8_t *name, uint64_t length, uin
     return openat(folder < 0 ? AT_FDCWD : folder, text, flags, 0644);
 }
 
-struct bloodgate_status {
+struct gate_status {
     uint64_t device, inode, size;
     int64_t modified, modified_ns, changed, changed_ns;
     uint32_t mode, user, group, pad;
 };
 
-static int32_t told(int result, const struct stat *from, struct bloodgate_status *to) {
+static int32_t told(int result, const struct stat *from, struct gate_status *to) {
     if (result < 0)
         return -1;
     to->device = from->st_dev;
@@ -205,12 +205,12 @@ static int32_t told(int result, const struct stat *from, struct bloodgate_status
     return 0;
 }
 
-int32_t bloodgate_status(int32_t of, struct bloodgate_status *to) {
+int32_t gate_status(int32_t of, struct gate_status *to) {
     struct stat found;
     return told(fstat(of, &found), &found, to);
 }
 
-int32_t bloodgate_status_at(int32_t folder, const uint8_t *name, uint64_t length, int32_t follows, struct bloodgate_status *to) {
+int32_t gate_status_at(int32_t folder, const uint8_t *name, uint64_t length, int32_t follows, struct gate_status *to) {
     char text[4096];
     struct stat found;
     if (name_of(name, length, text) < 0)
@@ -218,19 +218,19 @@ int32_t bloodgate_status_at(int32_t folder, const uint8_t *name, uint64_t length
     return told(fstatat(folder < 0 ? AT_FDCWD : folder, text, &found, follows ? 0 : AT_SYMLINK_NOFOLLOW), &found, to);
 }
 
-int64_t bloodgate_entries(int32_t folder, uint8_t *into, uint64_t room) { return syscall(SYS_getdents64, folder, into, room); }
+int64_t gate_entries(int32_t folder, uint8_t *into, uint64_t room) { return syscall(SYS_getdents64, folder, into, room); }
 
-int64_t bloodgate_write(int32_t to, const uint8_t *bytes, uint64_t length) { return write(to, bytes, length); }
+int64_t gate_write(int32_t to, const uint8_t *bytes, uint64_t length) { return write(to, bytes, length); }
 
-int64_t bloodgate_read_at(int32_t from, uint8_t *into, uint64_t room, uint64_t at) { return pread(from, into, room, (off_t)at); }
+int64_t gate_read_at(int32_t from, uint8_t *into, uint64_t room, uint64_t at) { return pread(from, into, room, (off_t)at); }
 
-int32_t bloodgate_close(int32_t what) { return close(what); }
+int32_t gate_close(int32_t what) { return close(what); }
 
 /* `to` becomes another number of what `from` is. */
-int32_t bloodgate_instead(int32_t from, int32_t to) { return dup3(from, to, O_CLOEXEC); }
+int32_t gate_instead(int32_t from, int32_t to) { return dup3(from, to, O_CLOEXEC); }
 
 /* The address at one end of a connection: 4 or 6, or 0 for one without an address. */
-int32_t bloodgate_end(int32_t of, int32_t is_other, uint8_t *address, uint64_t room, uint32_t *port) {
+int32_t gate_end(int32_t of, int32_t is_other, uint8_t *address, uint64_t room, uint32_t *port) {
     struct sockaddr_storage found;
     socklen_t length = sizeof found;
     if (room < 16) {
@@ -255,7 +255,7 @@ int32_t bloodgate_end(int32_t of, int32_t is_other, uint8_t *address, uint64_t r
 }
 
 /* This process becomes that user, and can never get other rights again. */
-int32_t bloodgate_become(uint32_t user, const uint32_t *groups, uint64_t count) {
+int32_t gate_become(uint32_t user, const uint32_t *groups, uint64_t count) {
     gid_t list[64];
     if (count == 0 || count > 64) {
         errno = EINVAL;
@@ -269,13 +269,13 @@ int32_t bloodgate_become(uint32_t user, const uint32_t *groups, uint64_t count) 
 }
 
 /* Relative names start in this folder from now on. */
-int32_t bloodgate_enter(const uint8_t *name, uint64_t length) {
+int32_t gate_enter(const uint8_t *name, uint64_t length) {
     char text[4096];
     return name_of(name, length, text) < 0 ? -1 : chdir(text);
 }
 
 /* Allows as many open files as the system lets this process have. Returns how many. */
-int64_t bloodgate_room(void) {
+int64_t gate_room(void) {
     struct rlimit limit;
     if (getrlimit(RLIMIT_NOFILE, &limit) < 0)
         return -1;
@@ -286,10 +286,10 @@ int64_t bloodgate_room(void) {
 }
 
 /* Ends this process at once. */
-int32_t bloodgate_leave(int32_t with) { _exit(with); }
+int32_t gate_leave(int32_t with) { _exit(with); }
 
 /* Asks the system for the addresses of a name. Each takes 17 bytes of `into`: 4 or 6, and the address. Returns how many there are. */
-int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into, uint64_t room) {
+int64_t gate_addresses(const uint8_t *name, uint64_t length, uint8_t *into, uint64_t room) {
     char text[4096];
     struct addrinfo wanted = {.ai_socktype = SOCK_STREAM}, *all = 0;
     if (name_of(name, length, text) < 0)
@@ -317,10 +317,10 @@ int64_t bloodgate_addresses(const uint8_t *name, uint64_t length, uint8_t *into,
 }
 
 /* Another descriptor of the same file. */
-int32_t bloodgate_again(int32_t what) { return fcntl(what, F_DUPFD_CLOEXEC, 0); }
+int32_t gate_again(int32_t what) { return fcntl(what, F_DUPFD_CLOEXEC, 0); }
 
 /* Gives memory back to the system that nobody uses. */
-int32_t bloodgate_trim(void) {
+int32_t gate_trim(void) {
 #ifdef __GLIBC__
     return malloc_trim(0);
 #else
@@ -329,10 +329,10 @@ int32_t bloodgate_trim(void) {
 }
 
 /* A new file in memory. */
-int32_t bloodgate_memory(void) { return memfd_create("bloodgate", MFD_CLOEXEC); }
+int32_t gate_memory(void) { return memfd_create("gate", MFD_CLOEXEC); }
 
 /* A new file in this folder that has no name, so it is gone with its descriptor. */
-int32_t bloodgate_unnamed(const uint8_t *folder, uint64_t length) {
+int32_t gate_unnamed(const uint8_t *folder, uint64_t length) {
     char text[4096 + 16];
     if (name_of(folder, length, text) < 0)
         return -1;
@@ -357,10 +357,10 @@ int32_t bloodgate_unnamed(const uint8_t *folder, uint64_t length) {
     return file;
 }
 
-int64_t bloodgate_write_at(int32_t to, const uint8_t *bytes, uint64_t length, uint64_t at) { return pwrite(to, bytes, length, (off_t)at); }
+int64_t gate_write_at(int32_t to, const uint8_t *bytes, uint64_t length, uint64_t at) { return pwrite(to, bytes, length, (off_t)at); }
 
 /* A connection to a local socket. It never blocks: with no room in the line there, this fails. */
-int32_t bloodgate_reach(const uint8_t *path, uint64_t length) {
+int32_t gate_reach(const uint8_t *path, uint64_t length) {
     struct sockaddr_un to = {.sun_family = AF_UNIX};
     if (length == 0 || length >= sizeof to.sun_path) {
         errno = ENAMETOOLONG;
@@ -407,13 +407,13 @@ static int patience(int line, uint32_t seconds) {
 
 /* Confirms at once what has come. An application that writes in small pieces holds back the next one until then, and the kernel would
    wait 40 ms for something to send along. */
-int32_t bloodgate_confirm(int32_t line) {
+int32_t gate_confirm(int32_t line) {
     int yes = 1;
     return setsockopt(line, IPPROTO_TCP, TCP_QUICKACK, &yes, sizeof yes);
 }
 
 /* Where a server hears what its operator wants. */
-int32_t bloodgate_office(const uint8_t *name, uint64_t length) {
+int32_t gate_office(const uint8_t *name, uint64_t length) {
     struct sockaddr_un to;
     socklen_t size;
     int line = unfiled(name, length, &to, &size);
@@ -425,7 +425,7 @@ int32_t bloodgate_office(const uint8_t *name, uint64_t length) {
 }
 
 /* The next one who wants something: root, or the user of the server. EPERM if it was somebody else. */
-int32_t bloodgate_caller(int32_t office, uint32_t seconds) {
+int32_t gate_caller(int32_t office, uint32_t seconds) {
     struct ucred who;
     socklen_t size = sizeof who;
     int line = accept4(office, 0, 0, SOCK_CLOEXEC);
@@ -441,7 +441,7 @@ int32_t bloodgate_caller(int32_t office, uint32_t seconds) {
 }
 
 /* Reaches the office of a process. EPERM if another process has taken the name, or somebody else's does. */
-int32_t bloodgate_call(const uint8_t *name, uint64_t length, int32_t process, uint32_t seconds) {
+int32_t gate_call(const uint8_t *name, uint64_t length, int32_t process, uint32_t seconds) {
     struct sockaddr_un to;
     struct ucred who;
     socklen_t size, room = sizeof who;
@@ -459,25 +459,25 @@ int32_t bloodgate_call(const uint8_t *name, uint64_t length, int32_t process, ui
 }
 
 /* Waits for the next bytes. 0 at the end. */
-int64_t bloodgate_read(int32_t from, uint8_t *into, uint64_t room) { return read(from, into, room); }
+int64_t gate_read(int32_t from, uint8_t *into, uint64_t room) { return read(from, into, room); }
 
 /* What waits at a socket, which stays there. -1: nothing yet, -2: it is gone. 0 at the end. */
-int64_t bloodgate_look(int32_t from, uint8_t *into, uint64_t room) {
+int64_t gate_look(int32_t from, uint8_t *into, uint64_t room) {
     ssize_t n = recv(from, into, room, MSG_PEEK | MSG_DONTWAIT);
     return n >= 0 ? n : errno == EAGAIN || errno == EINTR ? -1 : -2;
 }
 
 /* From now on, the others go first. */
-int32_t bloodgate_yield(void) { return setpriority(PRIO_PROCESS, 0, 10); }
+int32_t gate_yield(void) { return setpriority(PRIO_PROCESS, 0, 10); }
 
 /* Closes everything but the first three descriptors and this one. */
-int32_t bloodgate_only(int32_t keep) {
+int32_t gate_only(int32_t keep) {
     if (keep > 3 && syscall(SYS_close_range, 3u, (unsigned)keep - 1, 0u) < 0)
         return -1;
     return (int32_t)syscall(SYS_close_range, (unsigned)keep + 1, ~0u, 0u);
 }
 
-/* Counters that all processes share which are forked after `bloodgate_share`. A place belongs to a key while something is known about
+/* Counters that all processes share which are forked after `gate_share`. A place belongs to a key while something is known about
  * it. Whoever changes a place holds the lock of its row, for a few instructions. */
 struct place {
     uint64_t key, last;
@@ -494,7 +494,7 @@ static uint64_t row_count;
 
 /* Memory that all processes share which are forked from now on. It is a file, so that the next program can go on with it. */
 static void *shared(uint64_t size, int *file) {
-    int own = memfd_create("bloodgate-shared", MFD_CLOEXEC);
+    int own = memfd_create("gate-shared", MFD_CLOEXEC);
     if (own < 0)
         return 0;
     void *all = ftruncate(own, (off_t)size) < 0 ? MAP_FAILED : mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, own, 0);
@@ -512,7 +512,7 @@ static void *shared(uint64_t size, int *file) {
 #define PARTS 4
 static int files[PARTS] = {-1, -1, -1, -1};
 
-int32_t bloodgate_share(uint64_t count) {
+int32_t gate_share(uint64_t count) {
     /* Whoever has forked keeps the counters of before, so that a new configuration forgets nothing. */
     if (rows)
         return 0;
@@ -563,7 +563,7 @@ static struct place *place_of(struct row *row, uint64_t key, uint64_t rate, uint
 }
 
 /* Another request. -1: too many. Otherwise so many milliseconds until it is its turn. */
-int64_t bloodgate_count(uint64_t key, uint64_t rate, uint32_t burst, uint32_t waiting, uint64_t now) {
+int64_t gate_count(uint64_t key, uint64_t rate, uint32_t burst, uint32_t waiting, uint64_t now) {
     if (!rows || !rate)
         return 0;
     struct row *row = take(key);
@@ -581,7 +581,7 @@ int64_t bloodgate_count(uint64_t key, uint64_t rate, uint32_t burst, uint32_t wa
 }
 
 /* One that counts only if it ends badly. 1: it may go on, and holds a place if it wants one. 0: others hold all places. -1: too many. */
-int32_t bloodgate_attempt(uint64_t key, uint64_t rate, uint32_t most, int32_t holds, uint64_t now) {
+int32_t gate_attempt(uint64_t key, uint64_t rate, uint32_t most, int32_t holds, uint64_t now) {
     if (!rows)
         return 1;
     struct row *row = take(key);
@@ -596,7 +596,7 @@ int32_t bloodgate_attempt(uint64_t key, uint64_t rate, uint32_t most, int32_t ho
 }
 
 /* How it has ended. */
-int32_t bloodgate_judge(uint64_t key, uint64_t rate, int32_t is_bad, int32_t held, uint64_t came) {
+int32_t gate_judge(uint64_t key, uint64_t rate, int32_t is_bad, int32_t held, uint64_t came) {
     if (!rows)
         return 0;
     struct row *row = take(key);
@@ -617,7 +617,7 @@ int32_t bloodgate_judge(uint64_t key, uint64_t rate, int32_t is_bad, int32_t hel
 }
 
 /* One more of something that is open, if there are fewer than `most`. 1 if so. */
-int32_t bloodgate_open_one(uint64_t key, uint32_t most) {
+int32_t gate_open_one(uint64_t key, uint32_t most) {
     if (!rows)
         return 1;
     struct row *row = take(key);
@@ -628,7 +628,7 @@ int32_t bloodgate_open_one(uint64_t key, uint32_t most) {
     return result;
 }
 
-int32_t bloodgate_close_one(uint64_t key) {
+int32_t gate_close_one(uint64_t key) {
     if (!rows)
         return 0;
     struct row *row = take(key);
@@ -762,7 +762,7 @@ static void front_of(struct front *front, int32_t line, const struct waiting *en
 }
 
 /* So many workers can be woken by all that are forked from now on. */
-int32_t bloodgate_bells(uint32_t count) {
+int32_t gate_bells(uint32_t count) {
     for (; bell_count < count && bell_count < SEATS; bell_count++) {
         int bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (bell < 0)
@@ -773,10 +773,10 @@ int32_t bloodgate_bells(uint32_t count) {
 }
 
 /* The bell of this worker, or -1. */
-int32_t bloodgate_bell(void) { return (uint32_t)own_seat < bell_count ? bells[own_seat] : -1; }
+int32_t gate_bell(void) { return (uint32_t)own_seat < bell_count ? bells[own_seat] : -1; }
 
 /* Goes to the end of a line. The ticket for the place, or 0 if `most` wait already. */
-uint64_t bloodgate_line_up(int32_t line, int32_t own, uint64_t most) {
+uint64_t gate_line_up(int32_t line, int32_t own, uint64_t most) {
     struct slot *s = slot_at(line);
     if (!s)
         return 0;
@@ -804,7 +804,7 @@ uint64_t bloodgate_line_up(int32_t line, int32_t own, uint64_t most) {
 
 /* What those wait for who are in front of this place, or in the whole line without a ticket: a bit for each of these applications, and the
  * highest one if somebody takes any. From now on the place waits for `own`. */
-uint64_t bloodgate_ahead(int32_t line, uint64_t ticket, int32_t own, const int32_t *members, uint64_t count) {
+uint64_t gate_ahead(int32_t line, uint64_t ticket, int32_t own, const int32_t *members, uint64_t count) {
     struct slot *s = slot_at(line);
     if (!s || !__atomic_load_n(&s->facts[LENGTH], __ATOMIC_SEQ_CST))
         return 0;
@@ -840,7 +840,7 @@ static void remove_place(struct waiting *w) {
 }
 
 /* Gives a place back. */
-int32_t bloodgate_step_out(uint64_t ticket) {
+int32_t gate_step_out(uint64_t ticket) {
     if (!lines)
         return 0;
     struct front front;
@@ -869,7 +869,7 @@ int32_t bloodgate_step_out(uint64_t ticket) {
 }
 
 /* Has the first one look who can use room at this application. */
-int32_t bloodgate_next_please(int32_t line, int32_t member) {
+int32_t gate_next_please(int32_t line, int32_t member) {
     struct slot *s = slot_at(line);
     if (!s || !__atomic_load_n(&s->facts[LENGTH], __ATOMIC_SEQ_CST))
         return 0;
@@ -884,7 +884,7 @@ int32_t bloodgate_next_please(int32_t line, int32_t member) {
 }
 
 /* Another configuration begins. Processes that are forked later share all that is noted. */
-int32_t bloodgate_slots(void) {
+int32_t gate_slots(void) {
     if (!slots) {
         void *all = shared(SLOTS * sizeof(struct slot), &files[1]);
         if (!all)
@@ -906,7 +906,7 @@ int32_t bloodgate_slots(void) {
 
 /* The slot with this key, or a new one. One that the last two configurations did not have, and where nothing is left, is used again.
  * -1 if there is none. */
-int32_t bloodgate_slot(uint64_t key) {
+int32_t gate_slot(uint64_t key) {
     if (!slots)
         return -1;
     int32_t found = -1;
@@ -935,37 +935,37 @@ int32_t bloodgate_slot(uint64_t key) {
     return found;
 }
 
-uint64_t bloodgate_fact(int32_t slot, uint32_t which) {
+uint64_t gate_fact(int32_t slot, uint32_t which) {
     struct slot *s = slot_at(slot);
     return s && which < FACTS ? __atomic_load_n(&s->facts[which], __ATOMIC_SEQ_CST) : 0;
 }
 
 /* Gives back what it was before. */
-uint64_t bloodgate_set_fact(int32_t slot, uint32_t which, uint64_t to) {
+uint64_t gate_set_fact(int32_t slot, uint32_t which, uint64_t to) {
     struct slot *s = slot_at(slot);
     return s && which < FACTS ? __atomic_exchange_n(&s->facts[which], to, __ATOMIC_SEQ_CST) : 0;
 }
 
 /* Gives back what it is now. */
-uint64_t bloodgate_add_fact(int32_t slot, uint32_t which, uint64_t more) {
+uint64_t gate_add_fact(int32_t slot, uint32_t which, uint64_t more) {
     struct slot *s = slot_at(slot);
     return s && which < FACTS ? __atomic_add_fetch(&s->facts[which], more, __ATOMIC_SEQ_CST) : 0;
 }
 
 /* 1 if it was `from` and is `to` now. */
-int32_t bloodgate_change_fact(int32_t slot, uint32_t which, uint64_t from, uint64_t to) {
+int32_t gate_change_fact(int32_t slot, uint32_t which, uint64_t from, uint64_t to) {
     struct slot *s = slot_at(slot);
     return s && which < FACTS && __atomic_compare_exchange_n(&s->facts[which], &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
 /* The place in the list of workers that this one has. */
-int32_t bloodgate_sit(int32_t seat) {
+int32_t gate_sit(int32_t seat) {
     own_seat = seat >= 0 && seat < SEATS ? seat : SEATS - 1;
     return own_seat;
 }
 
 /* One more that is busy, if there are fewer than `most` or `most` is 0. 1 if so. */
-int32_t bloodgate_begin(int32_t slot, uint32_t most) {
+int32_t gate_begin(int32_t slot, uint32_t most) {
     struct slot *s = slot_at(slot);
     if (!s)
         return 1;
@@ -978,7 +978,7 @@ int32_t bloodgate_begin(int32_t slot, uint32_t most) {
     return 1;
 }
 
-int32_t bloodgate_finish(int32_t slot) {
+int32_t gate_finish(int32_t slot) {
     struct slot *s = slot_at(slot);
     if (!s)
         return 0;
@@ -987,13 +987,13 @@ int32_t bloodgate_finish(int32_t slot) {
     return 0;
 }
 
-uint32_t bloodgate_busy_at(int32_t slot, int32_t seat) {
+uint32_t gate_busy_at(int32_t slot, int32_t seat) {
     struct slot *s = slot_at(slot);
     return s && seat >= 0 && seat < SEATS ? __atomic_load_n(&s->seats[seat], __ATOMIC_RELAXED) : 0;
 }
 
 /* Whoever had this seat is gone, and with it all that it was busy with. Says how much that was. */
-int32_t bloodgate_vacate(int32_t seat) {
+int32_t gate_vacate(int32_t seat) {
     int32_t left = 0;
     if (!slots || seat < 0 || seat >= SEATS)
         return 0;
@@ -1012,7 +1012,7 @@ int32_t bloodgate_vacate(int32_t seat) {
 }
 
 /* Notes a text there, as much of it as there is room for. */
-int32_t bloodgate_note(int32_t slot, const uint8_t *text, uint64_t length) {
+int32_t gate_note(int32_t slot, const uint8_t *text, uint64_t length) {
     struct slot *s = slot_at(slot);
     if (!s)
         return 0;
@@ -1025,7 +1025,7 @@ int32_t bloodgate_note(int32_t slot, const uint8_t *text, uint64_t length) {
     return 0;
 }
 
-int64_t bloodgate_noted(int32_t slot, uint8_t *into, uint64_t room) {
+int64_t gate_noted(int32_t slot, uint8_t *into, uint64_t room) {
     struct slot *s = slot_at(slot);
     if (!s)
         return 0;
@@ -1042,7 +1042,7 @@ int64_t bloodgate_noted(int32_t slot, uint8_t *into, uint64_t room) {
 #define NAMED 32
 static uint64_t (*ledger)[CELLS];
 
-int32_t bloodgate_ledger(void) {
+int32_t gate_ledger(void) {
     if (ledger)
         return 0;
     void *all = shared(SEATS * sizeof *ledger, &files[3]);
@@ -1054,7 +1054,7 @@ int32_t bloodgate_ledger(void) {
 
 /* The first of so many cells that belong to a key, in the part of this process. 0 if there is no room. Before them are the key and how many
  * they are. */
-uint32_t bloodgate_cells(uint64_t key, uint32_t count) {
+uint32_t gate_cells(uint64_t key, uint32_t count) {
     if (!ledger)
         return 0;
     uint64_t *own = ledger[own_seat], used = own[1] < NAMED ? NAMED : own[1];
@@ -1070,27 +1070,27 @@ uint32_t bloodgate_cells(uint64_t key, uint32_t count) {
     return (uint32_t)used + 2;
 }
 
-int32_t bloodgate_add(uint32_t cell, int64_t more) {
+int32_t gate_add(uint32_t cell, int64_t more) {
     if (ledger && cell && cell < CELLS)
         __atomic_store_n(&ledger[own_seat][cell], ledger[own_seat][cell] + (uint64_t)more, __ATOMIC_RELAXED);
     return 0;
 }
 
-uint64_t bloodgate_cell(int32_t seat, uint32_t cell) {
+uint64_t gate_cell(int32_t seat, uint32_t cell) {
     return ledger && seat >= 0 && seat < SEATS && cell < CELLS ? __atomic_load_n(&ledger[seat][cell], __ATOMIC_ACQUIRE) : 0;
 }
 
 /* Only for a part whose worker is gone, and for the own one. */
-int32_t bloodgate_set_cell(int32_t seat, uint32_t cell, uint64_t to) {
+int32_t gate_set_cell(int32_t seat, uint32_t cell, uint64_t to) {
     if (ledger && seat >= 0 && seat < SEATS && cell > 1 && cell < CELLS)
         __atomic_store_n(&ledger[seat][cell], to, __ATOMIC_RELAXED);
     return 0;
 }
 
-int32_t bloodgate_seat(void) { return own_seat; }
+int32_t gate_seat(void) { return own_seat; }
 
 /* Billionths of a second since some time in the past. */
-uint64_t bloodgate_clock(void) {
+uint64_t gate_clock(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
@@ -1099,13 +1099,13 @@ uint64_t bloodgate_clock(void) {
 /* The next program */
 
 /* The file of a part of the shared memory, or -1 if nothing needed it yet. */
-int32_t bloodgate_part(uint32_t which) { return which < PARTS ? files[which] : -1; }
+int32_t gate_part(uint32_t which) { return which < PARTS ? files[which] : -1; }
 
 /* The bell of the worker with this seat, or -1. */
-int32_t bloodgate_bell_of(uint32_t seat) { return seat < bell_count ? bells[seat] : -1; }
+int32_t gate_bell_of(uint32_t seat) { return seat < bell_count ? bells[seat] : -1; }
 
 /* Another program can go on with the shared memory only if this number is the same there. */
-uint64_t bloodgate_layout(void) {
+uint64_t gate_layout(void) {
     const uint64_t sizes[] = {sizeof(struct row), sizeof(struct slot), SLOTS, FACTS, sizeof(struct lines), SEATS, CELLS, NAMED};
     uint64_t all = 14695981039346656037u;
     for (uint32_t n = 0; n < sizeof sizes / sizeof *sizes; n++)
@@ -1114,7 +1114,7 @@ uint64_t bloodgate_layout(void) {
 }
 
 /* Goes on with a part that the program before has left. */
-int32_t bloodgate_adopt_part(uint32_t which, int32_t file) {
+int32_t gate_adopt_part(uint32_t which, int32_t file) {
     struct stat found;
     if (which >= PARTS || files[which] >= 0 || fstat(file, &found) < 0 || !found.st_size) {
         errno = EINVAL;
@@ -1137,7 +1137,7 @@ int32_t bloodgate_adopt_part(uint32_t which, int32_t file) {
     return 0;
 }
 
-int32_t bloodgate_adopt_bell(int32_t bell) {
+int32_t gate_adopt_bell(int32_t bell) {
     if (bell_count == SEATS) {
         errno = EINVAL;
         return -1;
@@ -1147,7 +1147,7 @@ int32_t bloodgate_adopt_bell(int32_t bell) {
 }
 
 /* Whether the next program gets this descriptor. */
-int32_t bloodgate_inherit(int32_t what, int32_t is_wanted) { return fcntl(what, F_SETFD, is_wanted ? 0 : FD_CLOEXEC); }
+int32_t gate_inherit(int32_t what, int32_t is_wanted) { return fcntl(what, F_SETFD, is_wanted ? 0 : FD_CLOEXEC); }
 
 /* The words that this program was started with, one after the other. They are read before the process gets another name. */
 static char first_words[65536];
@@ -1166,7 +1166,7 @@ static ssize_t words_of_start(void) {
 
 /* Lists of processes show this name from now on. The system reads it where the words of the start lie, and goes on into the environment behind
  * them if there is no zero at their end. So a name that is longer takes that place too, and the environment moves away first. */
-void bloodgate_call_it(const uint8_t *name, uint64_t length) {
+void gate_call_it(const uint8_t *name, uint64_t length) {
     static char *start, *end, *last;
     static int has_moved;
     if (words_of_start() <= 0)
@@ -1210,8 +1210,8 @@ void bloodgate_call_it(const uint8_t *name, uint64_t length) {
 }
 
 /* This process goes on with the program at a path, with the words that it was started with. `value` is what the program finds in its
- * environment under BLOODGATE_BEFORE. Comes back only if that is not possible. */
-int32_t bloodgate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *value, uint64_t value_length) {
+ * environment under GATE_BEFORE. Comes back only if that is not possible. */
+int32_t gate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *value, uint64_t value_length) {
     static char program[4096], before[64];
     char *all[64];
     uint32_t count = 0;
@@ -1231,10 +1231,10 @@ int32_t bloodgate_go_on_as(const uint8_t *path, uint64_t length, const uint8_t *
     if (!count)
         all[count++] = program;
     all[count] = 0;
-    if (setenv("BLOODGATE_BEFORE", before, 1) < 0)
+    if (setenv("GATE_BEFORE", before, 1) < 0)
         return -1;
     return execv(program, all);
 }
 
 /* Whether this child has ended. */
-int32_t bloodgate_ended_one(int32_t process, int32_t *status) { return waitpid(process, status, WNOHANG); }
+int32_t gate_ended_one(int32_t process, int32_t *status) { return waitpid(process, status, WNOHANG); }

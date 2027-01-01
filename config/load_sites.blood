@@ -266,7 +266,7 @@ priv fn Loader.certificate(mut loader: Loader, line: Line, mut draft: Draft) {
     if words.len() > 1 && words[words.len() - 1].text == "renew" && !words[words.len() - 1].quoted {
         let own = line.words.clone()
         own.truncate(own.len() - 1)
-        let text = "${loader.options.product} does not renew the certificates of others. It orders its own for sites without this line, if \"certificates letsencrypt\" stands above them"
+        let text = "${loader.options.called()} does not renew the certificates of others. It orders its own for sites without this line, if \"certificates letsencrypt\" stands above them"
         loader.wrong(words[words.len() - 1].at, text, .Whole(as_written(own, false)))
         return
     }
@@ -390,7 +390,7 @@ priv fn Loader.miss_certificate(mut loader: Loader, line: Line, hosts: Vec<Host>
     for port in ports {
         if port.tls && hosts[port.host].name.starts_with("*.") && star.is_none() { star = .Some(hosts[port.host].name.clone()) }
     }
-    let program = loader.options.product.clone()
+    let program = loader.options.called()
     let is_any_public = hosts.any({ host => is_public(host.name) })
     let has_issuer = loader.config.issuer.is_some()
     let odd: Option<str> = .None

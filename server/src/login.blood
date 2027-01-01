@@ -1,7 +1,7 @@
 // Translated from jetgate (Apache-2.0).
 /// Checks the names and passwords of visitors. That takes as long as hundreds of requests with a good hash, so processes of their own do
 /// it, and once for all files of a page.
-namespace bloodgate
+namespace gate
 
 /// Tokens of `epoll` for those processes.
 const CHECKS: u64 = 0xffff_ffff_ff00
@@ -75,7 +75,7 @@ priv fn unread(path: str, code: i32) -> str {
     let cure = if code == std.os.ENOENT {
         "Make it with: htpasswd -B -c $path NAME"
     } else if code == std.os.EACCES {
-        "Let the user that runs ${config.Options {}.product} read it"
+        "Let the user that runs Gate read it"
     } else {
         "Write the path of a file with a line NAME:HASH for everybody"
     }

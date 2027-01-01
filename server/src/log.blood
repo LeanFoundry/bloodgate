@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Writes down who has asked for what.
-namespace bloodgate
+namespace gate
 
 /// Lines are written together once there is so much of them, and at least every second.
 priv const LINES_TOGETHER: u64 = 32_768
@@ -24,7 +24,7 @@ fn Log.new(setup: config.Config, number: u64, descriptor: i32) -> Log {
 
 /// What to say about a log that cannot be written.
 fn trouble(path: str, code: i32) -> str {
-    let cure = "Let the user that runs bloodgate write there, or write another path"
+    let cure = "Let the user that runs Gate write there, or write another path"
     if code == std.os.ENOENT && path.contains("/") {
         cure = "Make its folder first: mkdir -p ${folder_of(path)}"
     }

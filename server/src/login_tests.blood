@@ -1,5 +1,5 @@
 /// Who comes in with a name and a password, on a server with one worker.
-namespace bloodgate
+namespace gate
 
 /// The numbers of the answers for these, each `name:password` in base64.
 priv fn comes_in(door: str, path: str, who: [str]) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {

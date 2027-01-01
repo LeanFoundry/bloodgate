@@ -1,5 +1,5 @@
 /// The whole server, as visitors and its operator meet it.
-namespace bloodgate
+namespace gate
 
 test "users and groups are found by name or number" {
     let users = "root:x:0:0::/root:/bin/sh\nweb:x:33:34::/:/bin/false\nnobody:x:65534:65533::/:\n"
@@ -176,7 +176,7 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         std.sys.write_text("$place/a.conf", "nonsense")?
         let refused = order("reload", .Some("a.conf"), place)
         expect(refused.code == 1 && refused.err.contains("a.conf") && refused.err.ends_with("The server goes on as before.\n"), "a refused reload")?
-        expect(order("status", me, "/").out.contains("\nThe configuration was changed since then, but not taken over. See why with: bloodgate check $place/a.conf\n"), "what was refused")?
+        expect(order("status", me, "/").out.contains("\nThe configuration was changed since then, but not taken over. See why with: gate check $place/a.conf\n"), "what was refused")?
         expect(order("dance", me, "/").err.contains("does not know \"dance\""), "an unknown word")?
         expect(order("reload", .Some("$place/b.conf"), "/").err.starts_with("No server with "), "a server that does not run")?
         std.sys.write_text("$place/a.conf", write(door, "two"))?
@@ -201,7 +201,7 @@ test "a server answers, takes over a new configuration, replaces a worker that f
         wait_a_moment()
         let how = order("status", me, "/").out
         std.sys.Net.close_quiet(move held)
-        for part in ["bloodgate $VERSION runs as process $keeper, for ", "\n  Configuration  $place/a.conf, read ", "\n  Sites          1\n", "\n  Listening on   unix:$door\n", "\n  Workers        1", ", with epoll\n", "\n  Connections    1\n"] {
+        for part in ["Gate $VERSION runs as process $keeper, for ", "\n  Configuration  $place/a.conf, read ", "\n  Sites          1\n", "\n  Listening on   unix:$door\n", "\n  Workers        1", ", with epoll\n", "\n  Connections    1\n"] {
             expect(how.contains(part), "$part in $how")?
         }
         expect(!how.contains("not taken over"), "nothing is refused any more")?

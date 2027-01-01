@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// What somebody gets who opens a folder without an index: a page that shows what is in it, or JSON for a program.
-namespace bloodgate
+namespace gate
 
 priv const LIST_PAGE: str = r#"<!doctype html>
 <html lang="en">
@@ -66,7 +66,7 @@ fn list(setup: Setup, mut desk: Desk, mut visit: Visit, path: [u8], place: [u8])
             if code == std.os.ENOENT || code == std.os.ENOTDIR { fail Refused { status: 404 } }
             let line = std.bytes.Bytes.new()
             line.push_bytes(place)
-            line.push_str(" cannot be listed (${std.os.Errno.message(std.os.Errno { code })}). The user of bloodgate needs the right to read this folder")
+            line.push_str(" cannot be listed (${std.os.Errno.message(std.os.Errno { code })}). The user of Gate needs the right to read this folder")
             desk.said.say(setup, visit, line.into_str_lossy())
             fail Refused { status: if code == std.os.EACCES { 403 } else { 500 } }
         }

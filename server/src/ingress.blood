@@ -1,5 +1,5 @@
 /// Follows a Kubernetes cluster, writes the configuration that its Ingresses and Gateways ask for, and has the server take it over.
-namespace bloodgate
+namespace gate
 
 /// Where Kubernetes puts what a pod may know about its cluster.
 priv const OF_THE_POD: str = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -22,7 +22,7 @@ priv const FOR_ITS_LISTS: u64 = 10_000
 priv const NAME: str = "routes.conf"
 
 struct Followed {
-    options: controller.Options = controller.Options { folder: "/run/bloodgate" }
+    options: controller.Options = controller.Options { folder: "/run/gate" }
     /// The only namespace that is followed, or empty.
     space: str = ""
     /// The configuration of the server that is meant, or empty if there is only one.
@@ -94,12 +94,12 @@ priv struct Follower {
     room: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-/// What `bloodgate ingress` or `bloodgate certificates` means, or why it cannot be meant.
+/// What `gate ingress` or `gate certificates` means, or why it cannot be meant.
 fn followed_by(command: str, args: [str]) -> Followed fails { Unfit } {
     let to = Followed {}
     let is_clerk = command == "certificates"
     if is_clerk {
-        to.options.store = "blood-certs"
+        to.options.store = "gate-certs"
         to.issuer = .Some(issuer_of("letsencrypt")?)
     }
     let at: u64 = 0
@@ -121,15 +121,15 @@ fn followed_by(command: str, args: [str]) -> Followed fails { Unfit } {
         let is_known = false
         let all = if is_clerk { ["--class", "--api", "--certificates", "--issuer"].to_vec() } else { ["--class", "--namespace", "--folder", "--server", "--api", "--certificate", "--certificates", "--address", "--publish-service", "--http-port", "--https-port"].to_vec() }
         for one in all { if one == option { is_known = true } }
-        if !is_known { fail Unfit { why: "\"bloodgate $command\" has no use for \"$option\". See: bloodgate help $command" } }
-        if at == args.len() || args[at] == "" || args[at].starts_with("-") { fail Unfit { why: "$option needs a value. See: bloodgate help $command" } }
+        if !is_known { fail Unfit { why: "\"gate $command\" has no use for \"$option\". See: gate help $command" } }
+        if at == args.len() || args[at] == "" || args[at].starts_with("-") { fail Unfit { why: "$option needs a value. See: gate help $command" } }
         let value = args[at].clone()
         at += 1
         match option {
             "--class" => { to.options.class = value }
             "--certificates" => {
                 // It becomes a part of paths.
-                for c in std.bytes.of_str(value) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { fail Unfit { why: "--certificates needs the name of a namespace, such as blood-certs" } } }
+                for c in std.bytes.of_str(value) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { fail Unfit { why: "--certificates needs the name of a namespace, such as gate-certs" } } }
                 to.options.store = value
             }
             "--issuer" => { to.issuer = .Some(issuer_of(value)?) }
@@ -170,7 +170,7 @@ fn follow(command: str, args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.
         announce(why)
         return 2
     } }
-    sys.Linux.call_it(std.bytes.of_str("bloodgate: $command"))
+    sys.Linux.call_it(std.bytes.of_str("gate: $command"))
     let is_json = wanted.is_json
     let f = begin_following(wanted) catch { Unfit { why } => {
         report(is_json, .Error, why)
@@ -364,7 +364,7 @@ priv fn Follower.begin(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Fs,
     }
     f.callers[n].talk = controller.Talk.new()
     f.callers[n].out = std.bytes.Bytes.new()
-    f.callers[n].out.push_str("${request}host: ${f.host}\r\nuser-agent: bloodgate/$VERSION\r\naccept: application/json\r\nconnection: close\r\n\r\n$body")
+    f.callers[n].out.push_str("${request}host: ${f.host}\r\nuser-agent: gate/$VERSION\r\naccept: application/json\r\nconnection: close\r\n\r\n$body")
     match (try std.sys.Net.connect_start(f.address)) {
         .Ok(.Connected { fd }) => { f.callers[n].fd = std.os.into_raw(move fd) }
         .Ok(.InProgress { fd }) => { f.callers[n].fd = std.os.into_raw(move fd) }
@@ -646,7 +646,7 @@ priv fn Follower.send_clerk(mut f: Follower, signals: i32) needs { std.sys.Net, 
         return
     }
     let _ = sys.Linux.deaf() ?? 0
-    sys.Linux.call_it(b"bloodgate: orders")
+    sys.Linux.call_it(b"gate: orders")
     for caller in f.callers { if caller.fd >= 0 { hang_up(caller.fd) } }
     let _ = sys.Linux.close(signals)
     let orders: Vec<Order> = []

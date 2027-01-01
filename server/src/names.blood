@@ -1,5 +1,5 @@
 /// Finds out where applications are that have a name. The system's answer may take long, so another process waits for it.
-namespace bloodgate
+namespace gate
 
 /// Token of `epoll` for that process.
 const LOOKUP: u64 = 0xffff_ffff_fffe

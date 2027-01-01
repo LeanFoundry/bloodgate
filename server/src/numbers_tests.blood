@@ -1,5 +1,5 @@
 /// What the server tells about itself.
-namespace bloodgate
+namespace gate
 
 /// The number behind a series, or nothing if the page does not have it.
 fn told_as(page: str, series: str) -> str {
@@ -26,7 +26,7 @@ priv fn wrong_in(page: str) -> str {
         let words = line.split(" ")
         if line.starts_with("# HELP ") {
             name = words[2].clone()
-            if names.contains(name) || !line.ends_with(".") && !line.contains(": bloodgate ") { return line.clone() }
+            if names.contains(name) || !line.ends_with(".") && !line.contains(": gate ") { return line.clone() }
             names.push(name.clone())
         } else if line.starts_with("# TYPE ") {
             kind = words[3].clone()
@@ -68,28 +68,28 @@ test "the numbers of the server are true, also after a reload and the end of a w
         expect(talk(door, "GET / HTTP/1.0\r\nHost: b.test\r\n\r\n").ends_with("there"), "the other site")?
         let site = "site=\"http://a.test\""
         let nobody = "application=\"unix:$place/nobody\",member=\"unix:$place/nobody\""
-        let first = counts_to(door, "bloodgate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}", "2")
+        let first = counts_to(door, "gate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}", "2")
         expect(first.contains("\r\ncontent-type: text/plain; version=0.0.4; charset=utf-8\r\n") && first.contains("\r\ncache-control: no-store\r\n"), "the head: $first")?
         let parts = first.split("\r\n\r\n")
         expect(wrong_in(parts[1]) == "", "the form: ${wrong_in(parts[1])}")?
         for (series, wanted) in [
-            ("bloodgate_info{version=\"$VERSION\"}", "1"),
-            ("bloodgate_workers", "2"),
-            ("bloodgate_configuration_accepted", "1"),
-            ("bloodgate_faults_total", "0"),
-            ("bloodgate_connections", "1"),
-            ("bloodgate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"404\"}", "1"),
-            ("bloodgate_requests_total{site=\"http://b.test\",protocol=\"HTTP/1.0\",code=\"200\"}", "1"),
+            ("gate_info{version=\"$VERSION\"}", "1"),
+            ("gate_workers", "2"),
+            ("gate_configuration_accepted", "1"),
+            ("gate_faults_total", "0"),
+            ("gate_connections", "1"),
+            ("gate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"404\"}", "1"),
+            ("gate_requests_total{site=\"http://b.test\",protocol=\"HTTP/1.0\",code=\"200\"}", "1"),
             // This is the one that asks.
-            ("bloodgate_requests_in_progress{$site}", "1"),
-            ("bloodgate_requests_in_progress{site=\"http://b.test\"}", "0"),
-            ("bloodgate_request_duration_seconds_count{site=\"http://b.test\"}", "1"),
-            ("bloodgate_request_duration_seconds_bucket{site=\"http://b.test\",le=\"+Inf\"}", "1"),
-            ("bloodgate_received_bytes_total{site=\"http://b.test\"}", "32"),
-            ("bloodgate_application_failures_total{$nobody,reason=\"unreachable\"}", "2"),
-            ("bloodgate_application_failures_total{$nobody,reason=\"closed\"}", "0"),
-            ("bloodgate_application_busy{$nobody}", "0"),
-            ("bloodgate_application_paused{$nobody}", "0"),
+            ("gate_requests_in_progress{$site}", "1"),
+            ("gate_requests_in_progress{site=\"http://b.test\"}", "0"),
+            ("gate_request_duration_seconds_count{site=\"http://b.test\"}", "1"),
+            ("gate_request_duration_seconds_bucket{site=\"http://b.test\",le=\"+Inf\"}", "1"),
+            ("gate_received_bytes_total{site=\"http://b.test\"}", "32"),
+            ("gate_application_failures_total{$nobody,reason=\"unreachable\"}", "2"),
+            ("gate_application_failures_total{$nobody,reason=\"closed\"}", "0"),
+            ("gate_application_busy{$nobody}", "0"),
+            ("gate_application_paused{$nobody}", "0"),
         ] {
             expect(told_as(first, series) == wanted, "$series is ${told_as(first, series)}, not $wanted: $first")?
         }
@@ -98,37 +98,37 @@ test "the numbers of the server are true, also after a reload and the end of a w
 
         expect(talk(door, ask("/shop/x")).starts_with("HTTP/1.1 200 "), "an application")?
         let shop = "application=\"shop\",member=\"unix:$place/app\""
-        let second = counts_to(door, "bloodgate_application_requests_total{$shop,code=\"200\"}", "1")
-        expect(told_as(second, "bloodgate_application_answer_seconds_count{$shop}") == "1" && told_as(second, "bloodgate_application_up{$shop}") == "1", "the application: $second")?
+        let second = counts_to(door, "gate_application_requests_total{$shop,code=\"200\"}", "1")
+        expect(told_as(second, "gate_application_answer_seconds_count{$shop}") == "1" && told_as(second, "gate_application_up{$shop}") == "1", "the application: $second")?
 
         // A new configuration goes on with the old numbers, and tells about sites that it adds.
         std.sys.write_text("$place/a.conf", write(place, " /new respond 200 new\n"))?
         let me: Option<str> = .Some("$keeper")
         expect(order("reload", me, "/").code == 0, "a reload")?
-        let third = counts_to(door, "bloodgate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}", "2")
-        expect(told_as(third, "bloodgate_application_failures_total{$nobody,reason=\"unreachable\"}") == "2", "after a reload: $third")?
+        let third = counts_to(door, "gate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}", "2")
+        expect(told_as(third, "gate_application_failures_total{$nobody,reason=\"unreachable\"}") == "2", "after a reload: $third")?
         std.sys.write_text("$place/a.conf", "nonsense")?
         expect(order("reload", me, "/").code == 1, "a refused reload")?
-        let _ = counts_to(door, "bloodgate_configuration_accepted", "0")
+        let _ = counts_to(door, "gate_configuration_accepted", "0")
 
         // Whoever was with a worker that falls is gone.
         let held = std.sys.Unix.connect(door)?
         defer { std.sys.Net.close_quiet(move held) }
         std.sys.Net.send(held, std.bytes.of_str("GET / HTTP/1.1\r\n")) ?? ()
-        let two = counts_to(door, "bloodgate_connections", "2")
+        let two = counts_to(door, "gate_connections", "2")
         expect(two.starts_with("HTTP/"), "two connections")?
         // Each worker has its own count, and together they have all.
         let each: Vec<u64> = []
-        for n in 1u64..3 { each.push(number_in(told_as(two, "bloodgate_worker_connections{worker=\"$n\"}")) ?? 100) }
-        expect(each[0] + each[1] == 2 && told_as(two, "bloodgate_worker_connections{worker=\"3\"}") == "nothing", "of each worker: $two")?
-        expect(told_as(two, "bloodgate_worker_application_busy{$shop,worker=\"1\"}") == "0" && told_as(two, "bloodgate_worker_application_busy{$shop,worker=\"2\"}") == "0", "nothing under way: $two")?
+        for n in 1u64..3 { each.push(number_in(told_as(two, "gate_worker_connections{worker=\"$n\"}")) ?? 100) }
+        expect(each[0] + each[1] == 2 && told_as(two, "gate_worker_connections{worker=\"3\"}") == "nothing", "of each worker: $two")?
+        expect(told_as(two, "gate_worker_application_busy{$shop,worker=\"1\"}") == "0" && told_as(two, "gate_worker_application_busy{$shop,worker=\"2\"}") == "0", "nothing under way: $two")?
         let how = order("status", me, "/").out
         expect(how.contains("\n  Connections    1\n                 worker 1: 0, worker 2: 1\n") || how.contains("\n  Connections    1\n                 worker 1: 1, worker 2: 0\n"), "status: $how")?
         let children = std.sys.Fs.read_text("/proc/$keeper/task/$keeper/children")?
         for child in std.text.trim(children).split(" ") { let _ = sys.Linux.kill(std.num.parse_i32(child)?, sys.KILL)? }
-        let last = counts_to(door, "bloodgate_faults_total", "2")
-        expect(told_as(last, "bloodgate_connections") == "1" && told_as(last, "bloodgate_requests_in_progress{$site}") == "1", "after a fall: $last")?
-        expect(told_as(last, "bloodgate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}") == "2", "what was counted stays: $last")?
+        let last = counts_to(door, "gate_faults_total", "2")
+        expect(told_as(last, "gate_connections") == "1" && told_as(last, "gate_requests_in_progress{$site}") == "1", "after a fall: $last")?
+        expect(told_as(last, "gate_requests_total{$site,protocol=\"HTTP/1.1\",code=\"502\"}") == "2", "what was counted stays: $last")?
 
         let short = talk(door, ask("/short"))
         expect(short.contains("\r\ncontent-type: text/plain\r\n") && short.contains("\r\n\r\nActive connections: 1 \nserver accepts handled requests\n ") && short.ends_with(" \nReading: 0 Writing: 1 Waiting: 0 \n"), "in short: $short")?
@@ -140,7 +140,7 @@ test "the numbers of the server are true, also after a reload and the end of a w
 
 test "a check says where everybody can read the numbers" {
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
-        std.sys.Fs.make_dir_all("/etc/bloodgate")?
+        std.sys.Fs.make_dir_all("/etc/gate")?
         for (door, lines, wanted) in [
             ("8080", "/m {\nallow all\nmetrics\n}", true),
             ("8080", "/m metrics", false),
@@ -149,10 +149,10 @@ test "a check says where everybody can read the numbers" {
             ("127.0.0.1:8080", "/m {\nallow all\nmetrics\n}", false),
             ("unix:/run/door", "/m {\nallow all\nmetrics\n}", false),
         ] {
-            std.sys.write_text("/etc/bloodgate/a.conf", "http://a.test {\nlisten $door\nrespond 200\n$lines\n}\n")?
-            let found = answer(["check", "/etc/bloodgate/a.conf"], "/")
+            std.sys.write_text("/etc/gate/a.conf", "http://a.test {\nlisten $door\nrespond 200\n$lines\n}\n")?
+            let found = answer(["check", "/etc/gate/a.conf"], "/")
             assert found.code == 0
-            assert found.out.contains("/etc/bloodgate/a.conf:4: everybody can read the numbers of the server here, ") == wanted
+            assert found.out.contains("/etc/gate/a.conf:4: everybody can read the numbers of the server here, ") == wanted
         }
     }
 }

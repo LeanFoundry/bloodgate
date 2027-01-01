@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// How the server is, for whoever asks with a command.
-namespace bloodgate
+namespace gate
 
 /// Cells that each worker has in [[sys.Linux.cell]]. The keeper clears those that say how it is now when a worker is gone.
 const OPEN: u32 = 2
@@ -15,7 +15,7 @@ fn Keeper.visitors_now(k: Keeper) -> u64 needs { sys.Linux } {
 
 fn Keeper.status(k: Keeper) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } {
     let now = steady()
-    let out = "${config.Options {}.product} $VERSION runs as process ${sys.Linux.process()}, for ${how_long((now - k.began) / 1000)} now.\n\n"
+    let out = "Gate $VERSION runs as process ${sys.Linux.process()}, for ${how_long((now - k.began) / 1000)} now.\n\n"
     let doors: Vec<str> = []
     for door in k.doors { doors.push(door.name.clone()) }
     let each: Vec<str> = []
@@ -34,10 +34,10 @@ fn Keeper.status(k: Keeper) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Cloc
         if mate.place.is_none() && mate.round != k.round && sys.Linux.cell(mate.seat, OPEN) > 0 && !before.contains(mate.round) { before.push(mate.round) }
     }
     if !before.is_empty() { out.push("\nSome visitors still get answers that began with ${count(before.len(), "configuration", "configurations")} before this one.\n") }
-    if k.is_refused { out.push("\nThe configuration was changed since then, but not taken over. See why with: bloodgate check ${k.path}\n") }
+    if k.is_refused { out.push("\nThe configuration was changed since then, but not taken over. See why with: gate check ${k.path}\n") }
     if k.setup is .Some(setup) { for line in troubles_of(setup.config) { out.push("\nT${line[1..line.len()]}.\n") } }
-    if k.has_newer() { out.push("\nThe program was changed since then. Have the new one take over with: bloodgate restart\n") }
-    for one in k.paused { out.push("\n${one.address} is paused. Send requests there again with: bloodgate resume ${one.address}\n") }
+    if k.has_newer() { out.push("\nThe program was changed since then. Have the new one take over with: gate restart\n") }
+    for one in k.paused { out.push("\n${one.address} is paused. Send requests there again with: gate resume ${one.address}\n") }
     if k.is_ending {
         let time = if k.due is .Some(due) { ", for ${how_long((due.saturating_sub(now) + 999) / 1000)} at most" } else { "" }
         out.push("\nIt ends as soon as everybody has the whole answer$time.\n")

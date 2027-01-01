@@ -1,5 +1,5 @@
 /// Visitors who come with TLS: how they are let in, and how bytes go to them and come from them.
-namespace bloodgate
+namespace gate
 
 /// Goes on with the greeting of a visitor at a door for TLS.
 fn Worker.greet(mut w: Worker, i: u64, mut s: Scratch) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, sys.Linux, tls.Engine, std.os.Libc } {

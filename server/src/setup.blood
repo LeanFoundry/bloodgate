@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// A configuration with everything that is worth making once and not for each request.
-namespace bloodgate
+namespace gate
 
 const VERSION: str = "0.5.0"
 

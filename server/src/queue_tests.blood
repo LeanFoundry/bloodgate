@@ -1,5 +1,5 @@
 /// Requests wait in a line while an application has as much to do as it may.
-namespace bloodgate
+namespace gate
 
 /// An application that writes down what it is asked for, and answers `/hold` once there is a file that allows it.
 priv fn play_slow(place: str) needs { sys.Linux, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {

@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Lines for the people who run the server.
-namespace bloodgate
+namespace gate
 
 /// The same line comes once in this many thousandths of a second.
 priv const PAUSE: u64 = 60_000

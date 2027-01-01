@@ -5,10 +5,13 @@ namespace config
 /// What differs between the servers that use this language.
 pub struct Options {
     /// The name of the program, for what it says about itself.
-    pub product: str = "bloodgate"
+    pub product: str = "gate"
     /// It gets certificates by itself. Otherwise every site with HTTPS has to name its own.
     pub gets_certificates: bool = false
 }
+
+/// The name as sentences have it. Commands and paths have `product`.
+fn Options.called(options: Options) -> str { if options.product == "gate" { "Gate" } else { options.product.clone() } }
 
 /// What a block has from the one around it.
 struct Around {
@@ -224,7 +227,7 @@ priv fn Loader.opens_connections(mut loader: Loader, line: Line) -> bool {
         let .Some(halves) = split_at_first(word.text, "://") else { continue }
         let scheme = halves.0.ascii_lower_str()
         if scheme != "tcp" && scheme != "tls" { continue }
-        let text = "${loader.options.product} passes on HTTP, and no other connections, so it has no sites with $scheme://"
+        let text = "${loader.options.called()} passes on HTTP, and no other connections, so it has no sites with $scheme://"
         loader.wrong(word.at, text, .Do("Take this site out."))
         return true
     }
@@ -505,7 +508,7 @@ fn Loader.is_left_out(mut loader: Loader, line: Line) -> bool {
         words = "\"login with\""
     }
     let .Some(what) = what else { return false }
-    let text = "${loader.options.product} has no part for $what, so it has no line $words"
+    let text = "${loader.options.called()} has no part for $what, so it has no line $words"
     loader.wrong(line.at(), text, .Do("Take this line out."))
     true
 }
@@ -592,7 +595,7 @@ fn Loader.text(mut loader: Loader, word: Word) -> Text {
 priv fn Loader.unknown_value(mut loader: Loader, at: At, name: str) {
     let program = loader.options.product.clone()
     if left_out_value(name) is .Some(what) {
-        loader.wrong(at, "$program has no part for $what, so it has no value {$name}", .Do("Take this value out."))
+        loader.wrong(at, "${loader.options.called()} has no part for $what, so it has no value {$name}", .Do("Take this value out."))
         return
     }
     // What others call these.

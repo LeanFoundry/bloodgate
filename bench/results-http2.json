@@ -5,7 +5,7 @@
  "rows": [
   {
    "load": "style sheet",
-   "server": "bloodgate",
+   "server": "gate",
    "rate": 120185,
    "spread": 9,
    "memory_mb": 10.8
@@ -19,7 +19,7 @@
   },
   {
    "load": "API",
-   "server": "bloodgate",
+   "server": "gate",
    "rate": 33980,
    "spread": 4,
    "memory_mb": 8.6
@@ -40,7 +40,7 @@
   },
   {
    "load": "gRPC call",
-   "server": "bloodgate",
+   "server": "gate",
    "rate": 75385,
    "spread": 6,
    "memory_mb": 9.9

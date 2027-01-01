@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// What a worker knows about places in the file system. Small files stay in memory, and the system sends the others by itself.
-namespace bloodgate
+namespace gate
 
 /// A place is looked at again after so many thousandths of a second.
 priv const FRESH: u64 = 1000

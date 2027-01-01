@@ -1,6 +1,6 @@
 // Translated from jetgate (Apache-2.0).
 /// Finds out who answers a request.
-namespace bloodgate
+namespace gate
 
 /// So often a request may be sent to another path.
 priv const TURNS: u64 = 10
