@@ -152,4 +152,4 @@ footer a{text-decoration-color:#ffffff80}
 .rivals tbody th{padding:0 0 .35rem;font-weight:600}.rivals .of{padding-top:1.9rem}
 .rivals tbody td,.rivals tbody td.f{display:grid;grid-template-columns:1rem 5rem minmax(0,1fr);gap:.7rem;padding:.3rem .6rem}.rivals td.us{border-radius:.4rem}
 .rivals tbody td::before{position:static;order:-2;margin-top:.2rem}.rivals td.f::before{display:block;visibility:hidden}
-.rivals tbody td::after{order:-1;color:var(--soft)}.rivals td:nth-child(2)::after{content:"bloodgate"}.rivals td:nth-child(3)::after{content:"NGINX"}.rivals td:nth-child(4)::after{content:"Traefik"}.rivals tbody td.us::after{color:var(--ink);font-weight:600}}
+.rivals tbody td::after{order:-1;color:var(--soft)}.rivals td:nth-child(2)::after{content:"Gate"}.rivals td:nth-child(3)::after{content:"NGINX"}.rivals td:nth-child(4)::after{content:"Traefik"}.rivals tbody td.us::after{color:var(--ink);font-weight:600}}
