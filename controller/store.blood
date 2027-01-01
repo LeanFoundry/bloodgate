@@ -2,7 +2,7 @@
 namespace controller
 
 @derive(Copy, Eq)
-pub enum Kind { Ingresses, Services, Slices, Secrets, Classes, Gateways, HttpRoutes, Grants, Namespaces }
+pub enum Kind { Ingresses, Services, Slices, Secrets, Logins, Classes, Gateways, HttpRoutes, Grants, Namespaces }
 
 /// A list that is on its way.
 pub struct List {
@@ -44,6 +44,9 @@ priv struct Event<T> {
     object: T
 }
 
+/// The label of Secrets with names and passwords that the server may read.
+const LOGIN: str = "leanfoundry.github.io/login"
+
 /// The path of a request: for a page of a list, or for a watch from a version on.
 pub fn Kind.path(kind: Kind, space: str, more: str, version: Option<str>) -> str {
     let (group, name) = match kind {
@@ -51,6 +54,7 @@ pub fn Kind.path(kind: Kind, space: str, more: str, version: Option<str>) -> str
         .Services => ("/api/v1", "services")
         .Slices => ("/apis/discovery.k8s.io/v1", "endpointslices")
         .Secrets => ("/api/v1", "secrets")
+        .Logins => ("/api/v1", "secrets")
         .Classes => ("/apis/$GROUP/v1", "gatewayclasses")
         .Gateways => ("/apis/$GROUP/v1", "gateways")
         .HttpRoutes => ("/apis/$GROUP/v1", "httproutes")
@@ -61,6 +65,7 @@ pub fn Kind.path(kind: Kind, space: str, more: str, version: Option<str>) -> str
     let path = "$group${if space == "" { "" } else { "/namespaces/$space" }}/$name?"
     // All other Secrets stay where they are.
     if kind == .Secrets { path = "${path}fieldSelector=type%3Dkubernetes.io%2Ftls&" }
+    if kind == .Logins { path = "${path}labelSelector=${escaped("$LOGIN=true")}&" }
     if version is .Some(version) { return "${path}watch=true&allowWatchBookmarks=true&timeoutSeconds=240&resourceVersion=${escaped(version)}" }
     "${path}limit=500${if more == "" { "" } else { "&continue=${escaped(more)}" }}"
 }
@@ -100,6 +105,11 @@ pub fn Cluster.add_page(mut cluster: Cluster, kind: Kind, text: str, mut list: L
             let all = std.mem.take(mut list.so_far.secrets)
             read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
             if list.more == "" { cluster.secrets = all } else { list.so_far.secrets = all }
+        }
+        .Logins => {
+            let all = std.mem.take(mut list.so_far.logins)
+            read_page(text, mut all, { one => one.metadata.clone() }, mut list)?
+            if list.more == "" { cluster.logins = all } else { list.so_far.logins = all }
         }
         .Classes => {
             let all = std.mem.take(mut list.so_far.classes)
@@ -147,6 +157,7 @@ pub fn Cluster.change(mut cluster: Cluster, kind: Kind, text: str) -> Change fai
         .Services => take(text, mut cluster.services, { one => one.metadata.clone() })?
         .Slices => take(text, mut cluster.slices, { one => one.metadata.clone() })?
         .Secrets => take(text, mut cluster.secrets, { one => one.metadata.clone() })?
+        .Logins => take(text, mut cluster.logins, { one => one.metadata.clone() })?
         .Classes => take(text, mut cluster.classes, { one => one.metadata.clone() })?
         .Gateways => take(text, mut cluster.gateways, { one => one.metadata.clone() })?
         .HttpRoutes => take(text, mut cluster.http_routes, { one => one.metadata.clone() })?

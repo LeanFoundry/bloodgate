@@ -2,6 +2,6 @@
 Package {
     name: "controller"
     src: "."
-    deps: [Dep { name: "http" }]
-    caps: []
+    deps: [Dep { name: "config", caps: [.Fs] }, Dep { name: "http" }]
+    caps: [.Fs]
 }

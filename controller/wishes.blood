@@ -1,0 +1,587 @@
+/// What the annotations of an Ingress ask for. Those of other controllers are put into our own words first, and only these make lines.
+///
+/// A rule about who gets in that cannot be kept closes the path. All else that is not known is only named in the log.
+namespace controller
+
+/// What stands before our own names, and before those of others: the retired ingress-nginx of the Kubernetes project, the controller of
+/// F5, and Traefik.
+const OWN: str = "leanfoundry.github.io/"
+priv const COMMUNITY: str = "nginx.ingress.kubernetes.io/"
+priv const F5: str = "nginx.org/"
+priv const F5_PLUS: str = "nginx.com/"
+priv const TRAEFIK: str = "traefik.ingress.kubernetes.io/"
+/// What an Ingress may say with our own names.
+priv const OWN_NAMES: str = " https-redirect https-redirect-code schemes redirect app-root rewrite rewrite-whole path-regex upload timeout-connect timeout-answer timeout-send app-protocol app-certificate app-host app-headers headers hide cors cors-methods cors-headers cors-expose cors-credentials cors-max-age allow deny need login login-title login-map login-page ask ask-pass sticky pick member limit-requests limit-connections limit-status speed buffer-requests buffer-answers aliases www canary canary-weight canary-weight-total canary-header canary-header-value canary-cookie "
+
+struct Wishes {
+    /// What is wanted, under our own names.
+    own: Map<str, str> = Map.new()
+    said: Vec<str> = []
+    /// Why nobody may come in: a rule about that is not understood.
+    closed: str = ""
+}
+
+/// Whether annotations have anything to say here. Most Ingresses have none that do.
+fn has_wishes(notes: Map<str, str>) -> bool {
+    notes.keys().any({ name => {
+        for start in [OWN, COMMUNITY, F5, F5_PLUS, TRAEFIK, "appprotect.f5.com/", "appprotectdos.f5.com/"] { if name.starts_with(start) { return true } }
+        false
+    } })
+}
+
+/// Reads the annotations of an Ingress for one of its services, and those of that service.
+fn wishes(notes: Map<str, str>, service: str, service_notes: Map<str, str>) -> Wishes {
+    let w = Wishes {}
+    let names = notes.keys()
+    names.sort()
+    for name in names {
+        let value = (notes.lookup(name) ?? "").trim().clone()
+        if after(name, COMMUNITY) is .Some(bare) { w.community(bare, value, notes) }
+        else if after(name, F5) is .Some(bare) { w.f5(bare, value, notes, service) }
+        else if after(name, F5_PLUS) is .Some(bare) { w.f5(bare, value, notes, service) }
+        else if after(name, TRAEFIK) is .Some(bare) { w.router(bare, value) }
+        else if name.starts_with("appprotect") && name.contains(".f5.com/") { w.other(name, value) }
+    }
+    let of_service = service_notes.keys()
+    of_service.sort()
+    for name in of_service { if after(name, "${TRAEFIK}service.") is .Some(bare) { w.traefik_service(bare, (service_notes.lookup(name) ?? "").trim().clone(), service_notes) } }
+    // Ours are the last, so that an Ingress can have them beside those for another controller.
+    for name in names { if after(name, OWN) is .Some(bare) {
+        let value = (notes.lookup(name) ?? "").trim().clone()
+        if OWN_NAMES.contains(" $bare ") { w.own.insert(bare, value) } else { w.other(name, value) }
+    } }
+    w
+}
+
+fn after(name: str, start: str) -> Option<str> { if name.starts_with(start) { .Some(name[start.len()..name.len()].clone()) } else { .None } }
+
+priv fn note(notes: Map<str, str>, name: str, otherwise: str) -> str {
+    let value = (notes.lookup(name) ?? "").trim().clone()
+    if value == "" { otherwise.clone() } else { value }
+}
+
+fn is_on(value: str) -> bool {
+    let small = value.ascii_lower_str()
+    small == "true" || small == "on" || small == "yes" || small == "1"
+}
+
+priv fn Wishes.put(mut w: Wishes, name: str, value: str) { w.own.insert(name.clone(), value.clone()) }
+
+/// Adds to what is there already.
+priv fn Wishes.join(mut w: Wishes, name: str, value: str, sign: str) {
+    let before = w.own.lookup(name) ?? ""
+    w.own.insert(name.clone(), if before == "" { value.clone() } else { "$before$sign$value" })
+}
+
+priv fn Wishes.close(mut w: Wishes, why: str) { if w.closed == "" { w.closed = why.clone() } }
+
+/// An annotation that is not known. Its name says whether it may be about who gets in.
+priv fn Wishes.other(mut w: Wishes, name: str, value: str) {
+    if value == "" || " false off no 0 ".contains(" ${value.ascii_lower_str()} ") { return }
+    let bare = name.ascii_lower_str()
+    for sign in ["auth", "jwt", "oidc", "protect", "policies", "policy", "security", "snippet", "allow", "deny", "whitelist", "blacklist", "middleware", "modsecurity", "owasp", "waf", "password", "login", "source-range", "verify-client"] {
+        if bare.contains(sign) {
+            w.close("the annotation \"$name\" may say who gets in, and is not supported")
+            return
+        }
+    }
+    w.said.push("the annotation \"$name\" is not supported and does nothing")
+}
+
+/// The words of ingress-nginx.
+priv fn Wishes.community(mut w: Wishes, bare: str, value: str, notes: Map<str, str>) {
+    let name = "$COMMUNITY$bare"
+    match bare {
+        // This one only counts where there is a certificate, and the other one always.
+        "ssl-redirect" => { if is_on(value) && !w.own.contains("https-redirect") { w.put("https-redirect", "true") } }
+        "force-ssl-redirect" => { if is_on(value) { w.put("https-redirect", "always") } }
+        "permanent-redirect" => w.put("redirect", "${note(notes, "$name-code", "301")} $value")
+        "temporal-redirect" => w.put("redirect", "${note(notes, "$name-code", "302")} $value")
+        "app-root" => w.put("app-root", value)
+        "rewrite-target" => {
+            w.put("rewrite-whole", value)
+            w.put("path-regex", "any-case")
+        }
+        "use-regex" => { if is_on(value) { w.put("path-regex", "any-case") } }
+        "proxy-body-size" => w.put("upload", if value == "0" { "unlimited" } else { value })
+        "proxy-connect-timeout" => w.put("timeout-connect", value)
+        "proxy-read-timeout" => w.put("timeout-answer", value)
+        "proxy-send-timeout" => w.put("timeout-send", value)
+        "backend-protocol" => {
+            let small = value.ascii_lower_str()
+            w.put("app-protocol", small)
+            // It does not look at the certificate of an application, unless "proxy-ssl-verify" comes too.
+            if small == "https" || small == "grpcs" { w.put("app-certificate", "any") }
+        }
+        "proxy-ssl-verify" => w.put("app-certificate", if is_on(value) { "checked" } else { "any" })
+        "enable-cors" => { if is_on(value) {
+            w.put("cors", note(notes, "${COMMUNITY}cors-allow-origin", "*"))
+            w.put("cors-methods", note(notes, "${COMMUNITY}cors-allow-methods", "GET, PUT, POST, DELETE, PATCH, OPTIONS"))
+            w.put("cors-headers", note(notes, "${COMMUNITY}cors-allow-headers", "DNT,Keep-Alive,User-Agent,X-Requested-With,If-Modified-Since,Cache-Control,Content-Type,Range,Authorization"))
+            w.put("cors-expose", note(notes, "${COMMUNITY}cors-expose-headers", ""))
+            w.put("cors-credentials", note(notes, "${COMMUNITY}cors-allow-credentials", "true"))
+            w.put("cors-max-age", note(notes, "${COMMUNITY}cors-max-age", "1728000"))
+        } }
+        "whitelist-source-range" | "allowlist-source-range" => w.join("allow", value, ",")
+        "denylist-source-range" => w.put("deny", value)
+        "auth-type" => { if value != "basic" || note(notes, "${COMMUNITY}auth-secret", "") == "" { w.close("the annotation \"$name\" only goes with \"basic\" and a Secret") } }
+        "auth-secret" => {
+            if note(notes, "${COMMUNITY}auth-type", "") == "basic" { w.put("login", value) } else { w.close("the annotation \"$name\" needs \"${COMMUNITY}auth-type: basic\"") }
+        }
+        "auth-secret-type" => { if value == "auth-map" { w.put("login-map", "true") } }
+        "auth-realm" => w.put("login-title", value)
+        "auth-url" => w.put("ask", value)
+        "auth-signin" => w.put("login-page", value)
+        "auth-response-headers" => w.put("ask-pass", value)
+        "auth-method" => { if value != "GET" { w.said.push("the annotation \"$name\" does nothing: the question is always a GET") } }
+        "auth-signin-redirect-param" | "auth-cache-key" | "auth-cache-duration" | "auth-always-set-cookie" | "auth-keepalive" | "auth-keepalive-share-vars" | "auth-keepalive-requests" | "auth-keepalive-timeout" | "enable-global-auth" =>
+            w.said.push("the annotation \"$name\" is not supported and does nothing")
+        "satisfy" => w.put("need", value)
+        "affinity" => {
+            let age = note(notes, "${COMMUNITY}session-cookie-max-age", note(notes, "${COMMUNITY}session-cookie-expires", ""))
+            w.put("sticky", "${note(notes, "${COMMUNITY}session-cookie-name", "INGRESSCOOKIE")} $age".trim())
+            if value != "cookie" { w.said.push("the annotation \"$name\" keeps visitors at one pod with a cookie, whatever it says") }
+        }
+        "load-balance" => { if value == "ewma" { w.put("pick", "fastest") } else if value == "round_robin" { w.put("pick", "turns") } else { w.other(name, value) } }
+        "upstream-hash-by" => w.put("pick", "by $value")
+        "limit-rps" | "limit-rpm" => {
+            let times = std.num.parse_u64(note(notes, "${COMMUNITY}limit-burst-multiplier", "5")) ?? 5
+            let often = std.num.parse_u64(value) ?? 0
+            if often > 0 && often < 1_000_000 && times < 1000 { w.join("limit-requests", "$often/${if bare == "limit-rps" { "s" } else { "m" }} burst ${often * times}", ",") } else if value != "0" { w.said.push("the annotation \"$name\" is no number, so there is no limit") }
+        }
+        "limit-connections" => { if value != "0" { w.put("limit-connections", value) } }
+        "limit-rate" => { if value != "0" { w.put("speed", "${value}KB${if note(notes, "$name-after", "0") == "0" { "" } else { " after ${note(notes, "$name-after", "0")}KB" }}") } }
+        "proxy-buffering" => { if !is_on(value) { w.put("buffer-answers", "off") } }
+        "proxy-request-buffering" => { if !is_on(value) { w.put("buffer-requests", "off") } }
+        "upstream-vhost" => w.put("app-host", value)
+        "x-forwarded-prefix" => w.join("app-headers", "X-Forwarded-Prefix: $value", "\n")
+        "server-alias" => w.put("aliases", value)
+        "from-to-www-redirect" => { if is_on(value) { w.put("www", "true") } }
+        "canary" | "canary-weight" | "canary-weight-total" => w.put(bare, value)
+        "canary-by-header" => w.put("canary-header", value)
+        "canary-by-header-value" => w.put("canary-header-value", value)
+        "canary-by-cookie" => w.put("canary-cookie", value)
+        // These are read with those that they belong to, or say what is so here in any case.
+        "permanent-redirect-code" | "temporal-redirect-code" | "cors-allow-origin" | "cors-allow-methods" | "cors-allow-headers" | "cors-expose-headers" | "cors-allow-credentials" | "cors-max-age" | "session-cookie-name" | "session-cookie-max-age" | "session-cookie-expires" | "limit-burst-multiplier" | "limit-rate-after" => ()
+        _ => w.other(name, value)
+    }
+}
+
+/// The words of the NGINX Ingress Controller by F5. Some of them are about one service of several.
+priv fn Wishes.f5(mut w: Wishes, bare: str, value: str, notes: Map<str, str>, service: str) {
+    let name = if notes.contains("$F5$bare") { "$F5$bare" } else { "$F5_PLUS$bare" }
+    match bare {
+        "ssl-redirect" | "redirect-to-https" => { if is_on(value) {
+            if bare == "redirect-to-https" { w.put("https-redirect", "always") } else { w.put("https-redirect", "true") }
+            // The first one is read before the second one, and stays if both are there.
+            if is_on(note(notes, "${F5}redirect-to-https", "")) { w.put("https-redirect", "always") }
+            w.put("https-redirect-code", note(notes, "${F5}http-redirect-code", "301"))
+        } }
+        "app-root" => w.put("app-root", value)
+        "rewrites" => { for one in value.split(";") {
+            let words = fields(one)
+            if words.lookup("serviceName") == .Some(service.clone()) && words.lookup("rewrite") is .Some(to) { w.put("rewrite", to) }
+        } }
+        "rewrite-target" => w.put("rewrite-whole", value)
+        "path-regex" => w.put("path-regex", if value == "case_sensitive" { "true" } else if value == "case_insensitive" { "any-case" } else { value })
+        "client-max-body-size" => w.put("upload", if value == "0" { "unlimited" } else { value })
+        "proxy-connect-timeout" => w.put("timeout-connect", value)
+        "proxy-read-timeout" => w.put("timeout-answer", value)
+        "proxy-send-timeout" => w.put("timeout-send", value)
+        "proxy-buffering" => { if !is_on(value) { w.put("buffer-answers", "off") } }
+        "proxy-hide-headers" => w.join("hide", value, ",")
+        "proxy-pass-headers" => { for one in value.split(",") { w.join("hide", "-${one.trim()}", ",") } }
+        // Without a value, it means the header of the visitor, which goes along in any case.
+        "proxy-set-headers" => { for one in value.split(",") { if one.contains(":") { w.join("app-headers", one.trim().clone(), "\n") } } }
+        "add-header" => { for one in value.split(",") {
+            let line = one.trim().clone()
+            if line.ends_with("always") { line = line[0..line.len() - 6].trim().clone() }
+            if line.ends_with(":") { line = line[0..line.len() - 1].trim().clone() }
+            w.join("headers", line, "\n")
+        } }
+        "upstream-vhost" => w.put("app-host", value)
+        "hsts" => { if is_on(value) {
+            let more = if is_on(note(notes, "${F5}hsts-include-subdomains", "")) { "; includeSubDomains" } else { "" }
+            w.join("headers", "Strict-Transport-Security: max-age=${note(notes, "${F5}hsts-max-age", "2592000")}$more; preload", "\n")
+        } }
+        "basic-auth-secret" => w.put("login", value)
+        "basic-auth-realm" => w.put("login-title", value)
+        "lb-method" => {
+            let small = value.ascii_lower_str()
+            if small == "round_robin" { w.put("pick", "turns") }
+            else if small == "least_conn" { w.put("pick", "least-busy") }
+            else if small.starts_with("random") { w.put("pick", "random") }
+            else if small == "ip_hash" { w.put("pick", "by $$remote_addr") }
+            else if small.starts_with("hash ") { w.put("pick", "by ${value[5..value.len()].clone().replace(" consistent", "")}") }
+            else { w.other(name, value) }
+        }
+        "ssl-services" => { if has(value, service) {
+            w.put("app-protocol", if has(note(notes, "${F5}grpc-services", ""), service) { "grpcs" } else { "https" })
+            w.put("app-certificate", "any")
+        } }
+        "grpc-services" => { if has(value, service) { w.put("app-protocol", "grpc") } }
+        "max-conns" => { if value != "0" { w.join("member", "limit $value", " ") } }
+        "max-fails" => w.join("member", "failures $value", " ")
+        "fail-timeout" => w.join("member", "pause $value", " ")
+        "slow-start" => w.join("member", "slow-start $value", " ")
+        "sticky-cookie-services" => { for one in value.split(";") {
+            let words = fields(one)
+            if words.lookup("serviceName") != .Some(service.clone()) { continue }
+            for word in one.trim().split(" ") { if word != "" && !word.contains("=") { w.put("sticky", "$word ${words.lookup("expires") ?? ""}".trim()) } }
+        } }
+        "limit-req-rate" => { if !is_on(note(notes, "${F5}limit-req-dry-run", "")) {
+            let burst = note(notes, "${F5}limit-req-burst", "")
+            let key = note(notes, "${F5}limit-req-key", "$${binary_remote_addr}")
+            if key != "$${binary_remote_addr}" { w.said.push("the annotation \"${F5}limit-req-key\" is not supported, so each visitor has a limit") }
+            let waits = burst != "" && !is_on(note(notes, "${F5}limit-req-no-delay", ""))
+            w.join("limit-requests", "${value.replace("r/", "/")} burst ${if burst == "" { "0" } else { burst.clone() }}${if waits { " wait $burst" } else { "" }}", ",")
+            w.put("limit-status", note(notes, "${F5}limit-req-reject-code", "429"))
+        } }
+        "http-redirect-code" | "hsts-max-age" | "hsts-include-subdomains" | "websocket-services" | "limit-req-key" | "limit-req-burst" | "limit-req-no-delay" | "limit-req-dry-run" | "limit-req-reject-code" | "limit-req-zone-size" | "mergeable-ingress-type" => ()
+        _ => w.other(name, value)
+    }
+}
+
+/// The words of Traefik at an Ingress.
+priv fn Wishes.router(mut w: Wishes, bare: str, value: str) {
+    let name = "$TRAEFIK$bare"
+    match bare {
+        "router.entrypoints" => {
+            let (web, secure) = (has(value, "web"), has(value, "websecure"))
+            if web && secure { return }
+            if web { w.put("schemes", "http") } else if secure { w.put("schemes", "https") } else { w.close("the annotation \"$name\" names no entry point that is known here, which are \"web\" and \"websecure\"") }
+        }
+        "router.pathmatcher" => {
+            if value == "Path" { w.put("path-regex", "exact") } else if value == "PathRegexp" { w.put("path-regex", "true") } else if value != "PathPrefix" { w.other(name, value) }
+        }
+        "router.tls.options" => w.close("the annotation \"$name\" may ask for the certificates of visitors, and is not supported")
+        // Whoever has a certificate gets https here.
+        "router.tls" => ()
+        _ => w.other(name, value)
+    }
+}
+
+/// The words of Traefik at a service.
+priv fn Wishes.traefik_service(mut w: Wishes, bare: str, value: str, notes: Map<str, str>) {
+    let name = "${TRAEFIK}service.$bare"
+    match bare {
+        "serversscheme" => {
+            w.put("app-protocol", if value == "h2c" { "grpc" } else { value })
+            if value == "https" { w.put("app-certificate", "checked") }
+        }
+        "sticky.cookie" => { if is_on(value) { w.put("sticky", "${note(notes, "$name.name", "route")} ${note(notes, "$name.maxage", "")}".trim()) } }
+        "sticky.cookie.name" | "sticky.cookie.maxage" => ()
+        "passhostheader" => { if !is_on(value) { w.said.push("the annotation \"$name\" is not supported: the application gets the host that the visitor asked for") } }
+        _ => w.other(name, value)
+    }
+}
+
+/// Whether a list with commas has this word.
+priv fn has(list: str, word: str) -> bool { list.split(",").any({ one => one.trim() == word }) }
+
+/// The words of the form `name=value`.
+priv fn fields(text: str) -> Map<str, str> {
+    let all: Map<str, str> = Map.new()
+    for word in text.trim().split(" ") { if (try word.find("=")) is .Ok(at) { all.insert(word[0..at].clone(), word[at + 1..word.len()].clone()) } }
+    all
+}
+
+/// What the lines of a block need to know about it.
+struct Spot {
+    /// The path as it is matched, and in which way.
+    path: str = ""
+    is_exact: bool = false
+    is_regex: bool = false
+    /// The host has a certificate.
+    is_secure: bool = false
+    /// The file with the names and passwords.
+    users: str = ""
+    /// The Ingress, for the names of limits.
+    of: str = ""
+    /// Who answers: lines that end the block.
+    does: Vec<str> = []
+}
+
+/// A value that cannot be used. The text is what is wrong with it.
+struct Unusable { name: str, why: str }
+
+/// These are about who gets in. What is wrong with one of them closes the path.
+fn is_about_access(name: str) -> bool { " schemes allow deny need login login-title login-page login-map ask ask-pass ".contains(" $name ") }
+
+/// The lines of the block that a path gets, the settings first.
+fn Wishes.lines(mut w: Wishes, spot: Spot) -> Vec<str> {
+    let (settings, steps): (Vec<str>, Vec<str>) = ([], [])
+    let names = w.own.keys()
+    names.sort()
+    for name in names {
+        let value = w.own.lookup(name) ?? ""
+        let _ = w.line_of(name, value, spot, mut settings) catch { Unusable { name: about, why } => {
+            let text = "the annotation \"$OWN$about\", or one that means the same, $why"
+            if is_about_access(about) { w.close(text) } else { w.said.push("$text, so it does nothing") }
+        } }
+    }
+    if w.closed != "" { return ["respond 503"].to_vec() }
+    for line in w.steps(spot) { steps.push(line.clone()) }
+    settings.append_move(move steps)
+    settings
+}
+
+/// Adds the settings that one wish means.
+priv fn Wishes.line_of(w: Wishes, name: str, value: str, spot: Spot, mut to: Vec<str>) fails { Unusable } {
+    match name {
+        "upload" => to.push("upload ${words_of(name, value)?}")
+        "timeout-connect" => to.push("timeout connect ${words_of(name, value)?}")
+        "timeout-answer" => to.push("timeout answer ${words_of(name, value)?}")
+        "timeout-send" => to.push("timeout app-send ${words_of(name, value)?}")
+        "app-certificate" => {
+            if value != "any" && value != "checked" { fail Unusable { name: name.clone(), why: "is neither \"any\" nor \"checked\"" } }
+            to.push("app-certificate $value")
+        }
+        "app-host" => to.push("app-header Host ${filled(name, value)?}")
+        "app-headers" | "headers" => { for line in value.split("\n") {
+            if line.trim() == "" { continue }
+            let .Ok(colon) = (try line.find(":")) else { fail Unusable { name: name.clone(), why: "has a line that is not like \"Name: value\"" } }
+            let header = line[0..colon].trim().clone()
+            if !is_header(header) || is_framing(header) { fail Unusable { name: name.clone(), why: "names a header that cannot be set" } }
+            to.push("${if name == "headers" { "header" } else { "app-header" }} $header ${filled(name, line[colon + 1..line.len()].trim().clone())?}")
+        } }
+        "hide" => to.push("hide ${words_of(name, value.replace(",", " "))?}")
+        // The first line that fits decides, so those who are kept out come before the others.
+        "allow" => to.push("allow ${nets(name, value)?}")
+        "deny" => to.insert(0, "deny ${nets(name, value)?}${if w.own.contains("allow") { "" } else { "\nallow all" }}") ?? ()
+        "need" => {
+            if value != "any" && value != "all" { fail Unusable { name: name.clone(), why: "is neither \"any\" nor \"all\"" } }
+            to.push("need $value")
+        }
+        "login" => {
+            if spot.users == "" { fail Unusable { name: name.clone(), why: "names no Secret that can be used" } }
+            to.push("login ${quoted(spot.users)} ${quoted(w.own.lookup("login-title") ?? "Login")}")
+        }
+        "ask" => {
+            if !(value.starts_with("http://") || value.starts_with("https://")) || value.contains("$$") || !is_plain(value) || value.contains(" ") { fail Unusable { name: name.clone(), why: "is no address like \"http://auth.default.svc.cluster.local/verify\". It cannot have variables" } }
+            let pass = words_of("ask-pass", (w.own.lookup("ask-pass") ?? "").replace(",", " "))?
+            to.push("ask ${quoted(value)}${if pass == "" { "" } else { " { pass $pass }" }}")
+        }
+        "login-page" => {
+            let page = filled(name, value)?
+            if !page.starts_with("\"http://") && !page.starts_with("\"https://") && !page.starts_with("\"/") { fail Unusable { name: name.clone(), why: "is no address" } }
+            // It has to know where the visitor wanted to go.
+            let end = if value.contains("rd=") { "" } else { "${if value.contains("?") { "&" } else { "?" }}rd={scheme}://{host}{uri.escaped}" }
+            to.push("errors 401 as 302 ${page[0..page.len() - 1]}$end\"")
+        }
+        "limit-requests" => {
+            let number: u64 = 0
+            for one in value.split(",") {
+                let words = words_of(name, one)?
+                let .Ok(space) = (try "$words ".find(" ")) else { continue }
+                to.push("limit ${words[0..space]} per client${words[space..words.len()]} as ${spot.of}.$number")
+                number += 1
+            }
+        }
+        "limit-connections" => to.push("limit ${words_of(name, value)?} connections per client as ${spot.of}.connections")
+        "limit-status" => to.push("limit-status ${words_of(name, value)?}")
+        "speed" => to.push("speed ${words_of(name, value)?}")
+        "buffer-requests" => to.push("buffer requests ${words_of(name, value)?}")
+        "buffer-answers" => to.push("buffer answers ${words_of(name, value)?}")
+        _ => ()
+    }
+}
+
+/// Everything that is done in its order: where visitors are sent, and at last who answers.
+priv fn Wishes.steps(mut w: Wishes, spot: Spot) -> Vec<str> {
+    let lines: Vec<str> = []
+    let redirect = w.own.lookup("https-redirect") ?? ""
+    let schemes = w.own.lookup("schemes") ?? ""
+    let is_moved = redirect == "always" || is_on(redirect) && spot.is_secure
+    if is_moved || schemes == "http" || schemes == "https" {
+        // Behind another proxy the visitor has come with what that one says.
+        lines.push("set {came} {scheme}")
+        lines.push("if {peer} is not {client} and {header.x-forwarded-proto} is https { set {came} https }")
+        let code = w.own.lookup("https-redirect-code") ?? "308"
+        if !is_move(code) { code = "308" }
+        if is_moved { lines.push("if {came} is http { redirect $code \"https://{host}{uri}\" }") }
+        if schemes == "http" { lines.push("if {came} is https { respond 404 }") }
+        if schemes == "https" && !is_moved { lines.push("if {came} is http { respond 404 }") }
+    }
+    if w.own.lookup("cors") is .Some(origins) && origins != "" {
+        let _ = w.cors(origins, mut lines) catch { Unusable { name, why } => { w.said.push("the annotation \"$OWN$name\", or one that means the same, $why, so it does nothing") } }
+    }
+    if w.own.lookup("app-root") is .Some(root) && spot.path == "" {
+        match (try address_of("app-root", root)) {
+            .Ok(to) => lines.push("if {path} is / { redirect 302 $to }")
+            .Err(e) => w.said.push("the annotation \"$OWN${e.name}\", or one that means the same, ${e.why}, so it does nothing")
+        }
+    }
+    if w.own.lookup("redirect") is .Some(redirect) {
+        let words = redirect.trim().split(" ")
+        let is_code = words.len() == 2 && is_move(words[0])
+        match (try address_of("redirect", if is_code { words[1].clone() } else { redirect })) {
+            .Ok(to) => {
+                lines.push("redirect ${if is_code { words[0].clone() } else { "302" }} $to")
+                return lines
+            }
+            .Err(e) => w.said.push("the annotation \"$OWN${e.name}\", or one that means the same, ${e.why}, so it does nothing")
+        }
+    }
+    for line in spot.does { lines.push(line.clone()) }
+    match (try w.rewrite(spot)) {
+        .Ok(all) => { for line in all { lines.push(line.clone()) } }
+        .Err(e) => w.said.push("the annotation \"$OWN${e.name}\", or one that means the same, ${e.why}, so it does nothing")
+    }
+    lines
+}
+
+/// Whether a number sends a visitor elsewhere.
+priv fn is_move(code: str) -> bool { " 301 302 303 307 308 ".contains(" $code ") }
+
+/// The lines that change the path before the application gets it.
+priv fn Wishes.rewrite(w: Wishes, spot: Spot) -> Vec<str> fails { Unusable } {
+    let whole = w.own.lookup("rewrite-whole") ?? ""
+    let start = w.own.lookup("rewrite") ?? ""
+    if whole == "" && start == "" { return [] }
+    let to = if whole != "" { whole.clone() } else { start.clone() }
+    if !to.starts_with("/") { fail Unusable { name: "rewrite", why: "is no path" } }
+    let case = if w.own.lookup("path-regex") == .Some("any-case") { "(?i)" } else { "" }
+    if spot.is_regex { return ["rewrite ${quoted("$case${anchored(spot.path)}")} ${parts("rewrite", to)?} stop"].to_vec() }
+    let own = escaped_path(spot.path)
+    if whole != "" { return ["rewrite \"^/\" ${parts("rewrite", to)?} stop"].to_vec() }
+    // The rest of the path stays behind the new start.
+    let end = if to.ends_with("/") { to[0..to.len() - 1].clone() } else { to.clone() }
+    let lines: Vec<str> = []
+    if spot.path != "" { lines.push("rewrite ${quoted("^$own$")} ${parts("rewrite", to)?} stop") }
+    if !spot.is_exact {
+        let more = parts("rewrite", if end == "" { "/" } else { "$end/" })?
+        lines.push("rewrite ${quoted("^$own/(.*)")} ${more[0..more.len() - 1]}{1}\" stop")
+    }
+    lines
+}
+
+/// Lets pages of other sites use the answers.
+priv fn Wishes.cors(w: Wishes, origins: str, mut to: Vec<str>) fails { Unusable } {
+    let lines: Vec<str> = []
+    let may_know = is_on(w.own.lookup("cors-credentials") ?? "")
+    let patterns: Vec<str> = []
+    for one in origins.split(",") {
+        let origin = one.trim().clone()
+        if origin == "" { continue }
+        if origin == "*" {
+            patterns = [".*"].to_vec()
+            break
+        }
+        for c in std.bytes.of_str(origin) { if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' && c != ':' && c != '/' && c != '*' { fail Unusable { name: "cors", why: "is no list of origins like \"https://a.example.com\"" } } }
+        // A star stands for one or more names before a domain.
+        patterns.push(origin.replace(".", "\\.").replace("*", "[a-zA-Z0-9.-]+"))
+    }
+    let is_all = patterns.len() == 1 && patterns[0] == ".*"
+    // Browsers take a star only from those who need not know who asks.
+    let when = if is_all { "" } else { "if {header.origin} ~* ${quoted("^(${std.text.join(patterns, "|")})$")} { " }
+    let end = if is_all { "" } else { " }" }
+    let sets = ["header Access-Control-Allow-Origin ${if is_all { "*" } else { "{header.origin}" }}"].to_vec()
+    // The list of a site that serves everybody never lets passwords and cookies through: any page could use them.
+    if may_know && !is_all { sets.push("header Access-Control-Allow-Credentials true") }
+    if !is_all { sets.push("header Vary Origin") }
+    for one in [("cors-methods", "Access-Control-Allow-Methods"), ("cors-headers", "Access-Control-Allow-Headers"), ("cors-expose", "Access-Control-Expose-Headers"), ("cors-max-age", "Access-Control-Max-Age")] {
+        let value = w.own.lookup(one.0) ?? ""
+        if value != "" { sets.push("header ${one.1} ${filled(one.0, value)?}") }
+    }
+    if is_all { for set in sets { lines.push(set.clone()) } } else { lines.push("$when${std.text.join(sets, "; ")}$end") }
+    // Only a browser that asks first sends this header, so other uses of OPTIONS still get to the application.
+    lines.push("if {method} is OPTIONS and {header.access-control-request-method} { respond 204 }")
+    for line in lines { to.push(line.clone()) }
+}
+
+/// Words that mean only themselves, without quotation marks.
+fn words_of(name: str, value: str) -> str fails { Unusable } {
+    let words: Vec<str> = []
+    for word in value.trim().split(" ") {
+        if word == "" { continue }
+        for c in std.bytes.of_str(word) { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '/' { fail Unusable { name: name.clone(), why: "cannot be read: ${std.json.encode(value)}" } } }
+        words.push(word.clone())
+    }
+    std.text.join(words, " ")
+}
+
+/// Addresses and networks. An empty list would let everybody in or nobody, so it counts as a mistake.
+priv fn nets(name: str, value: str) -> str fails { Unusable } {
+    let all: Vec<str> = []
+    for one in value.replace(",", " ").replace("\n", " ").split(" ") {
+        if one == "" { continue }
+        if config.net(one).is_none() { fail Unusable { name: name.clone(), why: "has ${std.json.encode(one)}, which is no address or network" } }
+        all.push(one.clone())
+    }
+    if all.is_empty() { fail Unusable { name: name.clone(), why: "is empty" } }
+    std.text.join(all, " ")
+}
+
+/// How others write the values that ours may have too.
+priv const VALUES: [(str, str); 12] = [("$$escaped_request_uri", "{uri.escaped}"), ("$$request_uri", "{uri}"), ("$$pass_access_scheme", "{scheme}"), ("$$scheme", "{scheme}"), ("$$http_host", "{host}"), ("$$best_http_host", "{host}"), ("$$host", "{host}"), ("$$binary_remote_addr", "{client}"), ("$$remote_addr", "{client}"), ("$$request_method", "{method}"), ("$$request_id", "{id}"), ("$$uri", "{path}")]
+priv const OWN_VALUES: str = " {uri.escaped} {uri} {scheme} {host} {client} {method} {id} {path} {query} "
+
+/// A text between quotation marks in which only a few values are filled in.
+fn filled(name: str, value: str) -> str fails { Unusable } {
+    if !is_plain(value) { fail Unusable { name: name.clone(), why: "has signs that no line can have" } }
+    let text = value.replace("$${", "$$").clone()
+    if text != value { text = text.replace("}", "") }
+    for one in VALUES { text = text.replace(one.0, one.1) }
+    if text.contains("$$") { fail Unusable { name: name.clone(), why: "has a variable that is not known here" } }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let rest = text[at..text.len()].clone()
+        let value = if rest.starts_with("{") { rest[0..std.num.min((rest.find("}") ?? 0) + 1, rest.len())].clone() } else { "" }
+        if value.len() > 1 && OWN_VALUES.contains(" $value ") {
+            out.push(value)
+            at += value.len()
+            continue
+        }
+        let next = 1u64
+        while !text.is_char_boundary(at + next) { next += 1 }
+        let sign = text[at..at + next].clone()
+        out.push(if sign == "\\" { "\\\\" } else if sign == "\"" { "\\\"" } else if sign == "{" { "\\{" } else { sign })
+        at += next
+    }
+    "\"$out\""
+}
+
+/// The same for where a visitor is sent.
+priv fn address_of(name: str, value: str) -> str fails { Unusable } {
+    let text = filled(name, value)?
+    if !text.starts_with("\"/") && !text.starts_with("\"http://") && !text.starts_with("\"https://") || value.contains(" ") { fail Unusable { name: name.clone(), why: "is no address like \"https://example.com/\"" } }
+    text
+}
+
+/// A path in which `$1` stands for what the first group has matched.
+priv fn parts(name: str, value: str) -> str fails { Unusable } {
+    let out = ""
+    let at: u64 = 0
+    let text = quoted(value)
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '$' {
+            if at + 1 >= text.len() || text.byte(at + 1) < '1' || text.byte(at + 1) > '9' { fail Unusable { name: name.clone(), why: "has a variable that is not known here" } }
+            out.push("{${text[at + 1..at + 2]}}")
+            at += 2
+            continue
+        }
+        let next = 1u64
+        while !text.is_char_boundary(at + next) { next += 1 }
+        out.push(text[at..at + next])
+        at += next
+    }
+    if !is_plain(value) { fail Unusable { name: name.clone(), why: "has signs that no path can have" } }
+    out
+}
+
+/// A pattern that begins where the path does.
+fn anchored(pattern: str) -> str { if pattern.starts_with("^") { pattern.clone() } else { "^$pattern" } }
+
+/// A path as a pattern that means only itself.
+fn escaped_path(path: str) -> str {
+    let out = ""
+    for i in 0u64..path.len() {
+        let c = path.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '/' && c != '-' && c != '_' && c < 128 { out.push("\\") }
+        out.push(path[i..i + 1])
+    }
+    out
+}

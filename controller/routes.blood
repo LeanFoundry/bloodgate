@@ -14,7 +14,7 @@ pub struct Options {
     pub service: str = ""
 }
 
-/// A certificate and its key, for the files `name.pem` and `name.key`.
+/// A certificate and its key, for the files `name.pem` and `name.key`. Without a certificate, the key is a list of names and passwords.
 pub struct Files {
     pub name: str
     pub chain: Vec<u8>
@@ -34,8 +34,20 @@ pub struct Routes {
 priv struct Way {
     path: str
     is_exact: bool
+    /// The path is a pattern, and whether small and capital letters are the same in it.
+    is_regex: bool = false
+    has_any_case: bool = false
     does: str
+    /// If annotations want more than that, everything that the block holds.
+    lines: Vec<str> = []
     from: str
+}
+
+/// What an Ingress wants that gets a share of the visitors of another one.
+priv struct Canary {
+    one: Ingress
+    backend: Backend
+    own: Map<str, str>
 }
 
 priv struct Host {
@@ -62,6 +74,13 @@ struct Maker {
     /// How much configuration the routes of Gateways make, for each namespace and for all.
     sizes: Map<str, u64> = Map.new()
     size: u64 = 0
+    /// The canaries, by what they belong to, and whether it was there.
+    canaries: Map<str, Canary> = Map.new()
+    met: Vec<str> = []
+    /// The annotations that count for a host in all Ingresses, as F5 has them in a "master".
+    masters: Map<str, Map<str, str>> = Map.new()
+    /// Hosts whose other form, with or without `www.`, sends visitors to them, and the files for that one.
+    twins: Vec<(str, str, str)> = []
     made: Routes = Routes {}
 }
 
@@ -71,7 +90,7 @@ const SAYS_HTTPS: str = "    if {peer} is not {client} and {header.x-forwarded-p
 /// Whether an Ingress says that this class is meant.
 pub fn Ingress.is_of(one: Ingress, class: str) -> bool {
     if one.spec is .Some(spec) && spec.ingress_class_name is .Some(named) { return named == class }
-    one.metadata.annotations is .Some(notes) && notes.class is .Some(old) && old == class
+    one.metadata.note(OLD_CLASS) == .Some(class.clone())
 }
 
 pub fn routes(cluster: Cluster, options: Options) -> Routes {
@@ -87,9 +106,12 @@ pub fn routes(cluster: Cluster, options: Options) -> Routes {
         if one.is_of(options.class) { order.push((one.metadata.creation_timestamp.clone() ?? "", one.metadata.key())) }
     }
     order.sort()
-    for one in order {
-        if cluster.ingresses.get_view(one.1) is .Some(found) { m.add(cluster, found, one.1) }
-    }
+    let others: Vec<str> = []
+    for one in order { if cluster.ingresses.get_view(one.1) is .Some(found) && !m.is_beside(found) { others.push(one.1.clone()) } }
+    for key in others { if cluster.ingresses.get_view(key) is .Some(found) { m.add(cluster, found, key) } }
+    let places = m.canaries.keys()
+    places.sort()
+    for place in places { if !m.met.contains(place) && m.canaries.get_view(place) is .Some(canary) { m.say(canary.one.metadata.key(), "it is a canary, and no other Ingress has \"${place[1..place.len()]}\"") } }
     let judged = m.judge(cluster)
     m.write(cluster)
     m.made.text.push(m.gateways_text(cluster, judged))
@@ -97,45 +119,263 @@ pub fn routes(cluster: Cluster, options: Options) -> Routes {
     m.made
 }
 
-priv fn Maker.say(mut m: Maker, from: str, line: str) { m.made.said.push("Ingress $from: $line") }
+priv fn Maker.say(mut m: Maker, from: str, line: str) {
+    let whole = "Ingress $from: $line"
+    // An Ingress with several hosts and paths has the same annotations for each.
+    if !m.made.said.contains(whole) { m.made.said.push(whole) }
+}
+
+/// Takes note of an Ingress that only adds to others: a canary, or the "master" of a host. A canary has no paths of its own.
+priv fn Maker.is_beside(mut m: Maker, one: Ingress) -> bool {
+    let .Some(notes) = one.metadata.annotations else { return false }
+    if !has_wishes(notes) { return false }
+    let .Some(spec) = one.spec else { return false }
+    if notes.lookup("nginx.org/mergeable-ingress-type") == .Some("master") {
+        for rule in spec.rules ?? [] { if !m.masters.contains(rule.host) { m.masters.insert(rule.host.ascii_lower_str(), notes.clone()) } }
+        return false
+    }
+    let w = wishes(notes, "", Map.new())
+    if w.own.lookup("canary") != .Some("true") { return false }
+    for rule in spec.rules ?? [] { if rule.http is .Some(http) { for path in http.paths ?? [] {
+        let place = place_of(rule.host.ascii_lower_str(), path.path, path.path_type == "Exact")
+        if !m.canaries.contains(place) { m.canaries.insert(place, Canary { one: one.clone(), backend: path.backend.clone(), own: w.own.clone() }) }
+    } } }
+    true
+}
+
+/// How an Ingress and its canary find each other.
+priv fn place_of(host: str, path: str, is_exact: bool) -> str {
+    let end = if !is_exact && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    "${if is_exact { "=" } else { "/" }}$host${if end == "" { "/" } else { end }}"
+}
+
+/// The names under which the rules of a host count: its own, and those that annotations add.
+priv fn Maker.names_of(mut m: Maker, key: str, name: str, own: Map<str, str>) -> Vec<str> {
+    let names = [name.clone()].to_vec()
+    for one in (own.lookup("aliases") ?? "").split(",") {
+        let alias = one.trim().ascii_lower_str().clone()
+        if alias == "" || names.contains(alias) { continue }
+        if is_host(alias) { names.push(alias) } else { m.say(key, "${std.json.encode(alias)} is no host, so it is left out") }
+    }
+    names
+}
+
+priv fn Maker.place(mut m: Maker, name: str) -> u64 {
+    let place = m.places.lookup(name) ?? m.hosts.len()
+    if place == m.hosts.len() {
+        m.places.insert(name.clone(), place)
+        m.hosts.push(Host { name: name.clone() })
+    }
+    place
+}
 
 priv fn Maker.add(mut m: Maker, cluster: Cluster, one: Ingress, key: str) {
     let .Some(spec) = one.spec else { return }
-    if m.rest == "" && spec.default_backend is .Some(backend) { m.rest = m.does(cluster, one, backend, "the default backend") }
+    let notes = one.metadata.annotations.clone() ?? Map.new()
+    let has_own = has_wishes(notes)
+    if m.rest == "" && spec.default_backend is .Some(backend) {
+        m.rest = m.does(cluster, one, backend, "the default backend")
+        if has_own && m.rest != "" {
+            let w = wishes(notes, "", Map.new())
+            let _ = w.lines(Spot { users: if w.own.contains("login") { "-" } else { "" } })
+            let is_closed = w.closed != ""
+            for name in w.own.keys() { if is_about_access(name) { is_closed = true } }
+            if is_closed {
+                m.say(key, "its annotations say who gets in, and they cannot count for the default backend, so that one answers 503")
+                m.rest = "respond 503"
+            } else if !w.own.is_empty() { m.say(key, "its annotations do nothing for the default backend, only for paths") }
+        }
+    }
     for rule in spec.rules ?? [] {
         let name = rule.host.ascii_lower_str()
         if name != "" && !is_host(name) {
             m.say(key, "${std.json.encode(rule.host)} is no host, so its rules are left out")
             continue
         }
-        let place = m.places.lookup(name) ?? m.hosts.len()
-        if place == m.hosts.len() {
-            m.places.insert(name.clone(), place)
-            m.hosts.push(Host { name: name.clone() })
+        let all = notes.clone()
+        if m.masters.get_view(name) is .Some(master) { for each in master.keys() { if !all.contains(each) { all.insert(each.clone(), master.lookup(each) ?? "") } } }
+        let own = if has_own { wishes(all, "", Map.new()).own } else { Map.new() }
+        let places: Vec<u64> = []
+        for each in m.names_of(key, name, own) {
+            let place = m.place(each)
+            if each != "" && m.hosts[place].files == "" { m.hosts[place].files = m.files_for(cluster, one, spec, each) }
+            places.push(place)
         }
-        if name != "" && m.hosts[place].files == "" { m.hosts[place].files = m.files_for(cluster, one, spec, name) }
+        if own.lookup("www") is .Some(wanted) && wanted == "true" && name != "" && !name.starts_with("*") { m.twins.push((name.clone(), if name.starts_with("www.") { name[4..name.len()].clone() } else { "www.$name" }, m.files_for(cluster, one, spec, if name.starts_with("www.") { name[4..name.len()].clone() } else { "www.$name" }))) }
         let .Some(http) = rule.http else { continue }
-        let asked = if name == "" { "*" } else { name.clone() }
-        for path in http.paths ?? [] {
-            let is_exact = path.path_type == "Exact"
-            let written = if path.path == "" { "/" } else { path.path.clone() }
-            if !is_path(written) {
-                m.say(key, "${std.json.encode(path.path)} is no path that can be served, so it is left out")
-                continue
-            }
-            // "/foo" and "/foo/" are the same prefix.
-            if !is_exact && written.ends_with("/") { written = written[0..written.len() - 1].clone() }
-            let shown = "\"$asked${if written == "" { "/" } else { written.clone() }}\""
-            let older = ""
-            for way in m.hosts[place].ways { if way.is_exact == is_exact && way.path == written { older = way.from.clone() } }
-            if older != "" {
-                m.say(key, "$shown belongs to ${if older == key { "another path of the same Ingress" } else { "the older Ingress $older" }}")
-                continue
-            }
-            let does = m.does(cluster, one, path.backend, shown)
-            m.hosts[place].ways.push(Way { path: written, is_exact, does, from: key.clone() })
+        for path in http.paths ?? [] { m.add_path(cluster, one, all, name, places, path) }
+    }
+}
+
+/// Adds a path to the hosts at these places.
+priv fn Maker.add_path(mut m: Maker, cluster: Cluster, one: Ingress, notes: Map<str, str>, name: str, places: Vec<u64>, path: PathRule) {
+    let key = one.metadata.key()
+    let service = (path.backend.service.clone() ?? ServiceOf {}).name
+    let of_service: Map<str, str> = Map.new()
+    if cluster.services.get_view("${one.metadata.space}/$service") is .Some(found) { of_service = found.metadata.annotations.clone() ?? Map.new() }
+    let is_plain_one = !has_wishes(notes) && !has_wishes(of_service) && !m.canaries.contains(place_of(name, path.path, path.path_type == "Exact"))
+    let w = if is_plain_one { Wishes {} } else { wishes(notes, service, of_service) }
+    let kind = w.own.lookup("path-regex") ?? ""
+    let is_exact = path.path_type == "Exact" || kind == "exact"
+    let written = if path.path == "" { "/" } else { path.path.clone() }
+    let is_regex = !is_exact && (is_on(kind) || kind == "any-case") && is_pattern(written)
+    if !is_regex && !is_path(written) {
+        m.say(key, "${std.json.encode(path.path)} is no path that can be served, so it is left out")
+        return
+    }
+    // "/foo" and "/foo/" are the same prefix.
+    if !is_exact && !is_regex && written.ends_with("/") { written = written[0..written.len() - 1].clone() }
+    for place in places {
+        let asked = if m.hosts[place].name == "" { "*" } else { m.hosts[place].name.clone() }
+        let shown = "\"$asked${if written == "" { "/" } else { written.clone() }}\""
+        let older = ""
+        for way in m.hosts[place].ways { if way.is_exact == is_exact && way.is_regex == is_regex && way.path == written { older = way.from.clone() } }
+        if older != "" {
+            m.say(key, "$shown belongs to ${if older == key { "another path of the same Ingress" } else { "the older Ingress $older" }}")
+            continue
+        }
+        let does = if w.own.contains("redirect") { "respond 503" } else { m.does(cluster, one, path.backend, shown) }
+        let way = Way { path: written.clone(), is_exact, is_regex, has_any_case: kind == "any-case", does, from: key.clone() }
+        if !is_plain_one { way.lines = m.lines_for(cluster, one, w, way, m.hosts[place].files != "" || m.options.certificate != "", place_of(name, path.path, path.path_type == "Exact")) }
+        m.hosts[place].ways.push(way)
+    }
+}
+
+/// Whether a path has signs that only a pattern needs.
+priv fn is_pattern(path: str) -> bool {
+    if !is_plain(path) || !path.starts_with("/") && !path.starts_with("^") { return false }
+    for c in std.bytes.of_str(path) { if std.text.find_byte_from("()[]{}|*+?^$$\\", 0, { b => b == c }).is_some() { return true } }
+    false
+}
+
+/// Everything that a block holds if annotations want something. What they say was not made by who runs the server, so it is tried first.
+priv fn Maker.lines_for(mut m: Maker, cluster: Cluster, one: Ingress, wanted: Wishes, way: Way, is_secure: bool, place: str) -> Vec<str> {
+    let key = one.metadata.key()
+    let w = wanted.clone()
+    let spot = Spot { path: way.path.clone(), is_exact: way.is_exact, is_regex: way.is_regex, is_secure, of: key.replace("/", "."), does: [way.does.clone()] }
+    if w.own.lookup("login") is .Some(secret) { spot.users = m.users(cluster, one.metadata.space, secret, w.own.contains("login-map")) catch { NoPair { why } => {
+        m.say(key, why)
+        ""
+    } } }
+    let groups: Vec<str> = []
+    if after(way.does, "app ") is .Some(group) { spot.does = m.asked(cluster, one, mut w, group, place, mut groups) }
+    let lines = w.lines(spot)
+    if w.closed == "" {
+        let text = ""
+        for name in groups { text.push(m.group_text(name)) }
+        text.push("a.test {\n    listen 80\n")
+        write_block(way.head(), lines, mut text)
+        text.push("}\n")
+        let tried = config.check_text("the Ingress", text, config.Options { })
+        if !tried.is_fine() {
+            w.closed = "its annotations make no configuration that can be used: ${tried.problems[0].text}"
+            lines = ["respond 503"].to_vec()
         }
     }
+    for line in w.said { m.say(key, line) }
+    if w.closed != "" { m.say(key, "${w.closed}, so its paths answer 503") }
+    lines
+}
+
+/// The lines that have a group answer: in our own way, if the annotations want one, and with the share of a canary.
+priv fn Maker.asked(mut m: Maker, cluster: Cluster, one: Ingress, mut w: Wishes, group: str, place: str, mut groups: Vec<str>) -> Vec<str> {
+    let start = match w.own.lookup("app-protocol") ?? "http" {
+        "http" => ""
+        "https" => "https://"
+        "grpc" => "grpc://"
+        "grpcs" => "grpcs://"
+        other => {
+            w.said.push("applications are not asked with ${std.json.encode(other)}, so it is HTTP")
+            ""
+        }
+    }
+    let member = m.option_of(mut w, "member")
+    let more: Vec<str> = []
+    let sticky = m.option_of(mut w, "sticky")
+    if sticky != "" { more.push("sticky $sticky") }
+    let pick = (w.own.lookup("pick") ?? "").trim().clone()
+    if pick.starts_with("by ") {
+        match (try filled("pick", pick[3..pick.len()].trim().clone())) {
+            .Ok(value) => more.push("pick by $value")
+            .Err(e) => w.said.push("the annotation \"$OWN${e.name}\", or one that means the same, ${e.why}, so it does nothing")
+        }
+    } else if m.option_of(mut w, "pick") != "" { more.push("pick $pick") }
+    let own = group.clone()
+    let pods = m.groups.lookup(group) ?? []
+    if member != "" { for pod in mut pods { pod = "$pod $member" } }
+    if member != "" || !more.is_empty() {
+        own = "$group.for.${one.metadata.name}"
+        let lines = pods.clone()
+        for line in more { lines.push(line.clone()) }
+        m.groups.insert(own.clone(), lines)
+    }
+    groups.push(own.clone())
+    let usual = "app $start$own"
+    let .Some(canary) = m.canaries.lookup(place) else { return [usual].to_vec() }
+    if !m.met.contains(place) { m.met.push(place.clone()) }
+    let does = m.does(cluster, canary.one, canary.backend, "the canary of \"${place[1..place.len()]}\"")
+    let .Some(other) = after(does, "app ") else { return [usual].to_vec() }
+    groups.push(other.clone())
+    let lines: Vec<str> = []
+    let header = canary.own.lookup("canary-header") ?? ""
+    let cookie = canary.own.lookup("canary-cookie") ?? ""
+    let word = ""
+    if header != "" && is_header(header) {
+        let name = header.ascii_lower_str()
+        let value = canary.own.lookup("canary-header-value") ?? ""
+        lines.push("if {header.$name} is ${quoted(if value == "" { "always" } else { value.clone() })} { app $start$other }")
+        if value == "" { lines.push("else if {header.$name} is never { $usual }") }
+        word = "else "
+    } else if header != "" { m.say(canary.one.metadata.key(), "${std.json.encode(header)} is no header, so it chooses no canary") }
+    if cookie != "" && is_header(cookie) {
+        lines.push("${word}if {cookie.$cookie} is always { app $start$other }")
+        lines.push("else if {cookie.$cookie} is never { $usual }")
+        word = "else "
+    } else if cookie != "" { m.say(canary.one.metadata.key(), "${std.json.encode(cookie)} is no cookie, so it chooses no canary") }
+    let all = std.num.parse_u64(canary.own.lookup("canary-weight-total") ?? "100") ?? 100
+    let share = std.num.min(std.num.parse_u64(canary.own.lookup("canary-weight") ?? "0") ?? 0, all)
+    let last = if share == 0 { usual } else if share == all { "app $start$other" } else {
+        let mixed = "$own.with.${canary.one.metadata.name}"
+        let members = weighed([(all - share, m.groups.lookup(group) ?? []), (share, m.groups.lookup(other) ?? [])])
+        if member != "" { for each in mut members { each = "$each $member" } }
+        if sticky != "" { members.push("sticky $sticky") }
+        members.push("pick turns")
+        m.groups.insert(mixed.clone(), members)
+        groups.push(mixed.clone())
+        "app $start$mixed"
+    }
+    lines.push(if word == "" { last } else { "else { $last }" })
+    lines
+}
+
+/// An option of a group as an annotation has it, or nothing.
+priv fn Maker.option_of(m: Maker, mut w: Wishes, name: str) -> str {
+    match (try words_of(name, w.own.lookup(name) ?? "")) {
+        .Ok(value) => value
+        .Err(e) => {
+            w.said.push("the annotation \"$OWN${e.name}\", or one that means the same, ${e.why}, so it does nothing")
+            ""
+        }
+    }
+}
+
+/// Has the names and passwords of a Secret written, and gives the path of the file.
+priv fn Maker.users(mut m: Maker, cluster: Cluster, space: str, secret: str, is_map: bool) -> str fails { NoPair } {
+    let name = after(secret, "$space/") ?? secret.clone()
+    if name.contains("/") { fail NoPair { why: "the Secret ${std.json.encode(secret)} is in another namespace, and its passwords stay there" } }
+    let .Some(found) = cluster.logins.get_view("$space/$name") else { fail NoPair { why: "there is no Secret ${std.json.encode(name)} with the label $LOGIN=true, which says that its passwords are for visitors" } }
+    let data = found.data.clone() ?? Map.new()
+    let text = ""
+    if is_map {
+        let names = data.keys()
+        names.sort()
+        for one in names { text.push("$one:${std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(data.lookup(one) ?? ""), .Standard) ?? []).trim()}\n") }
+    } else { text = std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(data.lookup("auth") ?? data.lookup("htpasswd") ?? ""), .Standard) ?? []) }
+    if text.trim() == "" { fail NoPair { why: "the Secret ${std.json.encode(name)} has nothing under \"auth\" or \"htpasswd\"" } }
+    let bytes = std.bytes.of_str(text)
+    let file = file_name(found.metadata, bytes)
+    if !m.made.files.any({ one => one.name == file }) { m.made.files.push(Files { name: file.clone(), chain: [], key: bytes }) }
+    "${m.options.folder}/$file.key"
 }
 
 /// The line that has a backend answer.
@@ -229,15 +469,21 @@ fn Maker.pair(mut m: Maker, cluster: Cluster, key: str) -> str fails { NoPair } 
     let .Some((chain, private)) = secret.pair() else { fail NoPair { why: missing } }
     let all = chain.clone()
     all.push_bytes(private)
+    let name = file_name(secret.metadata, all)
+    m.made.files.push(Files { name: name.clone(), chain, key: private })
+    m.pairs.insert(key.clone(), name.clone())
+    name
+}
+
+/// The name of a file with what is in a Secret.
+priv fn file_name(of: Meta, all: [u8]) -> str {
     // The end tells them apart. The rest is for people, and names of files have a limit.
-    let readable = "${secret.metadata.space}.${secret.metadata.name}"
+    let readable = "${of.space}.${of.name}"
     let name = "${readable[0..std.num.min(readable.len(), 150)]}."
     for byte in std.crypto.sha256(all)[0..8] {
         name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte >> 4).to_u64()).to_u32()))
         name.push(std.text.from_scalar(std.enc.hex_digit_lower((byte & 15).to_u64()).to_u32()))
     }
-    m.made.files.push(Files { name: name.clone(), chain, key: private })
-    m.pairs.insert(key.clone(), name.clone())
     name
 }
 
@@ -247,6 +493,12 @@ pub fn Secret.pair(secret: Secret) -> Option<(Vec<u8>, Vec<u8>)> {
     let chain = std.enc.base64_decode_vec(std.bytes.of_str(data.chain), .Standard) ?? []
     let key = std.enc.base64_decode_vec(std.bytes.of_str(data.key), .Standard) ?? []
     if chain.is_empty() || key.is_empty() { .None } else { .Some((chain, key)) }
+}
+
+priv fn Maker.group_text(m: Maker, name: str) -> str {
+    let pods = m.groups.lookup(name) ?? []
+    if pods.is_empty() { return "" }
+    "group $name {\n    ${std.text.join(pods, "\n    ")}\n}\n"
 }
 
 priv fn Maker.write(mut m: Maker, cluster: Cluster) {
@@ -264,16 +516,11 @@ priv fn Maker.write(mut m: Maker, cluster: Cluster) {
     let text = ""
     let names = m.groups.keys()
     names.sort()
-    for name in names {
-        let pods = m.groups.lookup(name) ?? []
-        if pods.is_empty() { continue }
-        text.push("group $name {\n")
-        for pod in pods { text.push("    $pod\n") }
-        text.push("}\n")
-    }
+    for name in names { text.push(m.group_text(name)) }
     // Who gives no host stands for all others, and that reads best at the end.
     for is_last in [false, true] {
         for host in m.hosts { if (host.name == "") == is_last { m.write_host(host, mut text) } }
+        if !is_last { for twin in m.twins { if !m.places.contains(twin.1) { m.write_twin(twin, mut text) } } }
     }
     m.made.text = text
 }
@@ -291,21 +538,53 @@ priv fn Maker.write_host(m: Maker, host: Host, mut text: str) {
         text.push("    if {host} !~ ^[^.]+$end$ { ${m.rest} }\n")
     }
     let has_all = false
-    for way in host.ways {
-        if way.is_exact {
-            text.push("    = \"${way.path}\" ${way.does}\n")
+    // Beside a pattern, the paths are patterns too, and the longest text comes first, as with nginx.
+    let has_regex = host.ways.any({ way => way.is_regex })
+    let ways = host.ways.clone()
+    if has_regex { ways.sort_by({ a, b => b.path.len().cmp(a.path.len()) }) }
+    for way in ways {
+        if way.is_exact || way.is_regex {
+            way.write(way.head(), mut text)
         } else if way.path == "" {
             has_all = true
-            text.push("    /* ${way.does}\n")
+            // Even the shortest path written as one would come before every pattern.
+            way.write(if has_regex { "~ ^/" } else { "/*" }, mut text)
+        } else if has_regex {
+            way.write("~ ${quoted("^${escaped_path(way.path)}(?:/|$$)")}", mut text)
         } else {
             let is_taken = false
             for other in host.ways { if other.is_exact && other.path == way.path { is_taken = true } }
-            if !is_taken { text.push("    = \"${way.path}\" ${way.does}\n") }
-            text.push("    \"${way.path}/*\" ${way.does}\n")
+            if !is_taken { way.write("= \"${way.path}\"", mut text) }
+            way.write(way.head(), mut text)
         }
     }
     if !has_all { text.push("    /* ${m.rest}\n") }
     text.push("}\n")
+}
+
+/// Sends visitors of `www.a.test` to `a.test`, or the other way round.
+priv fn Maker.write_twin(m: Maker, twin: (str, str, str), mut text: str) {
+    text.push("\"${twin.1}\" {\n    listen ${m.options.http_port}\n")
+    if twin.2 != "" {
+        let path = "${m.options.folder}/${twin.2}"
+        text.push("    listen ${m.options.https_port} tls\n    certificate $path.pem $path.key\n")
+    }
+    text.push("    set {came} {scheme}\n    if {peer} is not {client} and {header.x-forwarded-proto} is https { set {came} https }\n    redirect 308 \"{came}://${twin.0}{uri}\"\n}\n")
+}
+
+/// What stands before the block of a path.
+priv fn Way.head(way: Way) -> str {
+    if way.is_regex { return "${if way.has_any_case { "~*" } else { "~" }} ${quoted(anchored(way.path))}" }
+    if way.is_exact { "= \"${way.path}\"" } else if way.path == "" { "/*" } else { "\"${way.path}/*\"" }
+}
+
+priv fn Way.write(way: Way, head: str, mut text: str) { if way.lines.is_empty() { text.push("    $head ${way.does}\n") } else { write_block(head, way.lines, mut text) } }
+
+/// A block that takes nothing from those of shorter paths, which may belong to others.
+priv fn write_block(head: str, lines: Vec<str>, mut text: str) {
+    text.push("    $head {\n        separate\n")
+    for line in lines { text.push("        ${line.replace("\n", "\n        ")}\n") }
+    text.push("    }\n")
 }
 
 /// Whether a host in the part about certificates means this one. A star stands for one name.

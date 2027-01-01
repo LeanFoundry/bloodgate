@@ -470,21 +470,21 @@ priv fn is_word(text: str) -> bool {
 }
 
 /// A header that is changed. In the configuration, a sign before the name and two words mean something else.
-priv fn is_header(text: str) -> bool { is_word(text) && !text.starts_with("-") && text != "none" && text != "default" }
+fn is_header(text: str) -> bool { is_word(text) && !text.starts_with("-") && text != "none" && text != "default" }
 
 /// These say where a request ends. A wrong one would mix it up with those of other routes, which share the connection to the application.
-priv fn is_framing(name: str) -> bool {
+fn is_framing(name: str) -> bool {
     let small = name.ascii_lower_str()
     small == "connection" || small == "content-length" || small == "transfer-encoding" || small == "upgrade"
 }
 
-priv fn is_plain(text: str) -> bool {
+fn is_plain(text: str) -> bool {
     for c in std.bytes.of_str(text) { if c < ' ' || c == 127 { return false } }
     true
 }
 
 /// A text between quotation marks that means only itself.
-priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{")}\"" }
+fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("{", "\\{")}\"" }
 
 /// Every way to match a rule of a route, with what is done then.
 priv fn Maker.offers(mut m: Maker, cluster: Cluster, route: HttpRoute, key: str, mut refs: (str, str)) -> Vec<Offer> {

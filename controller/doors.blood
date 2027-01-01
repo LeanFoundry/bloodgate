@@ -26,7 +26,7 @@ fn door_name(key: str) -> str {
 fn Cluster.door(cluster: Cluster, options: Options, key: str) -> Option<Service> {
     let space = options.service.split("/")[0].clone()
     let one = cluster.services.lookup("$space/${door_name(key)}")?
-    if one.metadata.annotations is .Some(notes) && notes.gateway == .Some(key.clone()) { .Some(one) } else { .None }
+    if one.metadata.note(OF_GATEWAY) == .Some(key.clone()) { .Some(one) } else { .None }
 }
 
 /// How the service of a Gateway is called in messages and among what is to be written.
@@ -116,7 +116,7 @@ fn doors(cluster: Cluster, options: Options, judged: Judged) -> Vec<Write> {
     let home = "/api/v1/namespaces/$space/services"
     let taken: Vec<u16> = [options.http_port, options.https_port].to_vec()
     // Also those of a Gateway that is not served at the moment. Its visitors must not get what belongs to another one.
-    for one in cluster.services.values_view() { if one.metadata.space == space && one.metadata.annotations is .Some(notes) && notes.gateway.is_some() {
+    for one in cluster.services.values_view() { if one.metadata.space == space && one.metadata.note(OF_GATEWAY).is_some() {
         let ports = one.inner_ports()
         for port in ports.keys() { taken.push(ports.lookup(port) ?? 0) }
     } }
@@ -158,7 +158,7 @@ fn doors(cluster: Cluster, options: Options, judged: Judged) -> Vec<Write> {
         let wishes = (cluster.gateways.lookup(one.key) ?? Gateway {}).spec.infrastructure ?? Infrastructure {}
         let noted = std.json.encode(Marks { labels: own_marks(wishes.labels), annotations: own_marks(wishes.annotations) })
         if old is .Some(old) {
-            let before_noted = (old.metadata.annotations.clone() ?? Notes {}).wanted ?? ""
+            let before_noted = old.metadata.note(WANTED) ?? ""
             let former: Marks = std.json.decode<Marks>(before_noted) ?? Marks {}
             let is_same = has.len() == wanted.len() && ((old.spec.clone() ?? ServiceSpec {}).ports ?? []).len() == wanted.len()
             for port in wanted { if !has.contains(port) { is_same = false } }
@@ -173,7 +173,7 @@ fn doors(cluster: Cluster, options: Options, judged: Judged) -> Vec<Write> {
     // What was made for a Gateway goes with it.
     for one in cluster.services.values_view() {
         if one.metadata.space != space { continue }
-        if one.metadata.annotations is .Some(notes) && notes.gateway is .Some(key) && door_name(key) == one.metadata.name && cluster.has_left(key) {
+        if one.metadata.note(OF_GATEWAY) is .Some(key) && door_name(key) == one.metadata.name && cluster.has_left(key) {
             all.push(Write { what: options.door_what(key), method: "DELETE", path: "$home/${one.metadata.name}", body: "", version: one.metadata.resource_version.clone() })
         }
     }

@@ -1,0 +1,206 @@
+/// The annotations are those of the documentation of each controller. What they should do there is what they should do here.
+namespace controller
+
+/// Says what it is about if something is not so.
+priv fn expect(is_so: bool, what: str) -> str { if is_so { "" } else { "not as expected: $what" } }
+
+priv fn paths(host: str, all: [(str, str, str)]) -> str {
+    let list: Vec<str> = []
+    for one in all { list.push("{\"path\":${std.json.encode(one.0)},\"pathType\":\"${one.1}\",\"backend\":{\"service\":{\"name\":\"${one.2}\",\"port\":{\"number\":80}}}}") }
+    "{\"host\":\"$host\",\"http\":{\"paths\":[${std.text.join(list, ",")}]}}"
+}
+
+priv fn noted(mut cluster: Cluster, name: str, notes: [(str, str)], spec: str) {
+    let all: Vec<str> = []
+    for note in notes { all.push("${std.json.encode(note.0)}:${std.json.encode(note.1)}") }
+    let one = std.json.decode<Ingress>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"creationTimestamp\":\"$name\",\"annotations\":{${std.text.join(all, ",")}}},\"spec\":{\"ingressClassName\":\"bloodgate\",$spec}}") ?? Ingress {}
+    cluster.ingresses.insert(one.metadata.key(), one)
+}
+
+priv fn service(mut cluster: Cluster, name: str, notes: str, pod: str) {
+    let service = std.json.decode<Service>("{\"metadata\":{\"name\":\"$name\",\"namespace\":\"shop\",\"annotations\":{$notes}},\"spec\":{\"ports\":[{\"name\":\"http\",\"port\":80}]}}") ?? Service {}
+    let slice = std.json.decode<Slice>("{\"metadata\":{\"name\":\"$name-x\",\"namespace\":\"shop\",\"labels\":{\"kubernetes.io/service-name\":\"$name\"}},\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[\"$pod\"]}],\"ports\":[{\"name\":\"http\",\"port\":8080}]}") ?? Slice {}
+    cluster.services.insert(service.metadata.key(), service)
+    cluster.slices.insert(slice.metadata.key(), slice)
+}
+
+priv fn stall() -> Cluster {
+    let cluster = Cluster {}
+    service(mut cluster, "web", "", "10.0.0.1")
+    service(mut cluster, "api", "", "10.0.0.2")
+    cluster
+}
+
+/// What one Ingress with these annotations makes of the path `/`, and what is said about it.
+priv fn made_of(notes: [(str, str)], path: str) -> Routes {
+    let cluster = stall()
+    noted(mut cluster, "one", notes, "\"rules\":[${paths("a.test", [(path.clone(), "Prefix", "web")])}]")
+    let made = routes(cluster, Options { folder: "/run/x" })
+    made
+}
+
+/// What is missing in the configuration for these annotations.
+priv fn lacks(notes: [(str, str)], path: str, wanted: [str]) -> str {
+    let made = made_of(notes, path)
+    for line in wanted { if !made.text.contains(line) { return "no \"$line\" in:\n${made.text}\n${made.said}" } }
+    if !made.said.is_empty() { return "${made.said}" }
+    let tried = config.check_text("routes", made.text, config.Options {})
+    if tried.is_fine() { "" } else { "${tried.problems[0].text} in:\n${made.text}" }
+}
+
+const N: str = "nginx.ingress.kubernetes.io/"
+const F: str = "nginx.org/"
+const T: str = "traefik.ingress.kubernetes.io/"
+const US: str = "leanfoundry.github.io/"
+
+test "each controller's words for https, sizes, times and protocols mean the same" {
+    assert lacks([("${N}force-ssl-redirect", "true")], "/", ["/* {\n        separate\n", "if {came} is http { redirect 308 \"https://{host}{uri}\" }", "app shop.web.80\n"]) == ""
+    assert lacks([("${F}redirect-to-https", "True")], "/", ["redirect 301 \"https://{host}{uri}\""]) == ""
+    assert lacks([("${US}https-redirect", "always"), ("${US}https-redirect-code", "307")], "/", ["redirect 307 \"https://{host}{uri}\""]) == ""
+    assert lacks([("${T}router.entrypoints", "websecure")], "/", ["if {came} is http { respond 404 }"]) == ""
+    for each in [("${N}proxy-body-size", "8m"), ("${F}client-max-body-size", "8m"), ("${US}upload", "8m")] { assert lacks([each.clone()], "/", ["        upload 8m\n"]) == "" }
+    assert lacks([("${N}proxy-body-size", "0")], "/", ["upload unlimited"]) == ""
+    assert lacks([("${N}proxy-connect-timeout", "5"), ("${N}proxy-read-timeout", "3600"), ("${N}proxy-send-timeout", "70")], "/", ["timeout connect 5\n", "timeout answer 3600\n", "timeout app-send 70\n"]) == ""
+    assert lacks([("${F}proxy-read-timeout", "20s")], "/", ["timeout answer 20s\n"]) == ""
+    assert lacks([("${N}backend-protocol", "HTTPS")], "/", ["app-certificate any\n", "app https://shop.web.80\n"]) == ""
+    assert lacks([("${N}backend-protocol", "GRPC")], "/", ["app grpc://shop.web.80\n"]) == ""
+    assert lacks([("${F}ssl-services", "api,web")], "/", ["app https://shop.web.80\n"]) == ""
+    assert lacks([("${F}grpc-services", "web")], "/", ["app grpc://shop.web.80\n"]) == ""
+    assert lacks([("${N}proxy-buffering", "off"), ("${N}proxy-request-buffering", "off")], "/", ["buffer answers off\n", "buffer requests off\n"]) == ""
+    assert lacks([("${N}upstream-vhost", "in.test"), ("${N}x-forwarded-prefix", "/x")], "/", ["app-header Host \"in.test\"\n", "app-header X-Forwarded-Prefix \"/x\"\n"]) == ""
+    assert lacks([("${F}hsts", "true"), ("${F}add-header", "X-A: b:always, X-C: d"), ("${F}proxy-set-headers", "X-E: f,X-G")], "/", ["header Strict-Transport-Security \"max-age=2592000; preload\"\n", "header X-A \"b\"\n", "header X-C \"d\"\n", "app-header X-E \"f\"\n"]) == ""
+}
+
+test "https is only asked for where there is a certificate, unless it is forced" {
+    assert expect(!made_of([("${N}ssl-redirect", "true")], "/").text.contains("redirect"), "no certificate") == ""
+    let cluster = stall()
+    cluster.secrets.insert("shop/c", std.json.decode<Secret>("{\"metadata\":{\"name\":\"c\",\"namespace\":\"shop\"},\"data\":{\"tls.crt\":\"Y2hhaW4=\",\"tls.key\":\"a2V5\"}}") ?? Secret {})
+    noted(mut cluster, "one", [("${N}ssl-redirect", "true")], "\"tls\":[{\"hosts\":[\"a.test\"],\"secretName\":\"c\"}],\"rules\":[${paths("a.test", [("/", "Prefix", "web")])}]")
+    assert expect(routes(cluster, Options { folder: "/run/x" }).text.contains("if {came} is http { redirect 308"), "a certificate") == ""
+}
+
+test "paths are rewritten as each controller does it" {
+    assert lacks([("${N}rewrite-target", "/$$2"), ("${N}use-regex", "true")], "/api(/|$$)(.*)", ["    ~* \"^/api(/|$$)(.*)\" {", "rewrite \"(?i)^/api(/|$$)(.*)\" \"/{2}\" stop\n"]) == ""
+    // Without a group, the whole path becomes the new one.
+    assert lacks([("${N}rewrite-target", "/new")], "/old", ["rewrite \"^/\" \"/new\" stop\n"]) == ""
+    assert lacks([("${F}rewrites", "serviceName=api rewrite=/no;serviceName=web rewrite=/beans/")], "/tea/", ["rewrite \"^/tea$$\" \"/beans/\" stop\n", "rewrite \"^/tea/(.*)\" \"/beans/{1}\" stop\n"]) == ""
+    assert lacks([("${US}rewrite", "/")], "/tea", ["rewrite \"^/tea/(.*)\" \"/{1}\" stop\n"]) == ""
+    assert lacks([("${N}app-root", "/shop")], "/", ["if {path} is / { redirect 302 \"/shop\" }"]) == ""
+    assert lacks([("${N}permanent-redirect", "https://b.test$$request_uri")], "/", ["redirect 301 \"https://b.test{uri}\"\n"]) == ""
+    assert lacks([("${US}redirect", "307 https://b.test{uri}")], "/", ["redirect 307 \"https://b.test{uri}\"\n"]) == ""
+}
+
+test "beside a pattern, the longest path comes first and a prefix still ends at a slash" {
+    let cluster = stall()
+    noted(mut cluster, "one", [("${N}use-regex", "true")], "\"rules\":[${paths("a.test", [("/(a|b)", "ImplementationSpecific", "web")])}]")
+    noted(mut cluster, "two", [], "\"rules\":[${paths("a.test", [("/api/v1.0", "Prefix", "api"), ("/", "Prefix", "api")])}]")
+    let text = routes(cluster, Options {}).text
+    assert expect(text.contains("    ~ \"^/api/v1\\\\.0(?:/|$$)\" app shop.api.80\n    ~* \"^/(a|b)\" {\n        separate\n        app shop.web.80\n    }\n    ~ ^/ app shop.api.80\n"), text) == ""
+    assert expect(config.check_text("routes", text, config.Options {}).is_fine(), text) == ""
+}
+
+test "who gets in is what the annotations say" {
+    assert lacks([("${N}whitelist-source-range", "10.0.0.0/8, 192.0.2.7")], "/", ["        allow 10.0.0.0/8 192.0.2.7\n"]) == ""
+    assert lacks([("${N}denylist-source-range", "192.0.2.0/24")], "/", ["        deny 192.0.2.0/24\n        allow all\n"]) == ""
+    assert lacks([("${US}allow", "10.0.0.0/8"), ("${US}deny", "10.1.0.0/16")], "/", ["        deny 10.1.0.0/16\n        allow 10.0.0.0/8\n"]) == ""
+    assert lacks([("${N}auth-url", "http://auth.sso.svc.cluster.local:4180/verify"), ("${N}auth-response-headers", "X-User, X-Mail"), ("${N}auth-signin", "https://sso.test/start?rd=$$scheme://$$host$$escaped_request_uri")], "/", ["ask \"http://auth.sso.svc.cluster.local:4180/verify\" { pass X-User X-Mail }\n", "errors 401 as 302 \"https://sso.test/start?rd={scheme}://{host}{uri.escaped}\"\n"]) == ""
+}
+
+test "passwords come from a Secret that has the label for it" {
+    let notes = [("${N}auth-type", "basic"), ("${N}auth-secret", "users"), ("${N}auth-realm", "Staff \"only\"")]
+    let closed = made_of(notes, "/")
+    assert expect(closed.text.contains("respond 503") && !closed.text.contains("app shop") && closed.said[0].contains("with the label leanfoundry.github.io/login=true"), "${closed.said}") == ""
+    let cluster = stall()
+    noted(mut cluster, "one", notes, "\"rules\":[${paths("a.test", [("/", "Prefix", "web")])}]")
+    cluster.logins.insert("shop/users", std.json.decode<Login>("{\"metadata\":{\"name\":\"users\",\"namespace\":\"shop\"},\"data\":{\"auth\":\"YTpi\"}}") ?? Login {})
+    let made = routes(cluster, Options { folder: "/run/x" })
+    assert expect(made.said.is_empty() && made.files.len() == 1 && made.files[0].chain.is_empty() && made.files[0].key == b"a:b".to_vec(), "${made.said}") == ""
+    assert expect(made.text.contains("login \"/run/x/${made.files[0].name}.key\" \"Staff \\\"only\\\"\"\n"), made.text) == ""
+}
+
+test "a rule about access that is not supported closes the path and never leaves it open" {
+    for bad in [("${N}configuration-snippet", "deny all;"), ("${N}auth-tls-secret", "shop/ca"), ("${N}auth-type", "digest"), ("${N}whitelist-source-range", "10.0.0.0/99"), ("${N}whitelist-source-range", ""), ("${N}enable-modsecurity", "true"), ("${N}auth-url", "https://$$host/oauth2/auth"), ("${N}auth-something-new", "x"), ("${F}policies", "webapp-policy"), ("nginx.com/jwt-key", "k"), ("appprotect.f5.com/app-protect-enable", "True"), ("${F}server-snippets", "x"), ("${T}router.middlewares", "shop-auth@kubernetescrd"), ("${T}router.entrypoints", "internal"), ("${T}router.tls.options", "shop-mtls@kubernetescrd"), ("${US}allow", "everybody"), ("${US}login", "gone")] {
+        let made = made_of([bad.clone()], "/")
+        assert expect(made.text.contains("respond 503") && !made.text.contains("app shop") && !made.said.is_empty() && made.said[made.said.len() - 1].ends_with("so its paths answer 503"), "${bad.0}: ${made.text} ${made.said}") == ""
+    }
+    // The same for the default backend, which has no path that could hold the rule.
+    let cluster = stall()
+    noted(mut cluster, "one", [("${N}whitelist-source-range", "10.0.0.0/8")], "\"defaultBackend\":{\"service\":{\"name\":\"web\",\"port\":{\"number\":80}}}")
+    assert expect(!routes(cluster, Options {}).text.contains("app shop"), "default backend") == ""
+}
+
+test "what is not known is named and does nothing else" {
+    let made = made_of([("${N}proxy-cookie-path", "/ /x"), ("${US}colour", "red"), ("${N}server-alias", "b.test"), ("example.com/x", "y"), ("${N}enable-modsecurity", "false")], "/")
+    assert expect(made.said == ["Ingress shop/one: the annotation \"${N}proxy-cookie-path\" is not supported and does nothing", "Ingress shop/one: the annotation \"${US}colour\" is not supported and does nothing"], "${made.said}") == ""
+    assert expect(made.text.contains("\"a.test\" {") && made.text.contains("\"b.test\" {"), made.text) == ""
+}
+
+/// A line without what stands between quotation marks.
+priv fn bare(line: str) -> str {
+    let parts = line.replace("\\\"", "").split("\"")
+    let out = ""
+    for n in 0..parts.len() { if n % 2 == 0 { out.push(parts[n]) } }
+    out
+}
+
+test "no annotation writes a line of its own" {
+    for name in ["upload", "timeout-answer", "redirect", "app-root", "rewrite", "rewrite-whole", "app-protocol", "app-certificate", "app-host", "app-headers", "headers", "hide", "cors", "cors-methods", "allow", "deny", "need", "login-title", "ask", "ask-pass", "login-page", "sticky", "pick", "member", "limit-requests", "limit-connections", "limit-status", "speed", "buffer-answers", "aliases"] {
+        for bad in ["1m\n        files /", "x\" }\nfiles /", "1m; files /", "/a } files /", "https://a.test/{file}\"", "X-A: {root} } files /", "by x } files /"] {
+            let made = made_of([("$US$name", bad.clone()), ("${US}cors", if name == "cors" { bad.clone() } else { "https://a.test" }), ("${US}login", "x")].to_vec(), "/")
+            let one = made_of([("$US$name", bad.clone())], "/")
+            for text in [made.text.clone(), one.text.clone()] {
+                for line in text.split("\n") { assert expect(!bare(line).contains("files") && !line.replace("\\{", "").contains("{file}") && !line.replace("\\{", "").contains("{root}"), "$name: $line") == "" }
+                assert expect(config.check_text("routes", text, config.Options {}).is_fine(), "$name $bad: $text") == ""
+            }
+        }
+    }
+}
+
+test "other sites may use the answers if the annotations name them" {
+    assert lacks([("${N}enable-cors", "true"), ("${N}cors-allow-origin", "https://a.test, https://*.b.test"), ("${N}cors-max-age", "60")], "/", ["if {header.origin} ~* \"^(https://a\\\\.test|https://[a-zA-Z0-9.-]+\\\\.b\\\\.test)$$\" { header Access-Control-Allow-Origin {header.origin}; header Access-Control-Allow-Credentials true; header Vary Origin; header Access-Control-Allow-Methods \"GET, PUT, POST, DELETE, PATCH, OPTIONS\"", "header Access-Control-Max-Age \"60\" }\n", "if {method} is OPTIONS and {header.access-control-request-method} { respond 204 }"]) == ""
+    let all = made_of([("${US}cors", "*")], "/").text
+    assert expect(all.contains("header Access-Control-Allow-Origin *\n") && !all.contains("Credentials"), all) == ""
+}
+
+test "visitors stay, have limits, and are shared out as the annotations say" {
+    assert lacks([("${N}affinity", "cookie"), ("${N}session-cookie-name", "route"), ("${N}session-cookie-max-age", "3600")], "/", ["group shop.web.80.for.one {\n    10.0.0.1:8080\n    sticky route 3600\n}\n", "app shop.web.80.for.one\n"]) == ""
+    assert lacks([("${F}sticky-cookie-services", "serviceName=web srv_id expires=1h path=/")], "/", ["sticky srv_id 1h\n"]) == ""
+    assert lacks([("${F}lb-method", "round_robin"), ("${F}max-conns", "5"), ("${F}max-fails", "3"), ("${F}fail-timeout", "20s")], "/", ["    10.0.0.1:8080 pause 20s limit 5 failures 3\n    pick turns\n"]) == ""
+    assert lacks([("${N}upstream-hash-by", "$$request_uri")], "/", ["pick by \"{uri}\"\n"]) == ""
+    assert lacks([("${N}limit-rps", "10"), ("${N}limit-rpm", "100"), ("${N}limit-connections", "3")], "/", ["limit 10/s per client burst 50 as shop.one.1\n", "limit 100/m per client burst 500 as shop.one.0\n", "limit 3 connections per client as shop.one.connections\n"]) == ""
+    assert lacks([("${F}limit-req-rate", "20r/s"), ("${F}limit-req-burst", "5"), ("${F}limit-req-reject-code", "503")], "/", ["limit 20/s per client burst 5 wait 5 as shop.one.0\n", "limit-status 503\n"]) == ""
+    let cluster = stall()
+    service(mut cluster, "web", "\"${T}service.sticky.cookie\":\"true\",\"${T}service.sticky.cookie.name\":\"pod\",\"${T}service.serversscheme\":\"https\"", "10.0.0.1")
+    noted(mut cluster, "one", [], "\"rules\":[${paths("a.test", [("/", "Prefix", "web")])}]")
+    let text = routes(cluster, Options {}).text
+    assert expect(text.contains("    sticky pod\n") && text.contains("app-certificate checked\n") && text.contains("app https://shop.web.80.for.one\n"), text) == ""
+}
+
+test "a canary gets its share of the visitors of the other Ingress" {
+    let cluster = stall()
+    let rules = "\"rules\":[${paths("a.test", [("/", "Prefix", "web")])}]"
+    let others = "\"rules\":[${paths("a.test", [("/", "Prefix", "api")])}]"
+    noted(mut cluster, "two", [], rules)
+    noted(mut cluster, "one", [("${N}canary", "true"), ("${N}canary-weight", "25")], others)
+    let made = routes(cluster, Options {})
+    assert expect(made.said.is_empty() && made.text.contains("group shop.web.80.with.one {\n    10.0.0.1:8080 weight 3\n    10.0.0.2:8080\n    pick turns\n}\n") && made.text.contains("app shop.web.80.with.one\n"), "${made.text} ${made.said}") == ""
+    noted(mut cluster, "one", [("${N}canary", "true"), ("${N}canary-by-header", "X-New"), ("${N}canary-by-cookie", "new")], others)
+    let chosen = routes(cluster, Options {})
+    assert expect(chosen.text.contains("        if {header.x-new} is \"always\" { app shop.api.80 }\n        else if {header.x-new} is never { app shop.web.80 }\n        else if {cookie.new} is always { app shop.api.80 }\n        else if {cookie.new} is never { app shop.web.80 }\n        else { app shop.web.80 }\n"), chosen.text) == ""
+    assert expect(config.check_text("routes", chosen.text, config.Options {}).is_fine(), chosen.text) == ""
+    let _ = cluster.ingresses.remove("shop/two")
+    let alone = routes(cluster, Options {})
+    assert expect(!alone.text.contains("app") && alone.said == ["Ingress shop/one: it is a canary, and no other Ingress has \"a.test/\""], "${alone.said}") == ""
+}
+
+test "what a master of F5 says counts for the minions of its host" {
+    let cluster = stall()
+    noted(mut cluster, "a", [("${F}mergeable-ingress-type", "master"), ("${F}policies", "only-staff")], "\"rules\":[{\"host\":\"a.test\"}]")
+    noted(mut cluster, "b", [("${F}mergeable-ingress-type", "minion")], "\"rules\":[${paths("a.test", [("/", "Prefix", "web")])}]")
+    let made = routes(cluster, Options {})
+    assert expect(!made.text.contains("app shop") && made.text.contains("respond 503"), made.text) == ""
+}
+
+test "the other form of a host sends visitors to the one that is served" {
+    assert lacks([("${N}from-to-www-redirect", "true")], "/", ["\"www.a.test\" {\n    listen 8000\n", "redirect 308 \"{came}://a.test{uri}\"\n"]) == ""
+}

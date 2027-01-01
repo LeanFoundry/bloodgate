@@ -7,15 +7,12 @@ pub struct Labels {
     @std.Json(rename: "kubernetes.io/service-name") pub service: Option<str> = .None
 }
 
-@derive(std.Json, std.Eq, std.Default)
-pub struct Notes {
-    /// How a class was written before there was a field for it.
-    @std.Json(rename: "kubernetes.io/ingress.class") pub class: Option<str> = .None
-    /// The Gateway that a service was made for, as `namespace/name`.
-    @std.Json(rename: "leanfoundry.github.io/gateway") pub gateway: Option<str> = .None
-    /// The labels and annotations that the Gateway wants on it.
-    @std.Json(rename: "leanfoundry.github.io/wanted") pub wanted: Option<str> = .None
-}
+/// How a class was written before there was a field for it.
+const OLD_CLASS: str = "kubernetes.io/ingress.class"
+/// The Gateway that a service was made for, as `namespace/name`.
+const OF_GATEWAY: str = "leanfoundry.github.io/gateway"
+/// The labels and annotations that the Gateway wants on it.
+const WANTED: str = "leanfoundry.github.io/wanted"
 
 @derive(std.Json, std.Eq, std.Default)
 pub struct Meta {
@@ -27,7 +24,7 @@ pub struct Meta {
     /// Which edition of the wishes this is.
     pub generation: i64 = 0
     pub labels: Option<Labels> = .None
-    pub annotations: Option<Notes> = .None
+    pub annotations: Option<Map<str, str>> = .None
 }
 
 /// A port of a service, by its name or its number.
@@ -161,12 +158,20 @@ pub struct Secret {
     pub data: Option<Pair> = .None
 }
 
+/// Names and passwords for visitors, in base64.
+@derive(std.Json, std.Eq, std.Default)
+pub struct Login {
+    pub metadata: Meta = Meta {}
+    pub data: Option<Map<str, str>> = .None
+}
+
 /// Everything that is known about a cluster. The keys are `namespace/name`.
 pub struct Cluster {
     pub ingresses: Map<str, Ingress> = Map.new()
     pub services: Map<str, Service> = Map.new()
     pub slices: Map<str, Slice> = Map.new()
     pub secrets: Map<str, Secret> = Map.new()
+    pub logins: Map<str, Login> = Map.new()
     pub classes: Map<str, GatewayClass> = Map.new()
     pub gateways: Map<str, Gateway> = Map.new()
     pub http_routes: Map<str, HttpRoute> = Map.new()
@@ -179,5 +184,8 @@ pub struct Cluster {
     /// Why the certificate in a Secret cannot be used.
     pub refused: Map<str, str> = Map.new()
 }
+
+/// What an annotation says, or nothing.
+fn Meta.note(meta: Meta, name: str) -> Option<str> { if meta.annotations is .Some(notes) { notes.lookup(name) } else { .None } }
 
 pub fn Meta.key(meta: Meta) -> str { "${meta.space}/${meta.name}" }

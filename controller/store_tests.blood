@@ -43,6 +43,7 @@ test "requests say where a list goes on and where a watch begins" {
     assert Kind.Services.path("", "", .None) == "/api/v1/services?limit=500"
     assert Kind.Ingresses.path("shop", "a+b=", .None) == "/apis/networking.k8s.io/v1/namespaces/shop/ingresses?limit=500&continue=a%2Bb="
     assert Kind.Secrets.path("shop", "", .Some("7")) == "/api/v1/namespaces/shop/secrets?fieldSelector=type%3Dkubernetes.io%2Ftls&watch=true&allowWatchBookmarks=true&timeoutSeconds=240&resourceVersion=7"
+    assert Kind.Logins.path("", "", .None) == "/api/v1/secrets?labelSelector=leanfoundry.github.io/login=true&limit=500"
     assert Kind.Slices.path("", "", .None) == "/apis/discovery.k8s.io/v1/endpointslices?limit=500"
 }
 
