@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bloodgate: a small, fast gateway for Kubernetes and Linux servers</title>
-<meta name="description" content="A Kubernetes gateway for the Gateway API and Ingress, and a web server and reverse proxy for a single Linux server. One 5.8 MB program, written in Blood and inspired by jetgate.">
+<meta name="description" content="A Kubernetes gateway for the Gateway API and Ingress, and a web server and reverse proxy for a single Linux server. One 5.5 MB program, written in Blood and inspired by jetgate.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%238c1028'/%3E%3Cpath d='M8 26V15a8 8 0 0 1 16 0v11h-5V15a3 3 0 0 0-6 0v11z' fill='%23fff'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="font.css">
 <link rel="stylesheet" href="site.css">
@@ -17,13 +17,13 @@
   <a class="home ts-title" rel="home" href="./">bloodgate</a>
   <nav aria-label="Links"><a href="https://github.com/LeanFoundry/bloodgate">GitHub</a><a href="https://leanfoundry.github.io/">Lean Foundry</a></nav>
 </header>
-<nav id="side" aria-label="Contents"><a href="#kubernetes">Kubernetes gateway</a><a href="#ingress">Coming from Ingress</a><a href="#deploy">Set it up in a cluster</a><a href="#website">Website and API</a><a href="#install">Install on Linux</a><a href="#mistakes">Mistakes explained</a><a href="#benchmarks">Benchmarks</a><a href="#method">How it was measured</a><a href="#functions">What it does</a><a href="#missing">What is missing</a><a href="#jetgate">Inspired by jetgate</a></nav>
+<nav id="side" aria-label="Contents"><a href="#kubernetes">Kubernetes gateway</a><a href="#ingress">Coming from Ingress</a><a href="#certificates">Certificates</a><a href="#compare">NGINX, Traefik, bloodgate</a><a href="#deploy">Set it up in a cluster</a><a href="#website">Website and API</a><a href="#install">Install on Linux</a><a href="#mistakes">Mistakes explained</a><a href="#benchmarks">Benchmarks</a><a href="#method">How it was measured</a><a href="#functions">What it does</a><a href="#missing">What is missing</a><a href="#jetgate">Inspired by jetgate</a></nav>
 <main id="main">
 <section class="open">
   <div class="offer">
     <div>
       <h1 class="ts-title">A small, fast gateway for your cluster or your server</h1>
-      <p>One 5.8 MB program: a gateway for Kubernetes, or a web server for a single Linux machine.</p>
+      <p>One 5.5 MB program: a gateway for Kubernetes, or a web server for a single Linux machine.</p>
       <div class="act"><a class="button" href="#deploy">Set it up in Kubernetes</a><a class="button quiet" href="#install">Install on Linux</a></div>
     </div>
     <div class="art"><svg class="" viewBox="0 0 720 520" role="img" aria-label="Visitors reach bloodgate at the edge of the cluster. It sends /api to the service api, and all other paths to the service frontend.">
@@ -85,41 +85,109 @@
     <ul class="key"><li><i></i>40 core tests</li><li><i class="more"></i>14 for the optional features it has</li></ul></div>
   </div>
   <div class="two">
-    <div><h3>Works today</h3><ul class="ticks"><li>Choose by host, path, header, query parameter and method</li><li>Divide requests by weight</li><li>Redirects, also from HTTP to HTTPS with a Gateway</li><li>Set, add and remove request headers</li><li>WebSocket</li><li>Services in other namespaces, with a ReferenceGrant</li></ul></div>
+    <div><h3>Works today</h3><ul class="ticks"><li>Choose by host, path, header, query parameter and method</li><li>Divide requests by weight</li><li>Redirects, also from HTTP to HTTPS with a Gateway</li><li>Set, add and remove request headers</li><li>WebSocket</li><li>Services in other namespaces, with a ReferenceGrant</li><li>Certificates ordered for a listener that asks for one</li></ul></div>
     <div><h3>Not there yet</h3><ul class="ticks no"><li>HTTPS or gRPC from the gateway to applications</li><li>Rewrites of paths and hosts</li><li>Timeouts, mirrors and CORS in a route</li><li>Changes to response headers</li><li>GRPCRoute, TCPRoute and TLSRoute</li><li>Services of the type ExternalName</li></ul><p class="note">An HTTPRoute that asks for an optional part bloodgate does not have, such as a rewrite, is not accepted. Its status says why.</p></div>
   </div>
   <div id="ingress">
     <h3 class="sub">Coming from Ingress</h3>
+    <p class="lead">Keep your Ingress. bloodgate understands the annotations of other controllers, so often only the class changes.</p>
     <div class="split even">
-      <p>A Gateway and an HTTPRoute replace it. The Gateway has the port and the certificate, the HTTPRoute has the hosts, paths and services. Weights, redirects and request headers are fields of the route, not annotations. The official <a href="https://gateway-api.sigs.k8s.io/guides/getting-started/migrating-from-ingress/">migration guide</a> shows how, and <a href="https://github.com/kubernetes-sigs/ingress2gateway">ingress2gateway</a> converts what you have.</p>
-      <p>Until then, bloodgate also serves Ingresses with <code>ingressClassName: bloodgate</code>. It ignores their annotations without a message, and does not send visitors from HTTP to HTTPS.</p>
+      <div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Ingress of the example"><code><b>apiVersion</b>: networking.k8s.io/v1
+<b>kind</b>: Ingress
+<b>metadata</b>:
+  <b>name</b>: shop
+  <b>namespace</b>: shop
+  <b>annotations</b>:
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: 20m
+<b>spec</b>:
+  <b>ingressClassName</b>: bloodgate  # was nginx
+  <b>tls</b>: [{<b>hosts</b>: [shop.example.com]}]
+  <b>rules</b>:
+    - <b>host</b>: shop.example.com
+      <b>http</b>:
+        <b>paths</b>:
+          - <b>path</b>: /
+            <b>pathType</b>: Prefix
+            <b>backend</b>: {<b>service</b>: {<b>name</b>: frontend, <b>port</b>: {<b>number</b>: 80}}}</code></pre></div></div>
+      <dl class="notes dialects">
+        <div><dt><code>nginx.ingress.kubernetes.io/</code></dt><dd>ingress-nginx, which the Kubernetes project <a href="https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/">retired in March 2026</a></dd></div>
+        <div><dt><code>nginx.org/</code> and <code>nginx.com/</code></dt><dd>NGINX Ingress Controller by F5</dd></div>
+        <div><dt><code>traefik.ingress.kubernetes.io/</code></dt><dd>Traefik, at an Ingress or a service</dd></div>
+        <div><dt><code>leanfoundry.github.io/</code></dt><dd>bloodgate’s own, <a href="https://github.com/LeanFoundry/bloodgate/blob/main/kubernetes/README.md#annotations-of-an-ingress">all in one list</a></dd></div>
+      </dl>
+    </div>
+    <div class="two">
+      <div><h3>What annotations can ask for</h3><ul class="ticks"><li>Redirects, rewrites and regular expressions</li><li>Body sizes, timeouts and buffering</li><li>HTTPS and gRPC to applications</li><li>CORS and headers</li><li>Address lists, passwords and login services</li><li>Limits, sticky sessions and canary releases</li></ul></div>
+      <div><h3>What happens to the others</h3><ul class="ticks no"><li>An annotation that bloodgate does not know does nothing, and the log names it.</li><li>If it may be about who gets in, such as a snippet, a middleware or a policy, its paths answer 503 until you remove it.</li></ul></div>
     </div>
   </div>
 </section>
 
-<section id="deploy" class="tint">
+<section id="certificates" class="certs">
+  <h2 class="ts-title">Delete the application, keep the certificate</h2>
+  <p class="lead">bloodgate orders certificates from Let’s Encrypt and keeps each one in the namespace <code>blood-certs</code>. An application that you delete and create again has the same certificate at once, without a new order.</p>
+  <div class="art"><svg class="store" viewBox="0 0 1400 400" role="img" aria-label="Three moments. First the namespace shop runs and its certificate lies in blood-certs. Then shop is deleted and the certificate stays. Then shop is created again and uses the same certificate.">
+<g transform="translate(0 0)"><text class="when" x="0" y="30">You deploy</text>
+<rect class="space " x="0" y="56" width="420" height="116" rx="16"/><text class="name " x="26" y="96">shop</text><text class="" x="26" y="134">shop.example.com</text></g><g transform="translate(490 0)"><text class="when" x="0" y="30">You delete the namespace</text>
+<rect class="space gone" x="0" y="56" width="420" height="116" rx="16"/><text class="name gone" x="26" y="96">shop</text><text class="gone" x="26" y="134">nothing left</text></g><g transform="translate(980 0)"><text class="when" x="0" y="30">You deploy it again</text>
+<rect class="space " x="0" y="56" width="420" height="116" rx="16"/><text class="name " x="26" y="96">shop</text><text class="" x="26" y="134">shop.example.com</text></g>
+<path class="lead-in" d="M210 262V172M1190 262V172"/><rect class="keep" x="0" y="262" width="1400" height="130" rx="16"/><path class="lead-in" d="M210 318H1190"/>
+<text class="name in" x="26" y="300">blood-certs</text><g transform="translate(210 318)"><path class="ribbon" d="M-15 20L-21 62L0 48L21 62L15 20z"/><circle class="seal" r="30"/><path class="tick" d="M-12 1l8 9 17-19"/></g><g transform="translate(700 318)"><path class="ribbon" d="M-15 20L-21 62L0 48L21 62L15 20z"/><circle class="seal" r="30"/><path class="tick" d="M-12 1l8 9 17-19"/></g><g transform="translate(1190 318)"><path class="ribbon" d="M-15 20L-21 62L0 48L21 62L15 20z"/><circle class="seal" r="30"/><path class="tick" d="M-12 1l8 9 17-19"/></g><text class="in" x="256" y="362">ordered once</text><text class="in" x="746" y="362">still there</text><text class="in" x="1236" y="362">used again</text></svg></div>
+  <div class="split even">
+    <div><h3>In a cluster</h3><p>After <a href="#deploy">the setup</a>, these commands add the part that orders, and let the servers use its certificates. Then every host under <code>tls</code> of an Ingress without a Secret gets one.</p><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to add certificates"><code>for file in certificates bloodgate; do
+  sed -e &#x27;s#image: bloodgate#image: registry.example.com/bloodgate:0.5.0#&#x27; \
+      -e &#x27;s#\[ingress,#[ingress, --certificates, blood-certs,#&#x27; \
+      kubernetes/$file.yaml | kubectl apply -f -
+done</code></pre></div></div>
+    <div><h3>At a Gateway</h3><p>A listener asks for a certificate with an option. Port 80 has to be there too, because the issuer checks the host through it.</p><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Listener of the example"><code>- <b>name</b>: https
+  <b>hostname</b>: shop.example.com
+  <b>port</b>: 443
+  <b>protocol</b>: HTTPS
+  <b>tls</b>: {<b>options</b>: {leanfoundry.github.io/certificate: order}}
+- {<b>name</b>: http, <b>port</b>: 80, <b>protocol</b>: HTTP}</code></pre></div></div>
+  </div>
+  <div class="split even alone">
+    <div><h3>On one server, without Kubernetes</h3><p>One line orders and renews the certificates of all sites, and visitors of port 80 are sent to HTTPS.</p></div>
+    <div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Configuration"><code><b>certificates</b> letsencrypt me@example.com
+
+example.com {
+<b>    files</b> /var/www/app
+}</code></pre></div>
+  </div>
+</section>
+
+<section id="compare" class="tint">
+  <h2 class="ts-title">NGINX, Traefik and bloodgate in a cluster</h2>
+  <p class="lead">NGINX here is F5’s NGINX Ingress Controller, which is maintained. It is not <span class="whole">ingress-nginx</span>, which is retired.</p>
+  <div class="scroll" tabindex="0" role="region" aria-label="Comparison"><table class="rivals"><thead><tr><td></td><th scope="col">bloodgate <small>0.5.0</small></th><th scope="col">NGINX Ingress Controller <small>5.8.2, by F5</small></th><th scope="col">Traefik <small>3.8</small></th></tr></thead>
+  <tbody><tr><th class="of" scope="rowgroup" colspan="4">Routes</th></tr><tr><th scope="row">Ingress annotations</th><td class="y us"><span>Its own, and those of ingress-nginx, F5 and Traefik</span></td><td class="p"><span>Its own</span></td><td class="y"><span>Its own, and many of ingress-nginx</span></td></tr><tr><th scope="row">Gateway API</th><td class="p us"><span>HTTPRoute</span></td><td class="p"><span>In another project, NGINX Gateway Fabric</span></td><td class="y"><span>HTTPRoute, GRPCRoute, TCPRoute and TLSRoute</span></td></tr><tr><th scope="row">TCP and UDP</th><td class="n us"><span>No</span></td><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td></tr><tr><th scope="row">HTTP/3</th><td class="n us"><span>No</span></td><td class="n"><span>Not in its documentation</span></td><td class="y"><span>Yes, if you switch it on</span></td></tr></tbody><tbody><tr><th class="of" scope="rowgroup" colspan="4">Certificates</th></tr><tr><th scope="row">Let’s Encrypt</th><td class="y us"><span>Built in, for any number of servers</span></td><td class="p"><span>With cert-manager</span></td><td class="p"><span>Built in for one instance; for more, cert-manager or Traefik Enterprise</span></td></tr><tr><th scope="row">Names with a star</th><td class="n us"><span>No</span></td><td class="p"><span>With cert-manager</span></td><td class="y"><span>Yes</span></td></tr><tr><th scope="row">Where they are kept</th><td class="f us"><span>As Secrets in a namespace of their own</span></td><td class="f"><span>As Secrets, by cert-manager</span></td><td class="f"><span>In a file, acme.json</span></td></tr></tbody><tbody><tr><th class="of" scope="rowgroup" colspan="4">In use</th></tr><tr><th scope="row">Public container image</th><td class="n us"><span>No, you build it</span></td><td class="y"><span>Yes</span></td><td class="y"><span>Yes</span></td></tr><tr><th scope="row">Paid support</th><td class="n us"><span>No</span></td><td class="y"><span>With NGINX Plus</span></td><td class="y"><span>From Traefik Labs</span></td></tr><tr><th scope="row">License</th><td class="f us"><span>Apache 2.0</span></td><td class="f"><span>Apache 2.0; NGINX Plus is closed</span></td><td class="f"><span>MIT</span></td></tr></tbody></table></div>
+  <p class="note">From the documentation of each project, read on 2027-01-01: <a href="https://docs.nginx.com/nginx-ingress-controller/">NGINX Ingress Controller</a>, <a href="https://doc.traefik.io/traefik/">Traefik</a>. For speed and memory, see the <a href="#benchmarks">benchmarks</a>. They ran nginx itself, not the controller.</p>
+</section>
+
+<section id="deploy">
   <h2 class="ts-title">Set it up in a cluster</h2>
   <ol class="steps">
-    <li><div><h3>Build the image</h3><p>There is no public image yet. Use the name of your own registry in place of registry.example.com.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to build the image"><code>git clone --branch v0.4.0 https://github.com/LeanFoundry/bloodgate
+    <li><div><h3>Build the image</h3><p>There is no public image yet. Use the name of your own registry in place of registry.example.com.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to build the image"><code>git clone --branch v0.5.0 https://github.com/LeanFoundry/bloodgate
 cd bloodgate
-release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.4.0
-curl -LO $release/bloodgate_v0.4.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
+release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.5.0
+curl -LO $release/bloodgate_v0.5.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
-mkdir -p build &amp;&amp; cp bloodgate_v0.4.0_linux_amd64/bloodgate build/
-docker build -f kubernetes/Dockerfile -t registry.example.com/bloodgate:0.4.0 .
-docker push registry.example.com/bloodgate:0.4.0</code></pre></div></li>
+tar -xzf bloodgate_v0.5.0_linux_amd64.tar.gz
+mkdir -p build &amp;&amp; cp bloodgate_v0.5.0_linux_amd64/bloodgate build/
+docker build -f kubernetes/Dockerfile -t registry.example.com/bloodgate:0.5.0 .
+docker push registry.example.com/bloodgate:0.5.0</code></pre></div></li>
     <li><div><h3>Add the Gateway API</h3><p>If your cluster has it already, skip this step: the command changes it for the whole cluster.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Command to add the Gateway API"><code>release=https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1
 kubectl apply --server-side -f $release/standard-install.yaml</code></pre></div></li>
     <li><div><h3>Start bloodgate</h3><p>It runs without root, in the namespace <code>bloodgate</code>. For Ingresses, use <code>ingressClassName: bloodgate</code>.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to start bloodgate"><code>kubectl apply -f kubernetes/gateway-class.yaml
-sed &#x27;s#image: bloodgate#image: registry.example.com/bloodgate:0.4.0#&#x27; \
+sed &#x27;s#image: bloodgate#image: registry.example.com/bloodgate:0.5.0#&#x27; \
     kubernetes/bloodgate.yaml | kubectl apply -f -</code></pre></div></li>
     <li><div><h3>Add your routes</h3><p>With both parts of the example above saved in <code>shop.yaml</code>. The namespace, the Secret and the three services have to exist.</p></div><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to add the routes"><code>kubectl apply -f shop.yaml
 kubectl get gateway,httproute --namespace shop</code></pre></div></li>
   </ol>
 </section>
 
-<section id="website">
+<section id="website" class="tint">
   <div class="split even intro">
     <div><h2 class="ts-title">A website and its API on one server</h2>
     <p class="lead">Nine lines serve the files of a frontend and pass <code>/api/</code> on to an application.</p></div>
@@ -149,11 +217,11 @@ example.com/api/users on port 80
   answer    app 127.0.0.1:3000</code></pre></div></div>
   </div>
   <div id="install" class="split">
-    <div><h3>Install</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to install"><code>release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.4.0
-curl -LO $release/bloodgate_v0.4.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
+    <div><h3>Install</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to install"><code>release=https://github.com/LeanFoundry/bloodgate/releases/download/v0.5.0
+curl -LO $release/bloodgate_v0.5.0_linux_amd64.tar.gz -LO $release/SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.4.0_linux_amd64/bloodgate /usr/local/bin/</code></pre></div><p class="note">Needs glibc 2.36 or newer, as in Debian 12 or Ubuntu 24.04, and an x86-64 processor from Intel Haswell or AMD Zen on. Or <a href="https://github.com/LeanFoundry/bloodgate#build">build it yourself</a>.</p></div>
+tar -xzf bloodgate_v0.5.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.5.0_linux_amd64/bloodgate /usr/local/bin/</code></pre></div><p class="note">Needs glibc 2.36 or newer, as in Debian 12 or Ubuntu 24.04, and an x86-64 processor from Intel Haswell or AMD Zen on. Or <a href="https://github.com/LeanFoundry/bloodgate#build">build it yourself</a>.</p></div>
     <div><h3>Check and start</h3><div class="code"><button type=button class=copy>Copy</button><pre tabindex="0" aria-label="Commands to start"><code>bloodgate check site.conf
 bloodgate site.conf</code></pre></div><p class="note">Port 80 needs root.</p></div>
   </div>
@@ -214,20 +282,20 @@ bloodgate site.conf</code></pre></div><p class="note">Port 80 needs root.</p></d
 <section id="functions">
   <h2 class="ts-title">What it does</h2>
   <dl class="facts">
-    <div><dt>Visitors</dt><dd>HTTP/2 (all 147 cases of <a href="https://github.com/summerwind/h2spec">h2spec</a> pass), TLS 1.2 and 1.3 with your own certificates, client certificates, PROXY protocol</dd></div>
+    <div><dt>Visitors</dt><dd>HTTP/2 (all 147 cases of <a href="https://github.com/summerwind/h2spec">h2spec</a> pass), TLS 1.2 and 1.3, certificates from Let’s Encrypt or your own, client certificates, PROXY protocol</dd></div>
     <div><dt>Files</dt><dd>Ranges, conditional requests, folder listings, gzip and Brotli, text replacement</dd></div>
     <div><dt>Applications</dt><dd>gRPC, WebSocket, streams, HTTPS, the least busy address first, second tries, health checks, queues, sticky sessions</dd></div>
     <div><dt>Access</dt><dd>Address lists, htpasswd logins, signed links, a login service, limits for requests and connections</dd></div>
     <div><dt>Operation</dt><dd>Metrics for Prometheus, also per worker, access logs in your own format, reload, and a restart into a new version in the same process</dd></div>
   </dl>
-  <p class="note">This is what a configuration file can say. In a cluster, routes can use <a href="#kubernetes">the part listed there</a>.</p>
+  <p class="note">This is what a configuration file can say. In a cluster, routes and annotations can use <a href="#kubernetes">the part listed there</a>.</p>
 </section>
 
 <section id="missing" class="tint">
   <h2 class="ts-title">What is missing</h2>
   <dl class="facts">
     <div><dt>HTTP/3</dt><dd>Visitors get HTTP/2 or HTTP/1.1.</dd></div>
-    <div><dt>Automatic certificates</dt><dd>You have to bring and renew your own.</dd></div>
+    <div><dt>Certificates for names with a star</dt><dd>They need an order through DNS. bloodgate only knows the one through port 80.</dd></div>
     <div><dt>zstd</dt><dd>The language knows the line, but the server refuses to start with it.</dd></div>
     <div><dt>Encrypted connections that outlive a reload</dt><dd>They close after their running requests, and clients connect again. HTTP/1.1 gets 5 seconds for one more request.</dd></div>
     <div><dt>A security audit</dt><dd>Nobody outside the project has reviewed the code.</dd></div>
@@ -238,8 +306,8 @@ bloodgate site.conf</code></pre></div><p class="note">Port 80 needs root.</p></d
   <h2 class="ts-title">Inspired by jetgate</h2>
   <p class="lead"><a href="https://github.com/blackshrub/jetgate">jetgate</a> is a web server in Rust, and it came first. bloodgate takes over its configuration language and its way to explain mistakes, and much of the code is translated from it. The server around that is a new design.</p>
   <div class="split even">
-  <table><thead><tr><td></td><th scope="col">bloodgate</th><th scope="col">jetgate</th></tr></thead><tbody><tr><th scope="row">Code without tests</th><td>25,030 lines</td><td>66,798 lines</td></tr><tr><th scope="row">Program</th><td>5.8 MB</td><td>18.2 MB</td></tr><tr><th scope="row">Build from nothing</th><td>40 s, with BoringSSL</td><td>108 s</td></tr><tr><th scope="row">Build after changing one line</th><td>3.3 s</td><td>68 s</td></tr></tbody></table>
-  <div><p class="note">jetgate is larger because it does far more: automatic certificates, HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need those, <a href="https://jetgate.io">use jetgate</a>. Measured with 8 build jobs at jetgate’s commit 017d456 of 2026-12-28. We have not compared the speed of the two servers in these tests.</p>
+  <table><thead><tr><td></td><th scope="col">bloodgate</th><th scope="col">jetgate</th></tr></thead><tbody><tr><th scope="row">Code without tests</th><td>27,226 lines</td><td>66,798 lines</td></tr><tr><th scope="row">Program</th><td>5.5 MB</td><td>18.2 MB</td></tr><tr><th scope="row">Build from nothing</th><td>40 s, with BoringSSL</td><td>108 s</td></tr><tr><th scope="row">Build after changing one line</th><td>3.3 s</td><td>68 s</td></tr></tbody></table>
+  <div><p class="note">jetgate is larger because it does far more: HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need those, <a href="https://jetgate.io">use jetgate</a>. Measured with 8 build jobs at jetgate’s commit 017d456 of 2026-12-28. The build times of bloodgate are those of version 0.4.0. We have not compared the speed of the two servers in these tests.</p>
   <p class="note">bloodgate is an independent project, not maintained or endorsed by jetgate’s authors. That commit was under the Apache License 2.0; nothing comes from later versions, which have another license.</p></div></div>
 </section>
 </main>

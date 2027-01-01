@@ -123,3 +123,23 @@ footer a{text-decoration-color:#ffffff80}
 @media(max-width:1099px){.versus{grid-template-columns:repeat(2,minmax(0,1fr))}.nav-open #side{box-shadow:0 0 0 100vmax #1b151966}.grid.three{grid-template-columns:minmax(0,1fr)}.steps li{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:800px){.example+.split>div+div{margin-top:2.5rem}.offer,.split,.split.even,.proof,.two,.grid,.versus{grid-template-columns:minmax(0,1fr)}.facts{columns:1}.art .wide{display:none}.art .tall{display:block;max-width:26rem}.art svg:not(.setup),.app{font-size:28px}.tests{grid-template-columns:repeat(9,minmax(0,1fr))}.steps li{padding-left:3.9rem}.top{gap:1rem;padding:0 1rem}.top nav a+a{display:none}pre{font-size:.875rem;padding:1.1rem}.code:has(.copy) pre{padding-top:3.4rem}.night pre{font-size:.8rem}.pick legend{float:none}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.cells{animation:none}}
+
+/* Certificates: what stays when the application goes. */
+.store{margin:.5rem 0 3.5rem}.art .store{fill:var(--ink);font-size:21px}.store .when{font-size:25px;font-weight:600}.store .name{font-weight:600}
+.store .space{fill:var(--paper)}.store .space.gone{fill:none;stroke:var(--other);stroke-width:2;stroke-dasharray:7 8}.store text.gone{fill:var(--soft)}
+.keep{fill:var(--blood)}.store .in{fill:#fff}.lead-in{fill:none;stroke:#e8475f;stroke-width:7}.seal{fill:#fff}.ribbon{fill:#f6c9d1}.tick{fill:none;stroke:var(--blood);stroke-width:6;stroke-linecap:round;stroke-linejoin:round}
+.certs .split p{margin:.4rem 0 1rem;color:var(--soft)}
+.dialects{margin:0;grid-template-columns:1fr;gap:1.6rem;align-content:center}.dialects dd{max-width:none}
+/* The comparison. The mark before each answer says it at a glance. */
+.scroll{overflow-x:auto}
+.rivals{width:100%;min-width:60rem;border-collapse:separate;border-spacing:0;table-layout:fixed;font-size:1.05rem;line-height:1.4}
+.rivals th,.rivals td{text-align:left;vertical-align:top;padding:.85rem 1.25rem;border:0;font-weight:400}
+.rivals tr>:first-child{width:17%;padding-left:0}
+.rivals thead th{font-size:1.3rem;font-weight:600;vertical-align:bottom}.rivals small{display:block;font-size:1rem;font-weight:400;color:var(--soft)}
+.rivals thead th:nth-child(2){background:var(--blood);color:#fff;border-radius:.8rem .8rem 0 0}.rivals thead th:nth-child(2) small{color:#f0cdd4}
+.rivals .of{font-weight:600;font-size:1.15rem;padding-top:1.9rem;color:var(--blood)}
+.rivals tr:not(:first-child)>*{border-top:1px solid var(--line)}
+.rivals tbody td{position:relative;padding-left:3.1rem}.rivals td.us{background:#fff}
+.rivals tbody td::before{content:"";position:absolute;left:1.35rem;top:1.05rem;width:1rem;height:1rem;border-radius:50%;border:3px solid var(--vein)}
+.rivals .y::before{background:var(--vein)}.rivals .p::before{background:linear-gradient(90deg,var(--vein) 50%,transparent 50%)}.rivals .n::before{border-color:var(--other)}
+.rivals td.f{padding-left:1.25rem}.rivals td.f::before{display:none}.whole{white-space:nowrap}.dialects{align-self:center}.certs .alone{align-items:center;margin-top:3.5rem}
