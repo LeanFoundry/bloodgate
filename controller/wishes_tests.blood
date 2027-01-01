@@ -214,3 +214,19 @@ test "a service that stands for a host elsewhere only counts if it is allowed" {
     let open = routes(cluster, Options { has_external: true })
     assert expect(open.said.is_empty() && open.text.contains("group shop.away.80 {\n    api.example.com:80\n}\n") && open.text.contains("/* app shop.away.80\n"), open.text) == ""
 }
+
+test "the examples in kubernetes/README.md are understood" {
+    let examples = [
+        ("https-redirect", "true"), ("https-redirect-code", "301"), ("schemes", "https"), ("redirect", "301 https://example.com{uri}"), ("app-root", "/shop"),
+        ("www", "true"), ("aliases", "a.example.com, b.example.com"), ("rewrite", "/"), ("rewrite-whole", "/index.php"), ("path-regex", "any-case"), ("path-regex", "exact"),
+        ("upload", "20m"), ("upload", "unlimited"), ("timeout-connect", "60s"), ("timeout-answer", "60s"), ("timeout-send", "60s"), ("app-protocol", "https"), ("app-protocol", "grpcs"),
+        ("app-certificate", "checked"), ("app-host", "internal.example.com"), ("app-headers", "X-From: gate"), ("headers", "X-From: gate"), ("hide", "Server, X-Powered-By"),
+        ("cors", "https://app.example.com"), ("allow", "10.0.0.0/8, 192.0.2.7"), ("deny", "10.0.0.0/8, 192.0.2.7"), ("ask", "http://auth.sso.svc.cluster.local/verify"), ("need", "any"),
+        ("limit-requests", "10/s burst 20"), ("speed", "500KB after 1MB"), ("sticky", "shop-server 1h"), ("pick", "turns"), ("pick", "random"), ("pick", "by {client}"),
+        ("member", "limit 100 slow-start 30s"), ("buffer-requests", "off"), ("buffer-answers", "off")
+    ]
+    for (name, value) in examples {
+        let made = made_of([("$US$name", value.clone())], "/")
+        assert expect(made.said.len() == 0 && !made.text.contains("respond 503"), "$name: ${made.said}") == ""
+    }
+}

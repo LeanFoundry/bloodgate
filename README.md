@@ -38,13 +38,13 @@ and [bench](bench/README.md) has the scripts.
 
 You need Linux on x86-64 (Intel Haswell, AMD Zen or newer) with glibc 2.36 or
 newer: Debian 12, Ubuntu 24.04 and later. Download
-`bloodgate_v0.4.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
+`bloodgate_v0.5.0_linux_amd64.tar.gz` and `SHA256SUMS` from the
 [latest release](https://github.com/LeanFoundry/bloodgate/releases/latest), then:
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf bloodgate_v0.4.0_linux_amd64.tar.gz
-sudo install -m755 bloodgate_v0.4.0_linux_amd64/bloodgate /usr/local/bin/
+tar -xzf bloodgate_v0.5.0_linux_amd64.tar.gz
+sudo install -m755 bloodgate_v0.5.0_linux_amd64/bloodgate /usr/local/bin/
 ```
 
 ## Use
@@ -65,6 +65,21 @@ http://example.com {
 
 `ready-made` sends `style.css.gz` or `style.css.br` if it lies next to `style.css`.
 
+For HTTPS, say who issues the certificate, and leave out `http://`:
+
+```
+certificates letsencrypt me@example.com
+
+example.com {
+    files /var/www/app
+}
+```
+
+The server orders the certificate, renews it in time, and sends visitors from HTTP to HTTPS. The name has to lead to this
+server, and ports 80 and 443 have to be open. `zerossl`, `google` and the address of any ACME directory work too. To try it
+out, use `letsencrypt-staging`: its limits are wide, and no browser trusts its certificates. `bloodgate status` says what
+went wrong with an order.
+
 ```sh
 bloodgate check site.conf                              # finds mistakes, and says what to write instead
 bloodgate explain http://example.com/api/users site.conf  # says what answers an address
@@ -84,14 +99,16 @@ bloodgate help pause                                   # explains one command
   connections, WebSocket, streamed answers, HTTPS to the application.
 - HTTP/2 for visitors, with priorities and WebSocket.
 - gRPC to applications (`app grpc://` and `grpcs://`). Many calls share a connection, and faults have a status of gRPC.
-- HTTPS for visitors: TLS 1.2 and 1.3 with your own certificates, client certificates,
-  session resumption, X25519MLKEM768.
+- HTTPS for visitors: TLS 1.2 and 1.3, client certificates, session resumption, X25519MLKEM768.
+- Certificates from Let's Encrypt and other ACME issuers, ordered and renewed by the server, or your own.
 - Access: address lists, htpasswd logins, signed links, questions to a login
   service, limits for requests and connections.
 - Groups of applications: the one with the fewest active requests is next, health checks, limits per application, queues,
   sticky sessions, and `bloodgate apps`, `pause` and `resume` to take one out while visitors go on with the others.
-- Kubernetes: a controller for Ingress and the Gateway API (Gateway, HTTPRoute, ReferenceGrant), in [kubernetes](kubernetes/bloodgate.yaml).
-  It passes the official conformance tests of Gateway API 1.7.1 for HTTP: all 40 core tests, and the 14 for the optional features that it has.
+- Kubernetes: a controller for Ingress and the Gateway API (Gateway, HTTPRoute, ReferenceGrant). It understands the annotations of
+  ingress-nginx, F5 NGINX and Traefik, and can order certificates, which outlive the namespace they are for: see
+  [kubernetes](kubernetes/README.md). On 2026-12-29 it passed the official conformance tests of Gateway API 1.7.1 for HTTP: all
+  40 core tests, and the 14 for the optional features that it has.
 - Operation: own access log formats, reload without dropping running requests
   or kept HTTP connections, graceful stop, and `metrics` for Prometheus: requests, times, applications,
   TLS and certificates, and what is active in all, in each worker and on each application.
@@ -101,7 +118,8 @@ bloodgate help pause                                   # explains one command
 
 ## What is missing
 
-- HTTP/3 and automatic certificates.
+- HTTP/3.
+- Certificates for names with a star. They need an order through DNS, and bloodgate only knows the one through port 80.
 - zstd for texts that are made smaller while they are sent. The server does not start with a line it cannot follow.
 - A public container image. For Kubernetes you build it yourself, from [kubernetes/Dockerfile](kubernetes/Dockerfile).
 - A reload or restart cannot hand connections with TLS to the new workers. With HTTP/1.1 they get 5 seconds for one more
@@ -124,8 +142,7 @@ The script fetches the Blood 0.0.29 compiler and builds
 
 ## jetgate and bloodgate
 
-jetgate came first and does far more: HTTPS with automatic certificates,
-HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need
+jetgate came first and does far more: HTTP/3, a cache, a web application firewall, FastCGI and clusters. If you need
 those, use [jetgate](https://jetgate.io).
 
 bloodgate takes over its configuration language, its way to explain mistakes and
