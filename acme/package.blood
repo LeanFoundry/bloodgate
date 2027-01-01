@@ -1,0 +1,14 @@
+/// `acme`: orders certificates from an issuer such as Let's Encrypt (RFC 8555), and asks it when to renew them (RFC 9773).
+/// It proves names over HTTP only. Whoever answers on port 80 needs nothing but [[thumbprint]] for that.
+Package {
+    name: "acme"
+    src: "."
+    // Only for descriptors that come as numbers.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "http" }
+        Dep { name: "sys", allow_ffi: true }
+        Dep { name: "tls", allow_ffi: true }
+    ]
+    caps: [.Fs, .Net, .Clock]
+}

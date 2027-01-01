@@ -1,0 +1,339 @@
+// Translated from jetgate (Apache-2.0), and made smaller.
+namespace acme
+
+/// How long an issuer may take to check a name or to write a certificate, in seconds.
+priv const PATIENCE: u64 = 180
+/// Seconds that an issuer can ask to wait: a day.
+priv const LONGEST_WAIT: u64 = 86_400
+
+/// Who gives the certificates.
+@derive(Eq)
+pub struct Issuer {
+    /// The address of its directory.
+    pub directory: str
+    /// The directory of its test server, where an order goes first after a failure, so that no limit of the real one is used up.
+    pub staging: Option<str> = .None
+    pub email: str = ""
+    /// The number and the key of an account that was made on its website, for the issuers that want one.
+    pub binding: Option<(str, str)> = .None
+    /// The file with the authorities that the issuer's own certificate is checked with. Empty for those that the system knows.
+    pub trusted: str = ""
+}
+
+/// An answer of an issuer.
+pub struct Answer {
+    pub status: u16
+    pub nonce: str = ""
+    pub location: str = ""
+    /// The addresses in its `Link` headers, as they are.
+    pub links: str = ""
+    /// Seconds until the next question makes sense, or 0.
+    pub wait: u64 = 0
+    pub body: Vec<u8> = []
+}
+
+/// Why there is no certificate, for the people who run the server.
+pub struct Problem {
+    pub why: str
+    /// The names that it is about. Empty if it is about all of them.
+    pub names: Vec<str> = []
+    /// Seconds that the issuer wants to be left alone.
+    pub wait: u64 = 0
+}
+
+/// The way to an issuer, which tests replace.
+pub service Wire {
+    /// Sends one request, and waits for the answer.
+    fn ask(method: str, url: str, body: str, trusted: str) -> Answer fails { Problem }
+    /// Waits for so many thousandths of a second.
+    fn rest(time: u64)
+}
+
+/// A new certificate with those that lead to an authority, and its key, both as texts.
+pub struct Issued {
+    pub chain: Vec<u8>
+    pub key: Vec<u8>
+}
+
+/// An account at an issuer.
+pub struct Account {
+    issuer: Issuer
+    /// What messages call the issuer.
+    name: str
+    directory: std.json.Value
+    key: Vec<u8>
+    /// The address of the account. Empty until the issuer has given one.
+    url: str = ""
+    nonce: str = ""
+}
+
+/// A name that the issuer could not check.
+struct Refused {
+    name: str
+    kind: str
+    detail: str
+}
+
+fn base64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn quote(text: str) -> str { std.json.encode(text) }
+
+/// A text in an answer, or nothing.
+priv fn said(from: std.json.Value, name: str) -> str { if from.get_view(name) is .Some(value) { value.as_str() ?? "" } else { "" } }
+
+priv fn part_of(from: std.json.Value, name: str) -> std.json.Value { from.get(name) ?? .Null }
+
+priv fn list_of(from: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let list = part_of(from, name)
+    let all: Vec<std.json.Value> = []
+    for i in 0..list.len() { all.push(list.at(i) ?? .Null) }
+    all
+}
+
+priv fn read(body: Vec<u8>) -> std.json.Value { std.json.Value.parse_bytes(body) ?? .Null }
+
+/// `dns` of `urn:ietf:params:acme:error:dns`.
+priv fn kind_of(error: std.json.Value) -> str {
+    let parts = said(error, "type").split(":")
+    parts[parts.len() - 1].clone()
+}
+
+fn Refused.is_unknown(r: Refused) -> bool { r.detail.contains("NXDOMAIN") || r.detail.contains("no valid A") || r.detail.contains("ould not resolve") }
+
+/// Cause and cure.
+fn Refused.explain(r: Refused, issuer: str) -> str {
+    let (name, detail) = (r.name.clone(), r.detail.clone())
+    // Many texts of issuers begin with the address that they have tried.
+    let tried = detail.split(": ")[0].clone()
+    let at = if (try std.sys.IpAddr.parse(tried)).is_ok() { " at $tried" } else { "" }
+    if r.is_unknown() { return "$name has no address in DNS yet. Add an A or AAAA record that points to this server" }
+    match r.kind {
+        "dns" => "the DNS of $name gives no proper answer. Ask whoever runs it. $issuer says: $detail"
+        "caa" => "the DNS of $name does not allow certificates of $issuer. Add it to the CAA record, or remove that record"
+        "connection" => "$issuer cannot reach $name$at on port 80. Is the port open, and is that the address of this server?"
+        "unauthorized" | "incorrectResponse" | "tls" => "another server answers for $name$at. Change its A and AAAA records to the addresses of this server"
+        "rejectedIdentifier" => "$issuer gives no certificate for $name: $detail"
+        _ => "$issuer cannot check $name: $detail"
+    }
+}
+
+/// The public part of a key for accounts, written as its fingerprint needs it (RFC 7638), or nothing if it is broken.
+priv fn public(key: Vec<u8>) -> str needs { tls.Engine } {
+    let point: [u8; 64] = [0; 64]
+    if tls.Engine.public(key, mut point) != 64 { return "" }
+    "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${base64url(point[0..32])}\",\"y\":\"${base64url(point[32..64])}\"}"
+}
+
+/// What stands behind the token and a dot in every proof of this account, or nothing if its key is broken.
+pub fn thumbprint(key: Vec<u8>) -> str needs { tls.Engine } {
+    let own = public(key)
+    if own == "" { "" } else { base64url(std.crypto.sha256(std.bytes.of_str(own))) }
+}
+
+/// Makes a key for an account or for a certificate.
+pub fn new_key() -> Vec<u8> needs { tls.Engine } fails { Problem } {
+    let room: [u8; 1024] = [0; 1024]
+    let count = tls.Engine.new_key(mut room)
+    if count <= 0 { fail Problem { why: "no key can be made on this machine" } }
+    room[0..count.to_u64()].to_vec()
+}
+
+/// A request with its signature, in the form that issuers want.
+priv fn wrapped(head: str, payload: str, signature: [u8]) -> str { "{\"protected\":\"$head\",\"payload\":\"$payload\",\"signature\":\"${base64url(signature)}\"}" }
+
+/// Opens the account that belongs to this key. The issuer makes one if there is none.
+pub fn open(issuer: Issuer, key: Vec<u8>) -> Account needs { Wire, tls.Engine } fails { Problem } {
+    if public(key) == "" { fail Problem { why: "the key of the account is broken" } }
+    let answer = Wire.ask("GET", issuer.directory, "", issuer.trusted)?
+    let parts = issuer.directory.split("/")
+    let place = if parts.len() > 2 { parts[2].clone() } else { issuer.directory.clone() }
+    let a = Account { issuer: issuer.clone(), name: if place.ends_with(".letsencrypt.org") { "Let's Encrypt" } else { place }, directory: read(answer.body), key: key.clone() }
+    if answer.status != 200 || said(a.directory, "newOrder") == "" { fail Problem { why: "${issuer.directory} is not the address of an issuer, or it has a problem of its own (status ${answer.status})", wait: answer.wait } }
+    let url = a.place("newAccount")?
+    let wish = "{\"termsOfServiceAgreed\":true"
+    if issuer.email != "" { wish.push(",\"contact\":[${quote("mailto:${issuer.email}")}]") }
+    if issuer.binding is .Some(binding) {
+        let secret = std.enc.base64_decode_vec(std.bytes.of_str(binding.1.replace("=", "")), .UrlNoPad) catch { _ => {
+            fail Problem { why: "the key for the account at ${a.name} is not base64. Copy it again" }
+        } }
+        let head = base64url(std.bytes.of_str("{\"alg\":\"HS256\",\"kid\":${quote(binding.0)},\"url\":${quote(url)}}"))
+        let payload = base64url(std.bytes.of_str(public(key)))
+        wish.push(",\"externalAccountBinding\":${wrapped(head, payload, std.crypto.hmac_sha256(secret, std.bytes.of_str("$head.$payload")))}")
+    }
+    wish.push("}")
+    let made = a.post(url, wish)?
+    if made.location == "" { fail Problem { why: "${a.name} gives no account" } }
+    a.url = made.location.clone()
+    a
+}
+
+/// Where the issuer takes this kind of request.
+priv fn Account.place(a: Account, what: str) -> str fails { Problem } {
+    let url = said(a.directory, what)
+    if url == "" { fail Problem { why: "${a.name} does not say where it takes $what" } }
+    url
+}
+
+/// Sends a signed request. An empty one only asks for what is there.
+priv fn Account.post(mut a: Account, url: str, payload: str) -> Answer needs { Wire, tls.Engine } fails { Problem } {
+    for _ in 0..8 {
+        if a.nonce == "" { a.nonce = Wire.ask("HEAD", a.place("newNonce")?, "", a.issuer.trusted)?.nonce.clone() }
+        if a.nonce == "" { break }
+        let who = if a.url == "" { "\"jwk\":${public(a.key)}" } else { "\"kid\":${quote(a.url)}" }
+        let head = base64url(std.bytes.of_str("{\"alg\":\"ES256\",$who,\"nonce\":${quote(a.nonce)},\"url\":${quote(url)}}"))
+        let body = base64url(std.bytes.of_str(payload))
+        let signature: [u8; 64] = [0; 64]
+        if tls.Engine.sign(a.key, std.bytes.of_str("$head.$body"), mut signature) != 64 { fail Problem { why: "the key of the account cannot sign" } }
+        let answer = Wire.ask("POST", url, wrapped(head, body, signature), a.issuer.trusted)?
+        // Each is good for one request only.
+        a.nonce = answer.nonce.clone()
+        if answer.status < 400 { return answer }
+        let error = read(answer.body)
+        if kind_of(error) != "badNonce" { fail a.problem(error, answer) }
+    }
+    fail Problem { why: "${a.name} takes no requests right now" }
+}
+
+/// Why the issuer has refused a request.
+priv fn Account.problem(a: Account, error: std.json.Value, answer: Answer) -> Problem {
+    let issuer = a.name.clone()
+    let detail = said(error, "detail")
+    if detail == "" { detail = "no reason given" }
+    let names: Vec<str> = []
+    let why = ""
+    for each in list_of(error, "subproblems") {
+        let name = said(part_of(each, "identifier"), "value")
+        if name == "" { continue }
+        let own = said(each, "detail")
+        let line = Refused { name: name.clone(), kind: kind_of(each), detail: if own == "" { detail.clone() } else { own } }.explain(issuer)
+        why = if why == "" { line } else { "$why. $line" }
+        names.push(name)
+    }
+    if !names.is_empty() { return Problem { why, names, wait: answer.wait } }
+    why = match kind_of(error) {
+        "rateLimited" => "$issuer has a limit for how often it is asked, and it is reached. It says: $detail"
+        "externalAccountRequired" => "$issuer wants an account that was made on its website. Add \"account\" with the number and the key that it shows there"
+        "userActionRequired" => "$issuer has new terms. Read and accept them: ${if answer.links == "" { "on its website" } else { answer.links.clone() }}"
+        "invalidContact" | "unsupportedContact" => "$issuer does not accept the e-mail address. It says: $detail"
+        _ => if answer.status >= 500 { "$issuer has a problem of its own (status ${answer.status}). There is nothing to do here" } else { "$issuer has refused the request. It says: $detail" }
+    }
+    Problem { why, wait: answer.wait }
+}
+
+/// Asks again and again until the thing has one of these states.
+priv fn Account.wait_for(mut a: Account, url: str, states: [str]) -> std.json.Value needs { Wire, tls.Engine } fails { Problem } {
+    let (spent, pause) = (0u64, 250u64)
+    loop {
+        let answer = a.post(url, "")?
+        let value = read(answer.body)
+        let state = said(value, "status")
+        for one in states { if one == state { return value } }
+        if spent > PATIENCE * 1000 { fail Problem { why: "${a.name} has not decided within ${PATIENCE / 60} minutes" } }
+        let time = if answer.wait > 0 { std.num.min(answer.wait, 60) * 1000 } else { pause }
+        Wire.rest(time)
+        spent += time
+        pause = std.num.min(pause * 2, 5000)
+    }
+}
+
+/// Gets one certificate for all these names. `replaces` is the [[number_of]] the one that it takes the place of, or empty.
+pub fn Account.order(mut a: Account, names: Vec<str>, replaces: str) -> Issued needs { Wire, tls.Engine } fails { Problem } {
+    let place = a.place("newOrder")?
+    let wanted: Vec<str> = []
+    for name in names { wanted.push("{\"type\":\"dns\",\"value\":${quote(name)}}") }
+    let wish = "{\"identifiers\":[${std.text.join(wanted, ",")}]"
+    let answer: Option<Answer> = .None
+    if replaces != "" && said(a.directory, "renewalInfo") != "" {
+        match (try a.post(place, "$wish,\"replaces\":${quote(replaces)}}")) {
+            .Ok(good) => { answer = .Some(good) }
+            // The issuer may not know the old one any more, or has replaced it already. A limit is one without it too.
+            .Err(problem) => { if problem.wait > 0 || !problem.names.is_empty() { fail problem } }
+        }
+    }
+    if answer.is_none() { answer = .Some(a.post(place, "$wish}")?) }
+    let .Some(answer) = answer else { fail Problem { why: "${a.name} gives no answer" } }
+    if answer.location == "" { fail Problem { why: "${a.name} gives no address for the order" } }
+    a.prove(read(answer.body))?
+    a.finish(answer.location, names)?
+}
+
+/// Lets the issuer see that the names of an order lead here.
+priv fn Account.prove(mut a: Account, order: std.json.Value) needs { Wire, tls.Engine } fails { Problem } {
+    let started: Vec<(str, str)> = []
+    for each in list_of(order, "authorizations") {
+        let url = each.as_str() ?? ""
+        let check = read(a.post(url, "")?.body)
+        if said(check, "status") == "valid" { continue }
+        let name = said(part_of(check, "identifier"), "value")
+        let begin = ""
+        for way in list_of(check, "challenges") { if said(way, "type") == "http-01" { begin = said(way, "url") } }
+        if begin == "" { fail Problem { why: "${a.name} does not check $name over HTTP, and no other way is possible here", names: [name] } }
+        let _ = a.post(begin, "{}")?
+        started.push((name, url))
+    }
+    let names: Vec<str> = []
+    let why = ""
+    for (name, url) in started {
+        let check = a.wait_for(url, ["valid", "invalid", "deactivated", "expired", "revoked"])?
+        if said(check, "status") == "valid" { continue }
+        let error: std.json.Value = .Null
+        for way in list_of(check, "challenges") { if error.is_null() { error = part_of(way, "error") } }
+        let detail = said(error, "detail")
+        let line = Refused { name: name.clone(), kind: kind_of(error), detail: if detail == "" { "no reason given" } else { detail } }.explain(a.name)
+        why = if why == "" { line } else { "$why. $line" }
+        names.push(name.clone())
+    }
+    if !names.is_empty() { fail Problem { why, names } }
+}
+
+/// Sends the public key for an order that is proven, and fetches the certificate.
+priv fn Account.finish(mut a: Account, url: str, names: Vec<str>) -> Issued needs { Wire, tls.Engine } fails { Problem } {
+    let key = new_key()?
+    let order = a.wait_for(url, ["ready", "valid", "invalid"])?
+    if said(order, "status") == "ready" {
+        let room: Vec<u8> = Vec.filled(65536, 0)
+        let count = tls.Engine.request(key, std.bytes.of_str(std.text.join(names, "\n")), mut room)
+        if count <= 0 { fail Problem { why: "no certificate can be asked for with these names: ${std.text.join(names, ", ")}" } }
+        let _ = a.post(said(order, "finalize"), "{\"csr\":\"${base64url(room.view_of()[0..count.to_u64()])}\"}")?
+        order = a.wait_for(url, ["valid", "invalid"])?
+    }
+    let place = said(order, "certificate")
+    if said(order, "status") != "valid" || place == "" { fail a.problem(part_of(order, "error"), Answer { status: 400 }) }
+    let chain = a.post(place, "")?.body.clone()
+    let known = names_of(chain)
+    for name in names { if !known.contains(name) { fail Problem { why: "${a.name} has sent something else than the certificate for ${std.text.join(names, ", ")}" } } }
+    Issued { chain, key }
+}
+
+/// When the issuer wants a certificate to be renewed, from and until, and after how many seconds to ask again.
+pub fn Account.renewal(a: Account, number: str) -> Option<(i64, i64, u64)> needs { Wire } {
+    let place = said(a.directory, "renewalInfo")
+    if place == "" || number == "" { return .None }
+    let .Ok(answer) = (try Wire.ask("GET", "${if place.ends_with("/") { place[0..place.len() - 1].clone() } else { place.clone() }}/$number", "", a.issuer.trusted)) else { return .None }
+    if answer.status != 200 { return .None }
+    let window = part_of(read(answer.body), "suggestedWindow")
+    let .Ok(from) = (try std.time.parse_rfc3339(said(window, "start"))) else { return .None }
+    let .Ok(until) = (try std.time.parse_rfc3339(said(window, "end"))) else { return .None }
+    if until.ns < from.ns { return .None }
+    .Some((from.ns / 1_000_000_000, until.ns / 1_000_000_000, std.num.max(std.num.min(if answer.wait == 0 { 21_600 } else { answer.wait }, LONGEST_WAIT), 60)))
+}
+
+/// What [[tls.Engine.about]] says of the first certificate of a chain.
+priv fn about(chain: Vec<u8>, which: i32) -> Vec<u8> needs { tls.Engine } {
+    let room: Vec<u8> = Vec.filled(65536, 0)
+    let count = tls.Engine.about(chain, which, mut room)
+    if count <= 0 { [] } else { room.view_of()[0..count.to_u64()].to_vec() }
+}
+
+/// The names that a certificate is for.
+pub fn names_of(chain: Vec<u8>) -> Vec<str> needs { tls.Engine } {
+    let names: Vec<str> = []
+    for line in std.text.from_utf8_lossy(about(chain, tls.NAMES)).split("\n") { if line != "" { names.push(line.clone()) } }
+    names
+}
+
+/// What issuers call a certificate when they are asked about it (RFC 9773, 4.1), or nothing.
+pub fn number_of(chain: Vec<u8>) -> str needs { tls.Engine } {
+    let (authority, number) = (about(chain, tls.AUTHORITY), about(chain, tls.NUMBER))
+    if authority.is_empty() || number.is_empty() { "" } else { "${base64url(authority)}.${base64url(number)}" }
+}

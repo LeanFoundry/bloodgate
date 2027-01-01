@@ -338,3 +338,37 @@ test "a certificate says until when it is valid" {
         assert Engine.expires(b"nothing") == -1
     }
 }
+
+/// What a function for orders has written, or nothing if it failed.
+priv fn written(count: i64, room: Vec<u8>) -> Vec<u8> { if count < 0 { [] } else { room.view_of()[0..count.to_u64()].to_vec() } }
+
+test "a new key signs, and asks for a certificate with all names" {
+    provide { Engine } {
+        let room: Vec<u8> = Vec.filled(4096, 0)
+        let key = written(Engine.new_key(mut room), room)
+        assert std.text.from_utf8_lossy(key).starts_with("-----BEGIN PRIVATE KEY-----\n")
+        let other = written(Engine.new_key(mut room), room)
+        assert other != key
+        assert written(Engine.public(key, mut room), room).len() == 64
+        assert written(Engine.sign(key, b"text", mut room), room).len() == 64
+        let request = written(Engine.request(key, b"a.test\nwww.a.test", mut room), room)
+        let text = std.text.from_utf8_lossy(request)
+        assert request.len() > 200 && text.contains("a.test") && text.contains("www.a.test")
+        // Broken keys, no names, and too little room.
+        assert Engine.request(b"x", b"a.test", mut room) == FAILED && Engine.request(key, b"", mut room) == FAILED
+        assert Engine.sign(b"", b"text", mut room) == FAILED && Engine.public(b"x", mut room) == FAILED
+        let small: [u8; 8] = [0; 8]
+        assert Engine.new_key(mut small) == FAILED && Engine.request(key, b"a.test", mut small) == FAILED && Engine.sign(key, b"", mut small) == FAILED
+    }
+}
+
+test "a certificate tells its names, its number and its time" {
+    provide { Engine, std.sys.SystemFs } {
+        let chain = text_of("site.pem")
+        let room: Vec<u8> = Vec.filled(4096, 0)
+        assert std.text.from_utf8_lossy(written(Engine.about(chain, NAMES, mut room), room)).contains("site.test\n")
+        assert !written(Engine.about(chain, NUMBER, mut room), room).is_empty()
+        assert Engine.starts(chain) > 0 && Engine.starts(chain) < Engine.expires(chain)
+        assert Engine.starts(b"x") == -1 && Engine.about(b"x", NAMES, mut room) == FAILED && Engine.about(chain, 9, mut room) == FAILED
+    }
+}

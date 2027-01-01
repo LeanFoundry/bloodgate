@@ -1,0 +1,192 @@
+/// The way to an issuer over the network. Nobody else has anything to do in this process, so it waits for each answer.
+namespace acme
+
+/// How long one address may take to let somebody in, and how long an answer may take, in thousandths of a second.
+priv const TO_CONNECT: u64 = 10_000
+priv const TO_ANSWER: u64 = 30_000
+/// No answer of an issuer is longer.
+priv const MOST: u64 = 1 << 20
+/// Where the authorities of most systems are.
+priv const AUTHORITIES: str = "/etc/ssl/certs/ca-certificates.crt"
+
+pub layer Network: Wire needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } {
+    fn ask(method: str, url: str, body: str, trusted: str) -> Answer fails { Problem } { ask_over_net(method, url, body, trusted)? }
+    fn rest(time: u64) { std.sys.Clock.sleep(std.time.Duration { ns: time.to_i64() * 1_000_000 }) }
+}
+
+/// The host and the port of an address with https, and the path.
+fn parts_of(url: str) -> Option<(str, u16, str)> {
+    if !url.starts_with("https://") { return .None }
+    for c in std.bytes.of_str(url) { if c <= ' ' || c >= 127 { return .None } }
+    let rest = url[8..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let (place, path) = (rest[0..end].clone(), if end == rest.len() { "/" } else { rest[end..rest.len()].clone() })
+    let port: u16 = 443
+    let host = place.clone()
+    let last: Option<u64> = if place.ends_with("]") { .None } else { try place.rfind(":") }
+    if last is .Some(at) {
+        let number: Option<u64> = try std.num.parse_u64(place[at + 1..place.len()])
+        let number = number ?? 0
+        if number == 0 || number > 65535 { return .None }
+        port = number.to_u16()
+        host = place[0..at].clone()
+    }
+    host = host.replace("[", "").replace("]", "")
+    if host == "" { .None } else { .Some((host, port, path)) }
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn held(raw: i32) -> std.os.Fd needs { std.os.Libc } { std.os.from_raw(raw) }
+
+/// Waits until a socket can be read or written. False if the time is over.
+priv fn wait(mut poll: std.sys.Poller, raw: i32, writes: bool, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let interest = if writes { std.sys.Interest.empty().with(.Writable) } else { std.sys.Interest.empty().with(.Readable) }
+    std.sys.Poll.modify(mut poll, raw, std.sys.Token { raw: 0 }, interest) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    while now() < until {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some((until - now()) * 1_000_000)) ?? 0
+        if !events.is_empty() { return true }
+    }
+    false
+}
+
+/// Opens a connection to the first of the addresses that lets somebody in.
+priv fn reach(host: str, port: u16, mut poll: std.sys.Poller) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, sys.Linux, std.os.Libc } fails { Problem } {
+    let found = sys.addresses_of(host)
+    if found.is_empty() { fail Problem { why: "the address of $host is not found. Does DNS work on this machine?" } }
+    for address in found {
+        let raw: i32 = -1
+        match (try std.sys.Net.connect_start(std.sys.SocketAddr.from_ip(address, port))) {
+            .Ok(.Connected { fd }) => { raw = std.os.into_raw(move fd) }
+            .Ok(.InProgress { fd }) => { raw = std.os.into_raw(move fd) }
+            .Err(_) => { continue }
+        }
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 0 }, std.sys.Interest.empty().with(.Writable)) ?? ()
+        if wait(mut poll, raw, true, now() + TO_CONNECT) {
+            let f: std.os.Fd = held(raw)
+            let is_open = (try std.sys.Net.connect_finish(f)).is_ok()
+            let _ = std.os.into_raw(move f)
+            if is_open { return raw }
+        }
+        hang_up(raw, mut poll)
+    }
+    fail Problem { why: "$host cannot be reached. May this machine open connections to port $port?" }
+}
+
+priv fn hang_up(raw: i32, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    std.sys.Poll.deregister(mut poll, raw) ?? ()
+    std.sys.Net.close_quiet(held(raw))
+}
+
+priv fn insecure(why: i32, host: str) -> str {
+    match tls.break_of(why) ?? .Other(0) {
+        .Expired | .NotYet => "the certificate of $host is not valid now. Is the clock of this machine right?"
+        .OtherName => "the certificate of $host is for another name"
+        .UnknownAuthority | .SelfSigned => "the certificate of $host comes from an authority that is not known here. Name its file with: trust FILE"
+        .NotTls => "$host does not speak TLS there"
+        _ => "no secure connection to $host is possible"
+    }
+}
+
+fn ask_over_net(method: str, url: str, body: str, trusted: str) -> Answer needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } fails { Problem } {
+    let .Some((host, port, path)) = parts_of(url) else { fail Problem { why: "${std.json.encode(url)} is no address of an issuer. It has to begin with https://" } }
+    let file = if trusted != "" { trusted.clone() } else { std.sys.Env.var_non_empty("SSL_CERT_FILE") ?? AUTHORITIES }
+    let authorities = std.sys.Fs.read(file) catch { std.sys.IoError { kind, .. } => {
+        fail Problem { why: "$file cannot be read: ${kind.message()}. It has the authorities that this machine trusts. Install the package ca-certificates, or add: trust FILE" }
+    } }
+    let side = tls.Engine.side(0, tls.CHECKED, authorities, b"", b"")
+    if side < 0 { fail Problem { why: "$file: ${tls.trouble_of(side)}" } }
+    defer { let _ = tls.Engine.forget(side) }
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { fail Problem { why: kind.message() } } }
+    let raw = reach(host, port, mut poll)?
+    let line = tls.Engine.open(side, raw, std.bytes.of_str(host), b"")
+    defer {
+        let _ = tls.Engine.close(line)
+        hang_up(raw, mut poll)
+    }
+    let until = now() + TO_ANSWER
+    let late = "$host has not answered within ${TO_ANSWER / 1000} seconds"
+    loop {
+        let state = tls.Engine.shake(line)
+        if state == tls.DONE { break }
+        if state != tls.WANTS_READ && state != tls.WANTS_WRITE { fail Problem { why: insecure(tls.Engine.why(line), host) } }
+        if !wait(mut poll, raw, state == tls.WANTS_WRITE, until) { fail Problem { why: late } }
+    }
+    let place = if host.contains(":") { "[$host]" } else { host.clone() }
+    let request = std.bytes.Bytes.new()
+    request.push_str("$method $path HTTP/1.1\r\nhost: $place${if port == 443 { "" } else { ":$port" }}\r\nuser-agent: bloodgate\r\nconnection: close\r\n")
+    if method == "POST" { request.push_str("content-type: application/jose+json\r\ncontent-length: ${body.len()}\r\n") }
+    request.push_str("\r\n$body")
+    while !request.is_empty() {
+        let sent = tls.Engine.write(line, request.view_of(), b"")
+        if sent == tls.FAILED { fail Problem { why: "the connection to $host has broken" } }
+        if sent == tls.BLOCKED {
+            if !wait(mut poll, raw, true, until) { fail Problem { why: late } }
+            continue
+        }
+        request.consume(sent.to_u64())
+    }
+    let all = std.bytes.Bytes.new()
+    let room: Vec<u8> = Vec.filled(tls.ROOM, 0)
+    loop {
+        let count = tls.Engine.read(line, mut room)
+        if count == tls.BLOCKED {
+            // Some never close the connection.
+            if answer_in(all.view_of(), method == "HEAD", false) is .Some(answer) { return answer }
+            if !wait(mut poll, raw, false, until) { fail Problem { why: late } }
+            continue
+        }
+        if count <= 0 { break }
+        all.push_bytes(room.view_of()[0..count.to_u64()])
+        if all.len() > MOST { fail Problem { why: "the answer of $host is too long" } }
+    }
+    answer_in(all.view_of(), method == "HEAD", true) ?? fail Problem { why: "the connection to $host has broken before the answer was there" }
+}
+
+/// The answer in what has come so far, if it is whole. `is_all` says that nothing more will come.
+fn answer_in(bytes: [u8], to_head: bool, is_all: bool) -> Option<Answer> {
+    let head = http.Head.new()
+    head.read_answer(bytes, to_head)
+    if head.state != .Whole { return .None }
+    // Another answer follows one that only says that it takes time.
+    if head.status < 200 { return answer_in(bytes[head.used..], to_head, is_all) }
+    let rest = bytes[head.used..]
+    let body: Vec<u8> = []
+    if !to_head {
+        match head.body {
+            .Length(count) => {
+                if rest.len() < count { return .None }
+                body = rest[0..count].to_vec()
+            }
+            .Chunked => {
+                let chunks = http.Chunks.new()
+                let at: u64 = 0
+                while at < rest.len() && !chunks.is_done() && !chunks.is_bad() {
+                    let run = chunks.next(rest, at)
+                    for c in rest[run.from..run.to] { body.push(c) }
+                    at = run.next
+                }
+                if !chunks.is_done() { return .None }
+            }
+            .UntilClose => {
+                if !is_all { return .None }
+                body = rest.to_vec()
+            }
+        }
+    }
+    let wait = header(head, bytes, "retry-after")
+    let number: Option<u64> = try std.num.parse_u64(wait)
+    let seconds = number ?? if wait == "" { 0 } else { until_date(wait, header(head, bytes, "date")) }
+    .Some(Answer { status: head.status, nonce: header(head, bytes, "replay-nonce"), location: header(head, bytes, "location"), links: header(head, bytes, "link"), wait: std.num.min(seconds, LONGEST_WAIT), body })
+}
+
+priv fn header(head: http.Head, bytes: [u8], name: str) -> str {
+    if head.find(bytes, name, 0) is .Some(at) { std.text.trim(std.text.from_utf8_lossy(head.value(bytes, at).to_vec())) } else { "" }
+}
+
+/// The seconds from one date to another, as headers have them, or a minute if one of them cannot be read.
+priv fn until_date(then: str, date: str) -> u64 {
+    let (.Some(to), .Some(from)) = (http.read_date(std.bytes.of_str(then)), http.read_date(std.bytes.of_str(date))) else { return 60 }
+    if to > from { to - from } else { 0 }
+}

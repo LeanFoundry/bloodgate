@@ -25,6 +25,12 @@ pub extern service Engine {
     fn begins(socket: i32) -> i32 = "bloodgate_tls_begins"
     fn cut(line: i32) -> i32 = "bloodgate_tls_cut"
     fn expires(chain: [u8]) -> i64 = "bloodgate_tls_expires"
+    fn starts(chain: [u8]) -> i64 = "bloodgate_tls_starts"
+    fn about(chain: [u8], which: i32, mut into: [u8]) -> i64 = "bloodgate_tls_about"
+    fn new_key(mut into: [u8]) -> i64 = "bloodgate_tls_new_key"
+    fn public(key: [u8], mut into: [u8]) -> i64 = "bloodgate_tls_public"
+    fn sign(key: [u8], text: [u8], mut into: [u8]) -> i64 = "bloodgate_tls_sign"
+    fn request(key: [u8], names: [u8], mut into: [u8]) -> i64 = "bloodgate_tls_request"
 }
 
 /// What [[Engine.shake]] says.
@@ -49,6 +55,12 @@ pub const SUBJECT: i32 = 5
 pub const ISSUER: i32 = 6
 pub const SERIAL: i32 = 7
 pub const PRINT: i32 = 8
+
+/// What [[Engine.about]] tells about the first certificate of a chain: its names with a line for each, and the numbers of its authority's key
+/// and of itself as they are.
+pub const NAMES: i32 = 0
+pub const AUTHORITY: i32 = 1
+pub const NUMBER: i32 = 2
 
 /// What [[Engine.read]] and [[Engine.write]] say if they have nothing done.
 pub const BLOCKED: i64 = -1

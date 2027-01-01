@@ -4,6 +4,9 @@
 #include <errno.h>
 #include <limits.h>
 #include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/ec_key.h>
+#include <openssl/ecdsa.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -14,6 +17,7 @@
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1012,4 +1016,168 @@ int32_t bloodgate_tls_count(void) {
     for (int32_t i = 0; i < line_room; i++)
         count += lines[i] != NULL;
     return count;
+}
+
+static X509 *first_of(const uint8_t *chain, uint64_t length) {
+    BIO *bio = length > INT_MAX ? NULL : BIO_new_mem_buf(chain, (int)length);
+    X509 *one = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    BIO_free(bio);
+    return one;
+}
+
+/* From when on a certificate is good, in seconds since 1970, or -1. */
+int64_t bloodgate_tls_starts(const uint8_t *chain, uint64_t length) {
+    X509 *one = first_of(chain, length);
+    int64_t from = -1;
+    if (one && !ASN1_TIME_to_posix(X509_get0_notBefore(one), &from))
+        from = -1;
+    X509_free(one);
+    ERR_clear_error();
+    return from;
+}
+
+static int64_t give(const uint8_t *bytes, size_t length, uint8_t *into, uint64_t room) {
+    if (length > room)
+        return FAILED;
+    memcpy(into, bytes, length);
+    return (int64_t)length;
+}
+
+/* What the first certificate of a chain says: its names with a line for each, the number of the key that has signed it, or its serial number. */
+int64_t bloodgate_tls_about(const uint8_t *chain, uint64_t length, int32_t which, uint8_t *into, uint64_t room) {
+    X509 *one = first_of(chain, length);
+    int64_t result = FAILED;
+    if (one && which == 0) {
+        GENERAL_NAMES *names = X509_get_ext_d2i(one, NID_subject_alt_name, NULL, NULL);
+        uint64_t used = 0;
+        for (size_t i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
+            const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+            if (name->type != GEN_DNS)
+                continue;
+            size_t size = (size_t)ASN1_STRING_length(name->d.dNSName);
+            if (size >= room - used)
+                break;
+            memcpy(into + used, ASN1_STRING_get0_data(name->d.dNSName), size);
+            into[used + size] = '\n';
+            used += size + 1;
+        }
+        GENERAL_NAMES_free(names);
+        result = (int64_t)used;
+    } else if (one && which == 1) {
+        const ASN1_OCTET_STRING *id = X509_get0_authority_key_id(one);
+        if (id)
+            result = give(ASN1_STRING_get0_data(id), (size_t)ASN1_STRING_length(id), into, room);
+    } else if (one && which == 2) {
+        uint8_t *der = NULL;
+        int size = i2d_ASN1_INTEGER(X509_get0_serialNumber(one), &der);
+        /* Without its type and its length, which take a byte each, because no serial number is longer than 21 bytes. */
+        if (size > 2 && size < 130)
+            result = give(der + 2, (size_t)size - 2, into, room);
+        OPENSSL_free(der);
+    }
+    X509_free(one);
+    ERR_clear_error();
+    return result;
+}
+
+static EVP_PKEY *key_in(const uint8_t *key, uint64_t length) {
+    BIO *bio = length > INT_MAX ? NULL : BIO_new_mem_buf(key, (int)length);
+    EVP_PKEY *read = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, (void *)"") : NULL;
+    BIO_free(bio);
+    return read;
+}
+
+/* Makes a key on the curve P-256, as a text. */
+int64_t bloodgate_tls_new_key(uint8_t *into, uint64_t room) {
+    EC_KEY *key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    EVP_PKEY *whole = EVP_PKEY_new();
+    BIO *bio = BIO_new(BIO_s_mem());
+    int64_t result = FAILED;
+    const uint8_t *text;
+    size_t length;
+    if (key && whole && bio && EC_KEY_generate_key(key) && EVP_PKEY_set1_EC_KEY(whole, key) &&
+        PEM_write_bio_PrivateKey(bio, whole, NULL, NULL, 0, NULL, NULL) && BIO_mem_contents(bio, &text, &length))
+        result = give(text, length, into, room);
+    BIO_free(bio);
+    EVP_PKEY_free(whole);
+    EC_KEY_free(key);
+    ERR_clear_error();
+    return result;
+}
+
+/* The point of such a key that everybody may know: both of its numbers, with 32 bytes each. */
+int64_t bloodgate_tls_public(const uint8_t *key, uint64_t length, uint8_t *into, uint64_t room) {
+    EVP_PKEY *whole = key_in(key, length);
+    const EC_KEY *own = whole ? EVP_PKEY_get0_EC_KEY(whole) : NULL;
+    uint8_t point[65];
+    int64_t result = FAILED;
+    if (own && EC_GROUP_get_curve_name(EC_KEY_get0_group(own)) == NID_X9_62_prime256v1 &&
+        EC_POINT_point2oct(EC_KEY_get0_group(own), EC_KEY_get0_public_key(own), POINT_CONVERSION_UNCOMPRESSED, point, sizeof point, NULL) == sizeof point)
+        result = give(point + 1, sizeof point - 1, into, room);
+    EVP_PKEY_free(whole);
+    ERR_clear_error();
+    return result;
+}
+
+/* Signs a text with such a key as ES256 wants it (RFC 7518, 3.4): two numbers with 32 bytes each. */
+int64_t bloodgate_tls_sign(const uint8_t *key, uint64_t length, const uint8_t *text, uint64_t text_length, uint8_t *into, uint64_t room) {
+    EVP_PKEY *whole = key_in(key, length);
+    const EC_KEY *own = whole ? EVP_PKEY_get0_EC_KEY(whole) : NULL;
+    uint8_t hash[SHA256_DIGEST_LENGTH], both[64];
+    SHA256(text, text_length, hash);
+    ECDSA_SIG *sign = own ? ECDSA_do_sign(hash, sizeof hash, own) : NULL;
+    int64_t result = FAILED;
+    if (sign && BN_bn2bin_padded(both, 32, ECDSA_SIG_get0_r(sign)) && BN_bn2bin_padded(both + 32, 32, ECDSA_SIG_get0_s(sign)))
+        result = give(both, sizeof both, into, room);
+    ECDSA_SIG_free(sign);
+    EVP_PKEY_free(whole);
+    ERR_clear_error();
+    return result;
+}
+
+/* Asks for a certificate with this key for these names, of which each has a line (RFC 2986), in DER. */
+int64_t bloodgate_tls_request(const uint8_t *key, uint64_t length, const uint8_t *names, uint64_t names_length, uint8_t *into, uint64_t room) {
+    EVP_PKEY *whole = key_in(key, length);
+    X509_REQ *request = X509_REQ_new();
+    GENERAL_NAMES *all = GENERAL_NAMES_new();
+    X509_EXTENSIONS *more = sk_X509_EXTENSION_new_null();
+    int is_good = whole && request && all && more;
+    for (uint64_t from = 0, at = 0; is_good && at <= names_length; at++) {
+        if (at < names_length && names[at] != '\n')
+            continue;
+        if (at > from) {
+            GENERAL_NAME *name = GENERAL_NAME_new();
+            ASN1_IA5STRING *text = ASN1_IA5STRING_new();
+            is_good = name && text && at - from < 254 && ASN1_STRING_set(text, names + from, (int)(at - from));
+            if (is_good) {
+                GENERAL_NAME_set0_value(name, GEN_DNS, text);
+                is_good = sk_GENERAL_NAME_push(all, name) != 0;
+            } else {
+                ASN1_IA5STRING_free(text);
+            }
+            if (!is_good)
+                GENERAL_NAME_free(name);
+        }
+        from = at + 1;
+    }
+    X509_EXTENSION *extension = is_good && sk_GENERAL_NAME_num(all) ? X509V3_EXT_i2d(NID_subject_alt_name, 0, all) : NULL;
+    if (extension && !sk_X509_EXTENSION_push(more, extension)) {
+        X509_EXTENSION_free(extension);
+        extension = NULL;
+    }
+    int64_t result = FAILED;
+    uint8_t *der = NULL;
+    if (extension && X509_REQ_set_version(request, 0) && X509_REQ_set_pubkey(request, whole) && X509_REQ_add_extensions(request, more) &&
+        X509_REQ_sign(request, whole, EVP_sha256())) {
+        int size = i2d_X509_REQ(request, &der);
+        if (size > 0)
+            result = give(der, (size_t)size, into, room);
+    }
+    OPENSSL_free(der);
+    sk_X509_EXTENSION_pop_free(more, X509_EXTENSION_free);
+    GENERAL_NAMES_free(all);
+    X509_REQ_free(request);
+    EVP_PKEY_free(whole);
+    ERR_clear_error();
+    return result;
 }

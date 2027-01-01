@@ -1,0 +1,202 @@
+namespace acme
+
+priv const HOST: str = "https://ca.test"
+priv const DIRECTORY: str = "{\"newAccount\":\"https://ca.test/account\",\"newNonce\":\"https://ca.test/nonce\",\"newOrder\":\"https://ca.test/order\",\"renewalInfo\":\"https://ca.test/info\"}"
+
+/// What an issuer that is not there says, in turn, and what it has been asked.
+struct Tape {
+    answers: Vec<Answer> = []
+    asked: Vec<str> = []
+    rested: Vec<u64> = []
+}
+
+priv service Play {
+    fn says(answer: Answer);
+    fn take(asked: str) -> Answer;
+    fn rested(time: u64);
+    fn tape() -> Tape;
+}
+
+priv layer Stage: Play {
+    let state: std.sync.Shared<std.sync.Mutex<Tape>> = std.sync.Shared.new_mutex<Tape>(Tape {})
+    fn says(answer: Answer) { std.sync.Shared.with_mutex<Tape, ()>(state, |mut t: Tape| { t.answers.push(answer.clone()) }) }
+    fn take(asked: str) -> Answer {
+        std.sync.Shared.with_mutex<Tape, Answer>(state, |mut t: Tape| {
+            t.asked.push(asked.clone())
+            t.answers.remove(0) ?? Answer { status: 599 }
+        })
+    }
+    fn rested(time: u64) { std.sync.Shared.with_mutex<Tape, ()>(state, |mut t: Tape| { t.rested.push(time) }) }
+    fn tape() -> Tape { std.sync.Shared.with_mutex<Tape, Tape>(state, |mut t: Tape| { t.clone() }) }
+}
+
+priv layer Staged: Wire needs { Play } {
+    fn ask(method: str, url: str, body: str, _trusted: str) -> Answer fails { Problem } {
+        let sent = said(read(std.bytes.of_str(body)), "payload")
+        let plain = std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(sent), .UrlNoPad) ?? [])
+        Play.take(if plain == "" { "$method $url" } else { "$method $url $plain" })
+    }
+    fn rest(time: u64) { Play.rested(time) }
+}
+
+priv fn says(status: u16, body: str) needs { Play } { Play.says(Answer { status, nonce: "n", body: std.bytes.of_str(body) }) }
+priv fn says_at(status: u16, place: str, body: str) needs { Play } { Play.says(Answer { status, nonce: "n", location: "$HOST$place", body: std.bytes.of_str(body) }) }
+
+/// The answers until there is an account.
+priv fn lets_in() needs { Play } {
+    says(200, DIRECTORY)
+    says(200, "")
+    says_at(201, "/me", "{}")
+}
+
+priv fn known() -> Issuer { Issuer { directory: "$HOST/dir" } }
+
+/// An order of one name, up to the question whether the name leads here.
+priv fn asks_for_proof() needs { Play } {
+    says_at(201, "/order/1", "{\"status\":\"pending\",\"authorizations\":[\"https://ca.test/check/1\"]}")
+    says(200, "{\"status\":\"pending\",\"identifier\":{\"value\":\"site.test\"},\"challenges\":[{\"type\":\"dns-01\",\"url\":\"no\"},{\"type\":\"http-01\",\"url\":\"https://ca.test/way/1\"}]}")
+    says(200, "{}")
+}
+
+priv fn failed(move result: Result<Issued, Problem>) -> Problem { match (move result) { .Ok(_) => Problem { why: "" }, .Err(problem) => problem } }
+
+test "an order goes from the account to the certificate" {
+    provide { Stage, Staged, tls.Engine, std.sys.SystemFs } {
+        let chain = std.sys.Fs.read("tls/tests/site.pem")?
+        let name = names_of(chain)[0].clone()
+        lets_in()
+        asks_for_proof()
+        says(200, "{\"status\":\"pending\"}")
+        says(200, "{\"status\":\"valid\"}")
+        says(200, "{\"status\":\"ready\",\"finalize\":\"https://ca.test/finish/1\"}")
+        says(200, "{}")
+        Play.says(Answer { status: 200, nonce: "n", wait: 3, body: b"{\"status\":\"processing\"}".to_vec() })
+        says(200, "{\"status\":\"valid\",\"certificate\":\"https://ca.test/cert/1\"}")
+        Play.says(Answer { status: 200, nonce: "n", body: chain.clone() })
+        let a = open(Issuer { directory: "$HOST/dir", email: "me@site.test" }, new_key()?)?
+        let issued = a.order([name.clone()], "")?
+        assert issued.chain == chain
+        assert std.text.from_utf8_lossy(issued.key).starts_with("-----BEGIN PRIVATE KEY-----")
+        let tape = Play.tape()
+        assert tape.answers.is_empty() && tape.rested == [250, 3000]
+        assert tape.asked[2] == "POST https://ca.test/account {\"termsOfServiceAgreed\":true,\"contact\":[\"mailto:me@site.test\"]}"
+        assert tape.asked[3] == "POST https://ca.test/order {\"identifiers\":[{\"type\":\"dns\",\"value\":\"$name\"}]}"
+        assert tape.asked[5] == "POST https://ca.test/way/1 {}"
+        assert tape.asked[9].starts_with("POST https://ca.test/finish/1 {\"csr\":\"MI")
+    }
+}
+
+test "a certificate for other names is not taken" {
+    provide { Stage, Staged, tls.Engine, std.sys.SystemFs } {
+        lets_in()
+        says_at(201, "/order/1", "{\"status\":\"ready\"}")
+        says(200, "{\"status\":\"valid\",\"certificate\":\"https://ca.test/cert/1\"}")
+        Play.says(Answer { status: 200, nonce: "n", body: std.sys.Fs.read("tls/tests/site.pem")? })
+        let a = open(known(), new_key()?)?
+        assert failed(try a.order(["elsewhere.test"], "")).why == "ca.test has sent something else than the certificate for elsewhere.test"
+    }
+}
+
+test "a name that does not lead here is told with a cure" {
+    provide { Stage, Staged, tls.Engine } {
+        lets_in()
+        let a = open(known(), new_key()?)?
+        let cases = [
+            ("connection", "192.0.2.1: Fetching http://site.test/: Timeout", "ca.test cannot reach site.test at 192.0.2.1 on port 80. Is the port open, and is that the address of this server?"),
+            ("unauthorized", "192.0.2.1: Invalid response: 404", "another server answers for site.test at 192.0.2.1. Change its A and AAAA records to the addresses of this server"),
+            ("dns", "DNS problem: NXDOMAIN looking up A for site.test", "site.test has no address in DNS yet. Add an A or AAAA record that points to this server"),
+            ("caa", "CAA record forbids it", "the DNS of site.test does not allow certificates of ca.test. Add it to the CAA record, or remove that record"),
+        ]
+        for (kind, detail, why) in cases {
+            asks_for_proof()
+            says(200, "{\"status\":\"invalid\",\"challenges\":[{\"type\":\"http-01\",\"error\":{\"type\":\"urn:ietf:params:acme:error:$kind\",\"detail\":\"$detail\"}}]}")
+            let problem = failed(try a.order(["site.test"], ""))
+            assert problem.why == why && problem.names == ["site.test"]
+        }
+    }
+}
+
+test "a limit and a broken number of a request are told apart" {
+    provide { Stage, Staged, tls.Engine } {
+        lets_in()
+        let a = open(known(), new_key()?)?
+        // The number was too old: the request goes out again with the new one.
+        says(400, "{\"type\":\"urn:ietf:params:acme:error:badNonce\"}")
+        Play.says(Answer { status: 429, nonce: "n", wait: 7200, body: b"{\"type\":\"urn:ietf:params:acme:error:rateLimited\",\"detail\":\"too many\"}".to_vec() })
+        let problem = failed(try a.order(["site.test"], ""))
+        assert problem.why == "ca.test has a limit for how often it is asked, and it is reached. It says: too many" && problem.wait == 7200 && problem.names.is_empty()
+        for _ in 0..8 { says(400, "{\"type\":\"urn:ietf:params:acme:error:badNonce\"}") }
+        assert failed(try a.order(["site.test"], "")).why == "ca.test takes no requests right now"
+        // Names that the issuer does not want at all.
+        says(400, "{\"type\":\"x:malformed\",\"detail\":\"d\",\"subproblems\":[{\"type\":\"x:rejectedIdentifier\",\"detail\":\"not public\",\"identifier\":{\"value\":\"site.test\"}}]}")
+        let problem = failed(try a.order(["site.test", "b.test"], ""))
+        assert problem.why == "ca.test gives no certificate for site.test: not public" && problem.names == ["site.test"]
+    }
+}
+
+test "an order says what it replaces, unless the issuer does not want to hear it" {
+    provide { Stage, Staged, tls.Engine } {
+        lets_in()
+        let a = open(known(), new_key()?)?
+        says(409, "{\"type\":\"x:alreadyReplaced\",\"detail\":\"again\"}")
+        says(500, "")
+        let _ = try a.order(["site.test"], "a.b")
+        let asked = Play.tape().asked
+        assert asked[3].ends_with(",\"replaces\":\"a.b\"}") && asked[4].ends_with("\"value\":\"site.test\"}]}")
+    }
+}
+
+test "the issuer says when to renew" {
+    provide { Stage, Staged, tls.Engine } {
+        lets_in()
+        let a = open(known(), new_key()?)?
+        Play.says(Answer { status: 200, wait: 5, body: b"{\"suggestedWindow\":{\"start\":\"2027-01-02T00:00:00Z\",\"end\":\"2027-01-03T00:00:00Z\"}}".to_vec() })
+        says(404, "")
+        assert a.renewal("a.b") == .Some((1_798_848_000, 1_798_934_400, 60))
+        assert a.renewal("a.b") == .None && a.renewal("") == .None
+        assert Play.tape().asked[3] == "GET https://ca.test/info/a.b"
+    }
+}
+
+test "an account from a website is bound with its key" {
+    provide { Stage, Staged, tls.Engine } {
+        lets_in()
+        let _ = open(Issuer { directory: "$HOST/dir", binding: .Some(("kid-1", "c2VjcmV0")) }, new_key()?)?
+        let binding = part_of(read(std.bytes.of_str(Play.tape().asked[2][29..].clone())), "externalAccountBinding")
+        let head = said(binding, "protected")
+        assert std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(head), .UrlNoPad)?) == "{\"alg\":\"HS256\",\"kid\":\"kid-1\",\"url\":\"https://ca.test/account\"}"
+        assert said(binding, "signature") == base64url(std.crypto.hmac_sha256(b"secret", std.bytes.of_str("$head.${said(binding, "payload")}")))
+        says(200, DIRECTORY)
+        match (try open(Issuer { directory: "$HOST/dir", binding: .Some(("kid-1", "not base64!")) }, new_key()?)) {
+            .Ok(_) => { assert false }
+            .Err(problem) => { assert problem.why == "the key for the account at ca.test is not base64. Copy it again" }
+        }
+    }
+}
+
+test "the fingerprint of a key is the one of the standard" {
+    provide { tls.Engine } {
+        let key = new_key()?
+        assert thumbprint(key).len() == 43 && thumbprint(key) == thumbprint(key) && thumbprint(b"x".to_vec()) == ""
+    }
+}
+
+test "an address is taken apart" {
+    assert parts_of("https://ca.test/dir?a=b") == .Some(("ca.test", 443, "/dir?a=b"))
+    assert parts_of("https://ca.test:14000") == .Some(("ca.test", 14000, "/"))
+    assert parts_of("https://[::1]:14000/dir") == .Some(("::1", 14000, "/dir")) && parts_of("https://[::1]/") == .Some(("::1", 443, "/"))
+    for bad in ["http://ca.test/", "https://", "https:///x", "https://ca.test:0/", "https://ca.test:x/", "https://ca.test/a b", "https://ca.test/\r\nx: y"] { assert parts_of(bad) == .None }
+}
+
+test "an answer counts when it is whole" {
+    let plain = b"HTTP/1.1 201 Created\r\nReplay-Nonce: abc\r\nLocation: https://ca.test/1\r\nRetry-After: 9\r\nContent-Length: 2\r\n\r\nok"
+    let .Some(answer) = answer_in(plain, false, false) else { fail std.NotFound {} }
+    assert answer.status == 201 && answer.nonce == "abc" && answer.location == "https://ca.test/1" && answer.wait == 9 && answer.body == b"ok".to_vec()
+    assert answer_in(plain[0..plain.len() - 1], false, true).is_none()
+    let .Some(answer) = answer_in(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", false, false) else { fail std.NotFound {} }
+    assert answer.body == b"ok".to_vec()
+    let open_end = b"HTTP/1.1 200 OK\r\nDate: Fri, 01 Jan 2027 00:00:00 GMT\r\nRetry-After: Fri, 01 Jan 2027 00:02:00 GMT\r\n\r\nok"
+    assert answer_in(open_end, false, false).is_none()
+    let .Some(answer) = answer_in(open_end, false, true) else { fail std.NotFound {} }
+    assert answer.wait == 120 && answer.body == b"ok".to_vec()
+}
