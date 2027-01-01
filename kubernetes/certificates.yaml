@@ -1,0 +1,90 @@
+# Certificates from Let's Encrypt for the hosts of a cluster, beside bloodgate.yaml. It takes two steps:
+#   1. kubectl apply -f certificates.yaml
+#   2. In bloodgate.yaml, add "--certificates, blood-certs" to "args" of both containers with "ingress".
+#
+# Who gets one: every host under "tls" of an Ingress whose Secret is not there, and every HTTPS listener of a Gateway with
+#   tls: {options: {leanfoundry.github.io/certificate: order}}
+# A Secret of your own comes first. An Ingress with an annotation of cert-manager is left to that. Let's Encrypt asks at port 80 of each
+# host, so its name has to lead here, and a Gateway needs a listener with HTTP at port 80.
+#
+# Each certificate lies in this namespace as a Secret with the name of its host, and nobody deletes it. Delete the namespace of an
+# application and create it again: it has the same certificate at once, and nothing is ordered. Keys never go to other namespaces.
+# Whoever deletes the namespace blood-certs itself deletes them all.
+apiVersion: v1
+kind: Namespace
+metadata: {name: blood-certs}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: blood-certs, namespace: blood-certs}
+automountServiceAccountToken: false
+---
+# It only reads the cluster, to know which hosts want a certificate.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: blood-certs}
+rules:
+  - {apiGroups: [networking.k8s.io], resources: [ingresses], verbs: [list, watch]}
+  - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
+  - {apiGroups: [""], resources: [services, secrets, namespaces], verbs: [list, watch]}
+  - {apiGroups: [gateway.networking.k8s.io], resources: [gatewayclasses, gateways, httproutes, referencegrants], verbs: [list, watch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: blood-certs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: blood-certs}
+subjects: [{kind: ServiceAccount, name: blood-certs, namespace: blood-certs}]
+---
+# The only place where it may write.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: blood-certs, namespace: blood-certs}
+rules:
+  - {apiGroups: [""], resources: [secrets], verbs: [create, patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: blood-certs, namespace: blood-certs}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: blood-certs}
+subjects: [{kind: ServiceAccount, name: blood-certs, namespace: blood-certs}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: blood-certs, namespace: blood-certs, labels: {app: blood-certs}}
+spec:
+  # Two of them would order everything twice. While none runs, the certificates that are there stay in use.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: blood-certs}}
+  template:
+    metadata: {labels: {app: blood-certs}}
+    spec:
+      serviceAccountName: blood-certs
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: certificates
+          image: bloodgate
+          # letsencrypt-staging is for trying it out: nobody trusts its certificates, and it allows many more. An e-mail address may
+          # follow the name: "letsencrypt me@example.com". Others: zerossl, google, or the https:// address of an ACME directory.
+          args: [certificates, --issuer, letsencrypt]
+          env: [{name: BLOODGATE_STATE, value: /run/bloodgate}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 128Mi}}
+          volumeMounts:
+            - {name: orders, mountPath: /run/bloodgate}
+            - {name: token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+        # Keys lie only in memory here. The Secrets are what stays.
+        - {name: orders, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+        - name: token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 3607}
+              - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}

@@ -33,6 +33,8 @@ struct Followed {
     points: Vec<controller.Point> = []
     is_once: bool = false
     is_json: bool = false
+    /// Who gives the certificates, for the one that orders them. It writes no configuration and no status.
+    issuer: Option<config.Issuer> = .None
 }
 
 @derive(Copy, Eq)
@@ -84,17 +86,27 @@ priv struct Follower {
     is_alone: bool = false
     refused: str = ""
     said: Vec<str> = []
+    /// What is ordered: since when each host is known, in seconds since 1970, and the process that does it, or 0. `next_order` is when it
+    /// begins again.
+    orders: Map<str, u64> = Map.new()
+    clerk: i32 = 0
+    next_order: Option<u64> = .None
     room: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-/// What `bloodgate ingress` means, or why it cannot be meant.
-fn followed_by(args: [str]) -> Followed fails { Unfit } {
+/// What `bloodgate ingress` or `bloodgate certificates` means, or why it cannot be meant.
+fn followed_by(command: str, args: [str]) -> Followed fails { Unfit } {
     let to = Followed {}
+    let is_clerk = command == "certificates"
+    if is_clerk {
+        to.options.store = "blood-certs"
+        to.issuer = .Some(issuer_of("letsencrypt")?)
+    }
     let at: u64 = 0
     while at < args.len() {
         let option = args[at].clone()
         at += 1
-        if option == "--once" {
+        if option == "--once" && !is_clerk {
             to.is_once = true
             continue
         }
@@ -107,13 +119,20 @@ fn followed_by(args: [str]) -> Followed fails { Unfit } {
             continue
         }
         let is_known = false
-        for one in ["--class", "--namespace", "--folder", "--server", "--api", "--certificate", "--address", "--publish-service", "--http-port", "--https-port"] { if one == option { is_known = true } }
-        if !is_known { fail Unfit { why: "\"bloodgate ingress\" has no use for \"$option\". See: bloodgate help ingress" } }
-        if at == args.len() || args[at] == "" || args[at].starts_with("-") { fail Unfit { why: "$option needs a value. See: bloodgate help ingress" } }
+        let all = if is_clerk { ["--class", "--api", "--certificates", "--issuer"].to_vec() } else { ["--class", "--namespace", "--folder", "--server", "--api", "--certificate", "--certificates", "--address", "--publish-service", "--http-port", "--https-port"].to_vec() }
+        for one in all { if one == option { is_known = true } }
+        if !is_known { fail Unfit { why: "\"bloodgate $command\" has no use for \"$option\". See: bloodgate help $command" } }
+        if at == args.len() || args[at] == "" || args[at].starts_with("-") { fail Unfit { why: "$option needs a value. See: bloodgate help $command" } }
         let value = args[at].clone()
         at += 1
         match option {
             "--class" => { to.options.class = value }
+            "--certificates" => {
+                // It becomes a part of paths.
+                for c in std.bytes.of_str(value) { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { fail Unfit { why: "--certificates needs the name of a namespace, such as blood-certs" } } }
+                to.options.store = value
+            }
+            "--issuer" => { to.issuer = .Some(issuer_of(value)?) }
             "--namespace" => { to.space = value }
             "--folder" => { to.options.folder = value }
             "--server" => { to.server = value }
@@ -131,19 +150,27 @@ fn followed_by(args: [str]) -> Followed fails { Unfit } {
             }
         }
     }
+    if to.options.store != "" && to.space != "" { fail Unfit { why: "--certificates and --namespace do not go together: with the second one, the certificates in another namespace are not seen" } }
     if !to.options.folder.starts_with("/") { fail Unfit { why: "--folder needs a whole path, because the configuration names files in it" } }
     // The path becomes a word of the configuration.
     for c in std.bytes.of_str(to.options.folder) { if c <= ' ' || c == '"' || c == '{' || c == '}' || c == ';' { fail Unfit { why: "--folder needs a path without spaces, quotation marks, braces and semicolons" } } }
     to
 }
 
+/// Reads an issuer as the line "certificates" of a configuration has it.
+priv fn issuer_of(words: str) -> config.Issuer fails { Unfit } {
+    let checked = config.check_text("--issuer", "certificates $words\nhttp://localhost files /\n", config.Options {})
+    if checked.config is .Some(model) && model.issuer is .Some(issuer) { return issuer.clone() }
+    fail Unfit { why: if checked.problems.is_empty() { "--issuer needs letsencrypt, zerossl, google or an https:// address" } else { "--issuer: ${checked.problems[0].text}" } }
+}
+
 /// Follows the cluster until somebody ends it. Returns what the program leaves behind.
-fn follow(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } {
-    let wanted = followed_by(args) catch { Unfit { why } => {
+fn follow(command: str, args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } {
+    let wanted = followed_by(command, args) catch { Unfit { why } => {
         announce(why)
         return 2
     } }
-    sys.Linux.call_it(b"bloodgate: ingress")
+    sys.Linux.call_it(std.bytes.of_str("bloodgate: $command"))
     let is_json = wanted.is_json
     let f = begin_following(wanted) catch { Unfit { why } => {
         report(is_json, .Error, why)
@@ -167,7 +194,7 @@ priv fn begin_following(wanted: Followed) -> Follower needs { std.sys.Net, std.s
         if place.ends_with("/") { place = place[0..place.len() - 1].clone() }
     } else { fail Unfit { why: "--api needs an address like http://127.0.0.1:8001" } }
     let address = std.sys.SocketAddr.parse(place) catch { _ => { fail Unfit { why: "$place is no address with a port, like 127.0.0.1:8001" } } }
-    let folder = wanted.options.folder.clone()
+    let folder = if wanted.issuer is .Some(issuer) { store_for(issuer) } else { wanted.options.folder.clone() }
     std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => { fail Unfit { why: "the folder $folder cannot be made: ${kind.message()}" } } }
     let poll = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => { fail Unfit { why: kind.message() } } }
     let f = Follower { wanted: wanted.clone(), poll: move poll, address, host: place, is_secure }
@@ -180,7 +207,7 @@ priv fn begin_following(wanted: Followed) -> Follower needs { std.sys.Net, std.s
 
 priv fn Follower.say(f: Follower, level: Level, line: str) needs { std.sys.Clock, sys.Linux } { report(f.wanted.is_json, level, line) }
 
-priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, sys.Linux, tls.Engine, std.os.Libc } fails { std.sys.IoError } {
+priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } fails { std.sys.IoError } {
     // The first process of a container ends by no signal that it does not ask for.
     let signals = sys.Linux.signals() catch { std.os.Errno { code } => { fail std.sys.io_of(code, "") } }
     std.sys.Poll.register(mut f.poll, signals, std.sys.Token { raw: SIGNALS }, wants(R))?
@@ -202,7 +229,9 @@ priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, st
             f.make()
             if f.wanted.is_once { return 0 }
         }
+        f.send_clerk(signals)
         let until = now + 60_000
+        if f.clerk == 0 && f.next_order is .Some(due) { until = std.num.min(until, now + 1 + due.saturating_sub(seconds_now()) * 1000) }
         for n in 0..f.callers.len() {
             if f.callers[n].stage == .Resting && !f.is_needed(n) { continue }
             until = std.num.min(until, if f.callers[n].stage == .Resting { f.callers[n].next } else { f.callers[n].until })
@@ -216,6 +245,7 @@ priv fn Follower.stay(mut f: Follower) -> u8 needs { std.sys.Net, std.sys.Fs, st
             if n == SIGNALS {
                 let signal = sys.Linux.signal(signals) ?? 0
                 if signal == sys.TERM || signal == sys.INT || signal == sys.QUIT { return 0 }
+                if signal == sys.CHLD { f.hear_clerk() }
             } else if n < f.callers.len() { f.go_on(n) }
         }
     }
@@ -447,7 +477,10 @@ priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Pol
             f.callers[n].failures = 0
             f.callers[n].version = .Some(change.version.clone())
             if change.key != "" {
-                if kind == .Secrets { f.look_at(change.key) }
+                if kind == .Secrets {
+                    f.look_at(change.key)
+                    f.look_at_account()
+                }
                 f.changed()
             }
         }
@@ -511,6 +544,7 @@ priv fn Follower.hears(mut f: Follower, n: u64) needs { std.sys.Net, std.sys.Pol
     if kind == .Secrets {
         f.cluster.refused = Map.new()
         for key in f.cluster.secrets.keys() { f.look_at(key) }
+        f.look_at_account()
     }
     f.changed()
 }
@@ -524,6 +558,116 @@ priv fn Follower.look_at(mut f: Follower, key: str) needs { tls.Engine } {
     if side < 0 { f.cluster.refused.insert(key.clone(), tls.trouble_of(side)) } else { let _ = tls.Engine.forget(side) }
 }
 
+/// Finds out what an issuer hears from here.
+priv fn Follower.look_at_account(mut f: Follower) needs { tls.Engine } {
+    if f.wanted.options.store == "" { return }
+    let key = f.cluster.account(f.wanted.options.store)
+    f.wanted.options.proof = if key.is_empty() { "" } else { acme.thumbprint(key) }
+}
+
+/// Brings the folder for orders and the cluster together, for the hosts that want a certificate. Returns what the cluster does not have
+/// yet. What lies in the cluster counts at first, and then what has been ordered since.
+priv fn Follower.keeps(mut f: Follower, issuer: config.Issuer, wanted: Vec<str>) -> Vec<controller.Write> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } {
+    let (folder, store) = (store_for(issuer), f.wanted.options.store.clone())
+    let all: Vec<controller.Write> = []
+    let account = f.cluster.account(store)
+    f.next_order = .None
+    if account.is_empty() {
+        // Nothing is ordered before every server can answer for it.
+        let new = acme.new_key() ?? []
+        let key = kept_key("$folder/account.key", new) catch { std.sys.IoError { kind, .. } => {
+            f.say(.Error, "$folder cannot be written, so no certificates are ordered: ${kind.message()}")
+            return all
+        } }
+        all.push(controller.keep_account(store, key))
+        return all
+    }
+    if (std.sys.Fs.read("$folder/account.key") ?? []) != account && !f.keeps_file(folder, "account.key", account) { return all }
+    let before = std.mem.replace(mut f.orders, Map.new())
+    for host in wanted {
+        f.orders.insert(host.clone(), before.lookup(host) ?? seconds_now())
+        let file = std.sys.Fs.read(kept_for(folder, [host.clone()])) ?? []
+        let known = f.cluster.ordered(store, host, issuer.directory)
+        if known is .Some(pair) && (file.is_empty() || tls.Engine.starts(pair.0) > tls.Engine.starts(file)) {
+            let both = pair.1.clone()
+            both.append_move(pair.0.clone())
+            let _ = f.keeps_file(folder, "$host.pem", both)
+            continue
+        }
+        let .Some((key, chain)) = halves(file) else { continue }
+        if known != .Some((chain.clone(), key.clone())) { all.push(f.cluster.keep(store, host, issuer.directory, chain, key)) }
+    }
+    f.plan_orders(0)
+    all
+}
+
+priv fn Follower.keeps_file(f: Follower, folder: str, name: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+    put_file(folder, name, bytes, 0o600) catch { std.sys.IoError { kind, .. } => {
+        f.say(.Error, "$folder/$name cannot be written: ${kind.message()}")
+        return false
+    } }
+    true
+}
+
+/// The key and the certificates of a file that has the key first.
+fn halves(file: Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let text = std.text.from_utf8_lossy(file)
+    let .Ok(at) = (try text.find("-----BEGIN CERTIFICATE-----")) else { return .None }
+    if at == 0 { .None } else { .Some((std.bytes.of_str(text[0..at]), std.bytes.of_str(text[at..text.len()]))) }
+}
+
+/// Seconds from the moment that a host is new until its certificate is ordered. By then, every server has the answer for the issuer.
+priv const FOR_ALL_SERVERS: u64 = 5
+
+/// Finds out when the next order is due.
+priv fn Follower.plan_orders(mut f: Follower, not_before: u64) needs { std.sys.Env, std.sys.Fs, tls.Engine } {
+    f.next_order = .None
+    let .Some(issuer) = f.wanted.issuer else { return }
+    let store = store_for(issuer)
+    for host in f.orders.keys() {
+        let due = std.num.max(std.num.max(Order { names: [host.clone()] }.next(store).1, not_before), (f.orders.lookup(host) ?? 0) + FOR_ALL_SERVERS)
+        if due < (f.next_order ?? NEVER) { f.next_order = .Some(due) }
+    }
+}
+
+/// Starts the process that does the orders, if one is due and it is not there yet.
+priv fn Follower.send_clerk(mut f: Follower, signals: i32) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, sys.Linux, tls.Engine, std.os.Libc } {
+    let .Some(due) = f.next_order else { return }
+    let .Some(issuer) = f.wanted.issuer.clone() else { return }
+    let now = seconds_now()
+    if f.clerk > 0 || due > now { return }
+    let process = sys.Linux.fork() catch { std.os.Errno { code } => {
+        f.say(.Error, "the system has no room for the process that orders certificates: ${said_by_system(code)}")
+        f.next_order = .Some(now + A_WHILE)
+        return
+    } }
+    if process > 0 {
+        f.clerk = process
+        return
+    }
+    let _ = sys.Linux.deaf() ?? 0
+    sys.Linux.call_it(b"bloodgate: orders")
+    for caller in f.callers { if caller.fd >= 0 { hang_up(caller.fd) } }
+    let _ = sys.Linux.close(signals)
+    let orders: Vec<Order> = []
+    for host in f.orders.keys() { if (f.orders.lookup(host) ?? 0) + FOR_ALL_SERVERS <= now { orders.push(Order { names: [host.clone()] }) } }
+    be_clerk(issuer, orders, f.wanted.is_json)
+}
+
+/// Takes over what the process for orders has left, once it has ended.
+priv fn Follower.hear_clerk(mut f: Follower) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } {
+    while true {
+        let status: i32 = 0
+        let ended = sys.Linux.ended(mut status) ?? 0
+        if ended <= 0 { return }
+        if ended != f.clerk { continue }
+        f.clerk = 0
+        let has_new = status == HAS_NEW << 8
+        f.plan_orders(if has_new { 0 } else { seconds_now() + A_WHILE })
+        if has_new { f.changed() }
+    }
+}
+
 /// Where the server is reached, for the status of an Ingress.
 priv fn Follower.points(f: Follower) -> Vec<controller.Point> {
     if f.wanted.options.service == "" { return f.wanted.points.clone() }
@@ -532,12 +676,15 @@ priv fn Follower.points(f: Follower) -> Vec<controller.Point> {
 }
 
 /// Makes the configuration, has it taken over if it is another one, and says in the cluster what has come of it.
-priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, sys.Linux } {
+priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, sys.Linux, tls.Engine } {
     let made = controller.routes(f.cluster, f.wanted.options)
-    for line in made.said { if !f.said.contains(line) { f.say(.Warning, line) } }
-    f.said = made.said.clone()
-    if made.text != f.refused {
-        f.take_over(made)
+    // The one that writes the configuration says what is wrong with the Ingresses.
+    if f.wanted.issuer.is_none() {
+        for line in made.said { if !f.said.contains(line) { f.say(.Warning, line) } }
+        f.said = made.said.clone()
+        if made.text != f.refused {
+            f.take_over(made)
+        }
     }
     if f.wanted.is_once { return }
     let trouble = if made.text == f.refused { "the server does not take over the new configuration" } else if f.is_told && f.text == made.text { "" } else { "the server does not have the new configuration yet" }
@@ -547,7 +694,7 @@ priv fn Follower.make(mut f: Follower) needs { std.sys.Fs, std.sys.Clock, sys.Li
     let time = steady()
     f.to_write = []
     let again: Vec<controller.Write> = []
-    let writes = controller.writes(f.cluster, f.wanted.options, made.judged, f.points(), trouble, now)
+    let writes = if f.wanted.issuer is .Some(issuer) { f.keeps(issuer, made.wanted) } else { controller.writes(f.cluster, f.wanted.options, made.judged, f.points(), trouble, now) }
     // Nobody wants any more what was refused, so nobody has to hear of it.
     for what in f.cluster.unwritten.keys() { if !writes.any({ write => write.what == what }) {
         let _ = f.cluster.unwritten.remove(what)

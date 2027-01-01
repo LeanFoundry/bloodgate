@@ -205,6 +205,8 @@ priv fn Maker.judge_gateway(mut m: Maker, cluster: Cluster, gateway: Gateway, ke
             trouble = ("UnsupportedValue", "encrypted connections always end here")
         } else if is_secure && ((one.tls.clone() ?? ListenerTls {}).certificates ?? []).len() > 1 {
             trouble = ("UnsupportedValue", "a listener has only one certificate. Another host needs a listener of its own")
+        } else if is_secure && m.options.store != "" && (one.tls.clone() ?? ListenerTls {}).is_ordered() {
+            if !config.can_be_ordered(host) { trouble = ("UnsupportedValue", "a certificate can only be ordered for a public name without a star") }
         } else if is_there((one.tls.clone() ?? ListenerTls {}).options) {
             trouble = ("UnsupportedValue", "options of \"tls\" are not supported")
         } else if is_there(one.filters) {
@@ -233,6 +235,11 @@ priv fn Maker.judge_gateway(mut m: Maker, cluster: Cluster, gateway: Gateway, ke
                     .Ok(name) => { file = name }
                     .Err(e) => { refs = (e.reason, e.why) }
                 }
+            }
+            if file == "" && refs.0 == "" && trouble.0 == "" && (one.tls.clone() ?? ListenerTls {}).is_ordered() {
+                file = m.stored(cluster, host)
+                let has_door = listeners.any({ other => other.protocol == "HTTP" && other.port == 80 && is_covered((other.hostname ?? "").ascii_lower_str(), host) })
+                if file == "" { refs = ("InvalidCertificateRef", if has_door { "the certificate for $host is being ordered" } else { "the certificate for $host cannot be ordered: the issuer asks at port 80, and no listener with HTTP has this host there" }) }
             }
             if file == "" && refs.0 == "" { refs = ("InvalidCertificateRef", "it names no certificate") }
         }
@@ -650,6 +657,8 @@ fn Maker.gateways_text(m: Maker, cluster: Cluster, judged: Judged) -> str {
                 if one.host == "" { has_all = true }
                 let hosts = [one.host.clone()].to_vec()
                 for offer in one.offers { if !hosts.contains(offer.host) { hosts.push(offer.host.clone()) } }
+                // The issuer asks for the host of an encrypted listener here.
+                if port == 80 && !one.is_secure { for other in gateway.listeners { if other.is_secure && m.made.wanted.contains(other.host) && is_covered(one.host, other.host) && !hosts.contains(other.host) { hosts.push(other.host.clone()) } } }
                 hosts.sort()
                 for host in hosts {
                     // Each host belongs to the listener that names it best, whatever the others would have for it.
@@ -676,6 +685,7 @@ priv fn Maker.write_site(m: Maker, listener: JudgedListener, host: str, inner: u
     // Between equals, the offers already have the right order.
     order.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
     if !order.is_empty() { text.push(SAYS_HTTPS) }
+    if !listener.is_secure && !order.any({ one => is_for_issuer(listener.offers[one.1].path) && !listener.offers[one.1].is_exact }) { m.write_answer(host, mut text) }
     let done: Vec<str> = []
     let has_rest = false
     for one in order {

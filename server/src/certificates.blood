@@ -8,7 +8,7 @@ priv const ENOUGH: u64 = 30_000
 /// What the process leaves behind if there is something new.
 const HAS_NEW: i32 = 10
 /// Seconds until somebody looks again if nothing new has come.
-priv const A_WHILE: u64 = 60
+const A_WHILE: u64 = 60
 /// Seconds after which an order is tried again: the first time, the second time, and so on.
 priv const PAUSES_BETWEEN: [u64; 6] = [60, 300, 1800, 7200, 21_600, 86_400]
 /// Seconds until the issuer is asked again when to renew, if it has not answered.
@@ -310,9 +310,12 @@ fn Keeper.send_clerk(mut k: Keeper) needs { std.sys.Net, std.sys.Env, std.sys.Fs
     for line in k.callers { let _ = sys.Linux.close(line) }
     for mate in k.mates { let _ = sys.Linux.close(mate.line) }
     for line in [k.signals, k.office, k.passage.0, k.passage.1] { if line >= 0 { let _ = sys.Linux.close(line) } }
+    be_clerk(issuer, orders_of(setup.config), setup.config.messages_json)
+}
+
+/// Does the orders, and ends the process.
+fn be_clerk(issuer: config.Issuer, orders: Vec<Order>, is_json: bool) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.os.Libc } {
     let store = store_for(issuer)
-    let orders = orders_of(setup.config)
-    let is_json = setup.config.messages_json
     provide { acme.Network } {
         // Another server with the same folder may be at it.
         let has_new = std.sys.Fs.with_lock("$store/lock", .ExclusiveNonBlocking, || do_orders(store, for_acme(issuer), orders, is_json)) ?? false

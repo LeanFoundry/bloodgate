@@ -31,16 +31,22 @@ bloodgate COMMAND
   reopen [PATH]                   Opens the logs again under their names, after somebody has moved the files away.
   quit [PATH]                     Ends the running server once its visitors have their answers.
   stop [PATH]                     Ends the running server. The last answers may take 5 seconds.
-  ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--address ADDRESS]
+  ingress [--class NAME] [--namespace NAME] [--folder FOLDER] [--server PATH] [--certificate NAMESPACE/NAME] [--certificates NAMESPACE] [--address ADDRESS]
           [--publish-service NAMESPACE/NAME] [--http-port NUMBER] [--https-port NUMBER] [--api URL] [--external-names] [--once] [--json]
                                   Follows the Ingresses of a Kubernetes cluster, and its Gateways and HTTPRoutes if it has the Gateway API. It writes routes.conf and the certificates into a folder,
                                   /run/bloodgate, for a configuration that includes that file, and has the server beside it take over
                                   every change. --class says whose Ingresses count, usually bloodgate. --certificate names a Secret for
-                                  hosts without a certificate of their own. --address or --publish-service say what the status of the
+                                  hosts without a certificate of their own. --certificates names the namespace
+                                  that \"bloodgate certificates\" puts the ordered ones into. --address or --publish-service say what the status of the
                                   Ingresses shows. Each Gateway gets a service like that of --publish-service, beside it, and a port from
                                   10000 on for each of its own. With --namespace, Gateways are not followed. It listens on 8000 and 8443 without other numbers. --server is the configuration of the server if there are several. --once ends after
                                   the first time, before a server starts. --api is where kubectl proxy listens, for a
                                   start outside of a cluster.
+  certificates [--issuer \"ISSUER [E-MAIL]\"] [--certificates NAMESPACE] [--class NAME] [--api URL] [--json]
+                                  Orders certificates for the hosts of a Kubernetes cluster that have none, and renews them in time. Each one
+                                  lies as a Secret in a namespace of its own, blood-certs, and stays there when the one that it was for goes.
+                                  --issuer has the same words as the line certificates of a configuration, usually letsencrypt. One of
+                                  these runs beside all servers, which find the certificates with: ingress --certificates NAMESPACE
   version                         Shows the version of this program.
   help [COMMAND]                  Shows this list, or only what it says about one command.
 
@@ -49,7 +55,7 @@ says the same as PATH.
 "
 
 /// Every command, how many words can follow it, and its options.
-const COMMANDS: [(str, u64, str); 16] = [
+const COMMANDS: [(str, u64, str); 17] = [
     ("check", 1, "--all --json -c"),
     ("explain", 2, "-c"),
     ("words", 1, ""),
@@ -63,7 +69,8 @@ const COMMANDS: [(str, u64, str); 16] = [
     ("reopen", 1, "-c"),
     ("quit", 1, "-c"),
     ("stop", 1, "-c"),
-    ("ingress", 0, "--class --namespace --folder --server --certificate --address --publish-service --http-port --https-port --api --external-names --once --json"),
+    ("ingress", 0, "--class --namespace --folder --server --certificate --certificates --address --publish-service --http-port --https-port --api --external-names --once --json"),
+    ("certificates", 0, "--issuer --certificates --class --api --json"),
     ("version", 0, ""),
     ("help", 1, ""),
 ]

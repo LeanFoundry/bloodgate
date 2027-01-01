@@ -14,6 +14,9 @@ pub struct Options {
     pub service: str = ""
     /// Services of the type ExternalName count. Whoever may make one can then have the server ask any address that it reaches.
     pub has_external: bool = false
+    /// The namespace with the certificates that are ordered, and what an issuer hears behind its own word. Without the first, none are.
+    pub store: str = ""
+    pub proof: str = ""
 }
 
 /// A certificate and its key, for the files `name.pem` and `name.key`. Without a certificate, the key is a list of names and passwords.
@@ -28,6 +31,8 @@ pub struct Routes {
     pub files: Vec<Files> = []
     /// What is wrong with the Ingresses. Everything else is served.
     pub said: Vec<str> = []
+    /// The hosts that want a certificate which is ordered.
+    pub wanted: Vec<str> = []
     /// What is to be said about each Gateway and its routes.
     pub judged: Judged = Judged {}
 }
@@ -462,18 +467,27 @@ priv fn Maker.pods(m: Maker, cluster: Cluster, service: str, port: str) -> Vec<s
 
 /// The name of the files with the certificate that an Ingress has for a host.
 priv fn Maker.files_for(mut m: Maker, cluster: Cluster, one: Ingress, spec: IngressSpec, host: str) -> str {
+    let is_wanted = false
     for tls in spec.tls ?? [] {
         let hosts = tls.hosts.clone() ?? []
         let is_meant = hosts.is_empty()
         for name in hosts { if covers(name.ascii_lower_str(), host) { is_meant = true } }
-        if !is_meant || tls.secret_name == "" { continue }
+        if !is_meant { continue }
+        if m.can_order(cluster, one, tls.secret_name, host) {
+            is_wanted = true
+            continue
+        }
+        if tls.secret_name == "" { continue }
         let files = m.pair(cluster, "${one.metadata.space}/${tls.secret_name}") catch { NoPair { why } => {
             m.say(one.metadata.key(), "there is no certificate \"${tls.secret_name}\"$why, so \"$host\" has none")
             continue
         } }
         return files
     }
-    ""
+    if !is_wanted { return "" }
+    let files = m.stored(cluster, host)
+    if files == "" && m.options.proof == "" { m.say(one.metadata.key(), "nobody orders a certificate for \"$host\" yet: \"bloodgate certificates\" has put no account into the namespace \"${m.options.store}\"") }
+    files
 }
 
 struct NoPair { why: str }
@@ -555,6 +569,7 @@ priv fn Maker.write_host(m: Maker, host: Host, mut text: str) {
         let end = host.name[1..host.name.len()].clone().replace(".", "\\.")
         text.push("    if {host} !~ ^[^.]+$end$ { ${m.rest} }\n")
     }
+    if !host.ways.any({ way => is_for_issuer(way.path) && !way.is_exact && !way.is_regex }) { m.write_answer(host.name, mut text) }
     let has_all = false
     // Beside a pattern, the paths are patterns too, and the longest text comes first, as with nginx.
     let has_regex = host.ways.any({ way => way.is_regex })
@@ -587,7 +602,8 @@ priv fn Maker.write_twin(m: Maker, twin: (str, str, str), mut text: str) {
         let path = "${m.options.folder}/${twin.2}"
         text.push("    listen ${m.options.https_port} tls\n    certificate $path.pem $path.key\n")
     }
-    text.push("    set {came} {scheme}\n    if {peer} is not {client} and {header.x-forwarded-proto} is https { set {came} https }\n    redirect 308 \"{came}://${twin.0}{uri}\"\n}\n")
+    m.write_answer(twin.1, mut text)
+    text.push("    set {came} {scheme}\n    if {peer} is not {client} and {header.x-forwarded-proto} is https { set {came} https }\n    ${if m.made.wanted.contains(twin.1) { "/* " } else { "" }}redirect 308 \"{came}://${twin.0}{uri}\"\n}\n")
 }
 
 /// What stands before the block of a path.

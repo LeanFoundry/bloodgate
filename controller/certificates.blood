@@ -1,0 +1,92 @@
+/// Certificates that are ordered for the hosts of a cluster. They lie in one namespace of their own, so they outlast the namespaces that
+/// they are for, and whoever comes back with the same host gets the same certificate.
+namespace controller
+
+/// Who has given a certificate, on its Secret.
+priv const ISSUER: str = "leanfoundry.github.io/issuer"
+/// The option of a listener that has its certificate ordered.
+priv const ORDERS: str = "leanfoundry.github.io/certificate"
+/// The Secret with the key of the account. No host has a name without a dot, so it is never in the way of one.
+priv const ACCOUNT: str = "bloodgate-account"
+/// Where an issuer looks for its answer (RFC 8555, 8.3).
+priv const CHALLENGE: str = "/.well-known/acme-challenge"
+
+@derive(std.Json)
+priv struct SecretMeta {
+    name: str
+    @std.Json(rename: "namespace") space: str
+    annotations: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct NewSecret {
+    @std.Json(rename: "apiVersion") version: str = "v1"
+    kind: str = "Secret"
+    @std.Json(rename: "type") of: str = "kubernetes.io/tls"
+    metadata: SecretMeta
+    data: Pair
+}
+
+/// Whether somebody else, such as cert-manager, gets the certificates of an Ingress.
+priv fn Meta.has_other_orders(meta: Meta) -> bool {
+    for name in ["cert-manager.io/issuer", "cert-manager.io/cluster-issuer", "kubernetes.io/tls-acme"] { if meta.note(name) is .Some(_) { return true } }
+    false
+}
+
+/// Whether an Ingress gets its certificate for a host from the ordered ones, if it has none in this Secret.
+fn Maker.can_order(m: Maker, cluster: Cluster, one: Ingress, secret: str, host: str) -> bool {
+    m.options.store != "" && config.can_be_ordered(host) && !one.metadata.has_other_orders() && (secret == "" || !cluster.secrets.contains("${one.metadata.space}/$secret"))
+}
+
+/// Takes note that a host wants a certificate, and gives the name of the files with the one it has.
+fn Maker.stored(mut m: Maker, cluster: Cluster, host: str) -> str {
+    if !m.made.wanted.contains(host) { m.made.wanted.push(host.clone()) }
+    m.pair(cluster, "${m.options.store}/$host") ?? ""
+}
+
+/// Whether the options of a listener say that its certificate is ordered, and nothing else.
+fn ListenerTls.is_ordered(one: ListenerTls) -> bool {
+    let options = std.json.decode<Map<str, str>>(one.options) ?? Map.new()
+    options.len() == 1 && options.lookup(ORDERS) == .Some("order")
+}
+
+/// The answer to the issuer, for a host without TLS.
+fn Maker.write_answer(m: Maker, host: str, mut text: str) {
+    if m.options.proof == "" || !m.made.wanted.contains(host) { return }
+    text.push("    \"$CHALLENGE/*\" {\n        separate\n        if {path} ~ \"^$CHALLENGE/([-_A-Za-z0-9]+)$$\" { respond 200 \"{1}.${m.options.proof}\" }\n        respond 404\n    }\n")
+}
+
+/// Whether a path is the one where the issuer asks.
+fn is_for_issuer(path: str) -> bool { path == CHALLENGE }
+
+/// The key of the account that orders, or nothing.
+pub fn Cluster.account(cluster: Cluster, store: str) -> Vec<u8> {
+    let .Some(secret) = cluster.secrets.get_view("$store/$ACCOUNT") else { return [] }
+    let .Some(data) = secret.data else { return [] }
+    std.enc.base64_decode_vec(std.bytes.of_str(data.key), .Standard) ?? []
+}
+
+/// The certificate and its key that lie in the cluster for a host, if this issuer has given them.
+pub fn Cluster.ordered(cluster: Cluster, store: str, host: str, directory: str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Some(secret) = cluster.secrets.get_view("$store/$host") else { return .None }
+    if secret.metadata.note(ISSUER) != .Some(directory.clone()) { return .None }
+    secret.pair()
+}
+
+/// What puts the key of the account into the cluster. Only somebody without one does that.
+pub fn keep_account(store: str, key: Vec<u8>) -> Write { Cluster {}.keep(store, ACCOUNT, "", [], key) }
+
+/// What puts a certificate and its key into the cluster.
+pub fn Cluster.keep(cluster: Cluster, store: str, name: str, directory: str, chain: Vec<u8>, key: Vec<u8>) -> Write {
+    let notes: Map<str, str> = Map.new()
+    if directory != "" { notes.insert(ISSUER.clone(), directory.clone()) }
+    let data = Pair { chain: std.enc.base64_str(chain, .Standard), key: std.enc.base64_str(key, .Standard) }
+    let body = std.json.encode(NewSecret { metadata: SecretMeta { name: name.clone(), space: store.clone(), annotations: notes }, data })
+    let all = "/api/v1/namespaces/$store/secrets"
+    let what = "the Secret $store/$name"
+    let end = file_name(Meta {}, std.bytes.of_str(body))
+    if cluster.secrets.get_view("$store/$name") is .Some(known) {
+        return Write { what, method: "PATCH", path: "$all/$name", body, version: "${known.metadata.resource_version}$end" }
+    }
+    Write { what, method: "POST", path: all, body, version: end }
+}

@@ -2,7 +2,7 @@
 namespace bloodgate
 
 test "what follows the Ingresses says what it does not understand" {
-    let why: fn([str]) -> str = { args => match (try followed_by(args)) { .Ok(_) => "", .Err(e) => e.why } }
+    let why: fn([str]) -> str = { args => match (try followed_by("ingress", args)) { .Ok(_) => "", .Err(e) => e.why } }
     assert why(["--class", "x", "--once", "--external-names", "--address", "10.0.0.1", "--address", "a.test", "--publish-service", "a/b", "--certificate", "a/b"]) == ""
     assert why(["--clas", "x"]) == "\"bloodgate ingress\" has no use for \"--clas\". See: bloodgate help ingress"
     assert why(["--class"]).starts_with("--class needs a value") && why(["--class", "--once"]).starts_with("--class needs a value")
@@ -11,12 +11,31 @@ test "what follows the Ingresses says what it does not understand" {
     assert why(["--folder", "a"]).contains("whole path") && why(["--folder", "/a b"]).contains("without spaces")
 }
 
+test "what orders the certificates of a cluster says what it does not understand" {
+    let why: fn([str]) -> str = { args => match (try followed_by("certificates", args)) { .Ok(_) => "", .Err(e) => e.why } }
+    assert why([]) == "" && why(["--issuer", "zerossl me@example.com account a b", "--certificates", "certs", "--class", "x", "--json"]) == ""
+    assert why(["--once"]) == "\"bloodgate certificates\" has no use for \"--once\". See: bloodgate help certificates"
+    assert why(["--issuer", "letsencript"]).starts_with("--issuer: nobody called \"letsencript\" is known")
+    assert why(["--certificates", "a/b"]).ends_with("such as blood-certs")
+    let both = match (try followed_by("ingress", ["--certificates", "a", "--namespace", "b"])) { .Ok(_) => "", .Err(e) => e.why }
+    assert both.contains("do not go together")
+    let usual = match (try followed_by("certificates", [])) { .Ok(one) => one, .Err(_) => Followed {} }
+    assert usual.options.store == "blood-certs" && usual.issuer.is_some()
+}
+
+test "a file with a key and its certificates comes apart as it was put together" {
+    let chain = "-----BEGIN CERTIFICATE-----\na\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nb\n-----END CERTIFICATE-----\n"
+    assert halves(std.bytes.of_str("key\n$chain")) == .Some((std.bytes.of_str("key\n"), std.bytes.of_str(chain)))
+    assert halves(std.bytes.of_str(chain)) == .None && halves([]) == .None
+}
+
 /// What there is of each kind at first. What is written into the file with the name of the kind is told as a change.
 priv fn first_of(path: str) -> (str, str) {
     if path.contains("/ingresses") { return ("ingresses", "{\"metadata\":{\"name\":\"i\",\"namespace\":\"n\",\"resourceVersion\":\"4\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"rules\":[{\"host\":\"a.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}},{\"host\":\"*.w.test\",\"http\":{\"paths\":[{\"path\":\"/\",\"pathType\":\"Prefix\",\"backend\":{\"service\":{\"name\":\"s\",\"port\":{\"number\":80}}}}]}}]}}") }
     if path.contains("/services") { return ("services", "{\"metadata\":{\"name\":\"s\",\"namespace\":\"n\"},\"spec\":{\"ports\":[{\"port\":80}]}}") }
     for name in ["endpointslices", "gatewayclasses", "gateways", "httproutes", "referencegrants", "namespaces?"] { if path.contains("/$name") { return (name.replace("?", ""), "") } }
-    ("secrets", "")
+    // Those with passwords are asked for by a label.
+    (if path.contains("labelSelector") { "logins" } else { "secrets" }, "")
 }
 
 /// Without `has_gateways`, it is a cluster that has never heard of the Gateway API.
@@ -119,7 +138,7 @@ test "what changes in a cluster arrives at the server beside it" {
         let args: Vec<str> = ["--folder", "$place/run", "--api", "http://127.0.0.1:28986", "--address", "10.9.9.9", "--server", "$place/a.conf", "--http-port", "28988"]
         if first == 0 {
             args.push("--once")
-            let _ = sys.Linux.leave(follow(args).to_i32())
+            let _ = sys.Linux.leave(follow("ingress", args).to_i32())
         }
         expect(ends_well(first), "the first configuration")?
         expect((std.sys.Fs.read_text("$place/run/routes.conf")?).contains("/* respond 503"), "nobody answers for the service yet")?
@@ -130,7 +149,7 @@ test "what changes in a cluster arrives at the server beside it" {
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
         let _ = talk("$place/door", "GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
         let follower = sys.Linux.fork()?
-        if follower == 0 { let _ = sys.Linux.leave(follow(args).to_i32()) }
+        if follower == 0 { let _ = sys.Linux.leave(follow("ingress", args).to_i32()) }
         defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
         expect(asks_ingress("a.test", " 503 "), "503 at first")?
         expect(is_written("$place/patched-ingresses", "\"ip\":\"10.9.9.9\""), "the status")?
@@ -168,7 +187,7 @@ test "a Gateway gets a service, its routes are served, and it is told so" {
         defer { let _ = sys.Linux.kill(keeper, sys.KILL) ?? 0 }
         let _ = talk("$place/door", "GET / HTTP/1.1\r\nHost: b.test\r\nConnection: close\r\n\r\n")
         let follower = sys.Linux.fork()?
-        if follower == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:28976", "--publish-service", "gate/way", "--server", "$place/a.conf", "--http-port", "28978"]).to_i32()) }
+        if follower == 0 { let _ = sys.Linux.leave(follow("ingress", ["--folder", "$place/run", "--api", "http://127.0.0.1:28976", "--publish-service", "gate/way", "--server", "$place/a.conf", "--http-port", "28978"]).to_i32()) }
         defer { let _ = sys.Linux.kill(follower, sys.KILL) ?? 0 }
         tell_change(place, "services", "ADDED", "{\"metadata\":{\"name\":\"way\",\"namespace\":\"gate\"},\"spec\":{\"type\":\"ClusterIP\",\"selector\":{\"app\":\"g\"}}}")
         tell_change(place, "endpointslices", "ADDED", pods("6", "\"127.0.0.1\"").replace("28987", "28977"))
@@ -226,12 +245,49 @@ test "Ingresses do not wait for ever for a part of the Gateway API that does not
         }
         defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
         let first = sys.Linux.fork()?
-        if first == 0 { let _ = sys.Linux.leave(follow(["--folder", "$place/run", "--api", "http://127.0.0.1:28966", "--http-port", "28968", "--once"]).to_i32()) }
+        if first == 0 { let _ = sys.Linux.leave(follow("ingress", ["--folder", "$place/run", "--api", "http://127.0.0.1:28966", "--http-port", "28968", "--once"]).to_i32()) }
         for _ in 0..15 {
             if is_written("$place/run/routes.conf", "a.test") { break }
         }
         expect(ends_well(first), "it ends by itself")?
         expect((std.sys.Fs.read_text("$place/run/routes.conf")?).contains("a.test"), "the Ingress is there")?
+    }
+}
+
+test "the key of the account goes into the cluster before anything is ordered, and a certificate that lies there is used again" {
+    provide { sys.Linux, tls.Engine, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.SystemStdio, std.os.Libc } {
+        let place = "${std.sys.Fs.read_link("/proc/self/cwd")?}/local/server-test-orders"
+        std.sys.Fs.remove_tree(place) ?? ()
+        std.sys.Fs.make_dir_all(place)?
+        defer { std.sys.Fs.remove_tree(place) ?? () }
+        let cluster = sys.Linux.fork()?
+        if cluster == 0 {
+            play_cluster(place, 28956, true) ?? ()
+            let _ = sys.Linux.leave(0)
+        }
+        defer { let _ = sys.Linux.kill(cluster, sys.KILL) ?? 0 }
+        let clerk = sys.Linux.fork()?
+        // Nobody is at this address, so nothing leaves this machine.
+        if clerk == 0 { let _ = sys.Linux.leave(provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODGATE_STATE", "$place/state")])?) } { follow("certificates", ["--api", "http://127.0.0.1:28956", "--issuer", "https://127.0.0.1:1/dir"]).to_i32() }) }
+        defer { let _ = sys.Linux.kill(clerk, sys.KILL) ?? 0 }
+        expect(is_written("$place/patched-made", "\"name\":\"bloodgate-account\""), "the account")?
+        let sent = std.sys.Fs.read_text("$place/patched-made")?
+        expect(sent.starts_with("POST /api/v1/namespaces/blood-certs/secrets ") && sent.contains("\"type\":\"kubernetes.io/tls\""), "where the account goes")?
+        let folder = "$place/state/certificates/127.0.0.1-1-dir"
+        let key = std.sys.Fs.read("$folder/account.key")?
+        expect(sent.contains(std.enc.base64_str(key, .Standard)), "the key is the one in the folder")?
+        // Another one was faster, or this one has lost its folder: what lies in the cluster counts.
+        let other = acme.new_key()?
+        tell_change(place, "secrets", "ADDED", "{\"metadata\":{\"name\":\"bloodgate-account\",\"namespace\":\"blood-certs\",\"resourceVersion\":\"6\"},\"data\":{\"tls.crt\":\"\",\"tls.key\":\"${std.enc.base64_str(other, .Standard)}\"}}")
+        expect(is_written("$folder/account.key", std.text.from_utf8_lossy(other)), "the key from the cluster")?
+        expect(is_taken("$place/secrets"), "the first change")?
+        let (chain, private) = (std.sys.Fs.read("tls/tests/site.pem")?, std.sys.Fs.read("tls/tests/site.key")?)
+        tell_change(place, "secrets", "ADDED", "{\"metadata\":{\"name\":\"a.example.com\",\"namespace\":\"blood-certs\",\"resourceVersion\":\"7\",\"annotations\":{\"leanfoundry.github.io/issuer\":\"https://127.0.0.1:1/dir\"}},\"data\":{\"tls.crt\":\"${std.enc.base64_str(chain, .Standard)}\",\"tls.key\":\"${std.enc.base64_str(private, .Standard)}\"}}")
+        tell_change(place, "ingresses", "ADDED", "{\"metadata\":{\"name\":\"j\",\"namespace\":\"n\",\"resourceVersion\":\"8\"},\"spec\":{\"ingressClassName\":\"bloodgate\",\"tls\":[{\"hosts\":[\"a.example.com\"]}],\"rules\":[{\"host\":\"a.example.com\"}]}}")
+        expect(is_written("$folder/a.example.com.pem", "${std.text.from_utf8_lossy(private)}${std.text.from_utf8_lossy(chain)}"), "the certificate from the cluster")?
+        expect((std.sys.Fs.read_text("$place/patched-made")?) == sent, "nothing else is written")?
+        let _ = sys.Linux.kill(clerk, sys.TERM)?
+        expect(ends_well(clerk), "it ends when it is asked to")?
     }
 }
 

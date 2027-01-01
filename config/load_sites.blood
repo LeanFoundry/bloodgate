@@ -416,8 +416,8 @@ priv fn Loader.miss_certificate(mut loader: Loader, line: Line, hosts: Vec<Host>
     }
 }
 
-/// Whether an issuer checks this name over HTTP.
-priv fn can_be_ordered(name: str) -> bool { is_public(name) && !name.starts_with("*.") && ip(name).is_none() }
+/// Whether an issuer that looks at port 80 can give a certificate for a name.
+pub fn can_be_ordered(name: str) -> bool { is_public(name) && !name.starts_with("*.") && ip(name).is_none() }
 
 /// Reads who gives the certificates.
 fn Loader.certificates(mut loader: Loader, line: Line) {

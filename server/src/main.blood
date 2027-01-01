@@ -8,8 +8,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     if served(args, folder ?? "/") is .Some(path) {
         provide { sys.Linux, std.os.Libc, tls.Engine } { return keep(path) }
     }
-    if !args.is_empty() && args[0] == "ingress" && !args.contains("--help") && !args.contains("-h") {
-        provide { sys.Linux, std.os.Libc, tls.Engine } { return follow(args[1..args.len()]) }
+    if !args.is_empty() && (args[0] == "ingress" || args[0] == "certificates") && !args.contains("--help") && !args.contains("-h") {
+        provide { sys.Linux, std.os.Libc, tls.Engine } { return follow(args[0], args[1..args.len()]) }
     }
     let answered = Answered {}
     provide { sys.Linux, std.os.Libc, tls.Engine } { answered = answer(args, folder ?? "/") }
