@@ -130,7 +130,7 @@ priv fn is_steady(text: config.Text) -> bool {
         let is_same = match value {
             .Header(_) | .Cookie(_) => true
             .Plain(plain) => match plain {
-                .Client | .Peer | .ForwardedFor | .FrontAddress | .FrontPort | .Host | .Uri | .Method | .Scheme | .Protocol | .Id | .Site => true
+                .Client | .Peer | .ForwardedFor | .FrontAddress | .FrontPort | .Host | .Uri | .UriEscaped | .Method | .Scheme | .Protocol | .Id | .Site => true
                 _ => false
             }
             _ => false

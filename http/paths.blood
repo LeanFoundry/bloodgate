@@ -82,6 +82,14 @@ pub fn escape(part: [u8], is_query: bool, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Writes a whole address as a part of another one. Only letters, digits and `-._~/` stay as they are.
+pub fn escape_all(address: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..address.len() {
+        let c = address[i]
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '/' { out.push_byte(c) } else { push_percent(mut out, c) }
+    }
+}
+
 /// Writes an address in which nothing can end its line. All else in it stays as it is.
 pub fn keep_in_line(address: [u8], mut out: std.bytes.Bytes) {
     for i in 0..address.len() {

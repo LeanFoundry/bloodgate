@@ -7,6 +7,7 @@ pub enum Plain {
     Host,
     Path,
     Uri,
+    UriEscaped,
     Query,
     MarkedQuery,
     Mark,
@@ -72,10 +73,11 @@ pub enum Plain {
 }
 
 /// Their names, and what they are.
-pub const VALUES: [(str, Plain, str); 65] = [
+pub const VALUES: [(str, Plain, str); 66] = [
     ("host", .Host, "The name that the visitor asked for, in small letters."),
     ("path", .Path, "The path without its query, decoded. In the address of a redirect or of an application it is encoded again."),
     ("uri", .Uri, "The path and the query as the visitor sent them."),
+    ("uri.escaped", .UriEscaped, "The same, so that it can stand in the query of another address."),
     ("query", .Query, "What follows the question mark."),
     ("?query", .MarkedQuery, "The same with its question mark, or nothing."),
     ("?", .Mark, "A question mark if there is a query."),

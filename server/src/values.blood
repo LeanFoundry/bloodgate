@@ -418,6 +418,7 @@ priv fn Visit.plain_value(mut visit: Visit, setup: Setup, plain: config.Plain, m
         .Host => { visit.push_host(setup, mut out) }
         .Path => { out.push_bytes(visit.path_now()) }
         .Uri => { out.push_bytes(visit.target()) }
+        .UriEscaped => { http.escape_all(visit.target(), mut out) }
         .Query => { out.push_bytes(visit.query_now()) }
         .MarkedQuery => {
             if visit.is_asking() {

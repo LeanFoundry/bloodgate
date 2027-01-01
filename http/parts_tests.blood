@@ -63,6 +63,9 @@ test "paths and addresses are encoded" {
     escape("&+", false, mut out)
     assert out.to_str()? == "a%26b%2Bc%20d&+"
     out.clear()
+    escape_all("/a b?c=d&e=%20", mut out)
+    assert out.to_str()? == "/a%20b%3Fc%3Dd%26e%3D%2520"
+    out.clear()
     keep_in_line("/a?b=%20\r\nc é", mut out)
     assert out.to_str()? == "/a?b=%20%0D%0Ac%20%C3%A9"
 }

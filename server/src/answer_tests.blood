@@ -111,12 +111,13 @@ test "lines of the configuration are in the answer" {
         defer { std.sys.Fs.remove_tree(place) ?? () }
         std.sys.write_text("$place/www/a.css", "a")?
         std.sys.write_text("$place/www/404.html", "nothing at {path}")?
-        let lines = "files $place/www\nerrors 404 /404.html\n/a.css { expires 1y; header X-Path {path} }\n/r/* { redirect 302 https://b.test{uri} }\n"
+        let lines = "files $place/www\nerrors 404 /404.html\n/a.css { expires 1y; header X-Path {path} }\n/r/* { redirect 302 https://b.test{uri} }\n/in/* { redirect 302 https://b.test/in?rd={uri.escaped} }\n"
         let asker = Asker.new(place, lines)?
         let css = asker.ask(get("/a.css", ""))
         assert css.contains("|expires: Sun, 26 Dec 2027 11:59:59 GMT|cache-control: max-age=31536000|") && css.contains("|X-Path: /a.css|")
         let moved = asker.ask(get("/r/x?y=1", ""))
         assert moved.starts_with("HTTP/1.1 302 ") && moved.contains("|location: https://b.test/r/x?y=1")
+        assert asker.ask(get("/in/x?y=1&z=2", "")).contains("|location: https://b.test/in?rd=/in/x%3Fy%3D1%26z%3D2|")
         let lost = asker.ask(get("/none", ""))
         assert lost.starts_with("HTTP/1.1 404 ") && lost.ends_with("||nothing at {path}")
     }
