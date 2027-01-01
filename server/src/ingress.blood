@@ -614,7 +614,7 @@ priv fn Follower.take_over(mut f: Follower, made: controller.Routes) needs { std
 }
 
 /// Writes a file so that nobody ever sees half of it.
-priv fn put_file(folder: str, name: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn put_file(folder: str, name: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let half = "$folder/.$name.new"
     std.sys.Fs.remove(half) ?? ()
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(half), .CreateNew, mode)?

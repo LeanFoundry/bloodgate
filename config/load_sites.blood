@@ -2,6 +2,12 @@
 /// Sites: their names, ports and certificates.
 namespace config
 
+priv const LETS_ENCRYPT: str = "https://acme-v02.api.letsencrypt.org/directory"
+/// Certificates from there count nowhere, but there are hardly any limits.
+priv const ITS_TESTS: str = "https://acme-staging-v02.api.letsencrypt.org/directory"
+priv const ZEROSSL: str = "https://acme.zerossl.com/v2/DV90"
+priv const GOOGLE: str = "https://dv.acme-v02.api.pki.goog/directory"
+
 /// A site while its lines are read.
 struct Draft {
     listens: Vec<Listen> = []
@@ -260,7 +266,7 @@ priv fn Loader.certificate(mut loader: Loader, line: Line, mut draft: Draft) {
     if words.len() > 1 && words[words.len() - 1].text == "renew" && !words[words.len() - 1].quoted {
         let own = line.words.clone()
         own.truncate(own.len() - 1)
-        let text = "${loader.options.product} has no part for ACME, which orders certificates, so it cannot renew this one"
+        let text = "${loader.options.product} does not renew the certificates of others. It orders its own for sites without this line, if \"certificates letsencrypt\" stands above them"
         loader.wrong(words[words.len() - 1].at, text, .Whole(as_written(own, false)))
         return
     }
@@ -305,7 +311,15 @@ priv fn Loader.open_ports(mut loader: Loader, line: Line, hosts: Vec<Host>, mut 
     }
     // Whoever has written a line for it that is wrong has heard of it already.
     let is_said = draft.has_certificate && !loader.problems.is_empty()
-    if ports.any({ port => port.tls }) && draft.tls.certificates.is_empty() && !is_said { loader.miss_certificate(line, hosts, ports) }
+    if ports.any({ port => port.tls }) && draft.tls.certificates.is_empty() && !is_said {
+        if loader.config.issuer.is_some() {
+            for port in ports {
+                let name = hosts[port.host].name.clone()
+                if port.tls && can_be_ordered(name) && !draft.tls.ordered.contains(name) { draft.tls.ordered.push(name) }
+            }
+        }
+        loader.miss_certificate(line, hosts, ports)
+    }
     for port in ports {
         if !loader.open_port(line, hosts[port.host], port, site) { return }
     }
@@ -378,6 +392,9 @@ priv fn Loader.miss_certificate(mut loader: Loader, line: Line, hosts: Vec<Host>
     }
     let program = loader.options.product.clone()
     let is_any_public = hosts.any({ host => is_public(host.name) })
+    let has_issuer = loader.config.issuer.is_some()
+    let odd: Option<str> = .None
+    for host in hosts { if has_issuer && odd.is_none() && is_public(host.name) && ip(host.name).is_some() { odd = .Some(host.name.clone()) } }
     let name = ""
     if !hosts.is_empty() { name = hosts[0].name.clone() }
     if star is .Some(star) && is_any_public { name = star.clone() }
@@ -387,13 +404,99 @@ priv fn Loader.miss_certificate(mut loader: Loader, line: Line, hosts: Vec<Host>
     if !is_any_public {
         let text = "this site needs a certificate of its own. Nobody gives one for names that are not public"
         loader.wrong(line.at(), text, .Add("to the site, or write http://$name to do without", own))
-    } else if !loader.options.gets_certificates {
-        let text = "this site needs a certificate, and $program orders none by itself"
+    } else if !loader.options.gets_certificates && !has_issuer {
+        let text = "this site needs a certificate, and $program orders none unless \"certificates letsencrypt\" stands above the sites"
         loader.wrong(line.at(), text, .Add("to the site, or write http://$name to do without", own))
+    } else if odd is .Some(odd) {
+        let text = "$program orders no certificates for addresses such as $odd, only for names"
+        loader.wrong(line.at(), text, .Add("to the site, or write http://$odd to do without", own))
     } else if star is .Some(star) {
         let text = "$program cannot get a certificate for $star by itself. A name with a star takes a change in the DNS"
         loader.wrong(line.at(), text, .Add("to the site, or write each name in place of the star, such as www.$name", own))
     }
+}
+
+/// Whether an issuer checks this name over HTTP.
+priv fn can_be_ordered(name: str) -> bool { is_public(name) && !name.starts_with("*.") && ip(name).is_none() }
+
+/// Reads who gives the certificates.
+fn Loader.certificates(mut loader: Loader, line: Line) {
+    let issuer = Issuer { at: line.at(), directory: "" }
+    let words = line.rest()
+    let at: u64 = 0
+    while at < words.len() {
+        let word = words[at].clone()
+        at += 1
+        match word.text {
+            "letsencrypt" => {
+                issuer.directory = LETS_ENCRYPT
+                issuer.staging = .Some(ITS_TESTS)
+            }
+            "letsencrypt-staging" => { issuer.directory = ITS_TESTS }
+            "zerossl" => { issuer.directory = ZEROSSL }
+            "google" => { issuer.directory = GOOGLE }
+            "account" => {
+                if at + 2 > words.len() {
+                    loader.needs(line, .Some(word), "the number of the account and its key")
+                    return
+                }
+                issuer.account = .Some((words[at].text.clone(), words[at + 1].text.clone()))
+                at += 2
+            }
+            "trust" => {
+                if at >= words.len() {
+                    loader.needs(line, .Some(word), "the file of an authority")
+                    return
+                }
+                issuer.trust = loader.file(words[at])
+                at += 1
+            }
+            other => {
+                if other.starts_with("https://") && issuer.directory == "" {
+                    issuer.directory = other.clone()
+                } else if other.contains("@") && issuer.email == "" {
+                    issuer.email = other.clone()
+                } else {
+                    let near = nearest(other, ["letsencrypt", "letsencrypt-staging", "zerossl", "google", "account", "trust"])
+                    let all = "Write letsencrypt, zerossl or google, or the https:// address of somebody else."
+                    loader.wrong(word.at, "nobody called \"$other\" is known who gives certificates", near_or(near, .Do(all)))
+                    return
+                }
+            }
+        }
+    }
+    if issuer.directory == "" { issuer = Issuer { directory: LETS_ENCRYPT, staging: .Some(ITS_TESTS), ..issuer } }
+    if loader.config.issuer is .Some(other) {
+        loader.wrong_too(line.at(), "another line says already who gives the certificates", .Do("Keep one of them."), other.at)
+        return
+    }
+    if issuer.account.is_none() && (issuer.directory == ZEROSSL || issuer.directory == GOOGLE) {
+        let fix: Fix = .Do("Make an account there, and write behind it what the website shows: account KEY-ID KEY")
+        loader.wrong(line.at(), "this issuer gives certificates only to those who have an account on its website", fix)
+        return
+    }
+    loader.config.issuer = .Some(issuer)
+}
+
+/// The issuer comes to port 80 to see whether a name leads here.
+fn Loader.note_closed_door(mut loader: Loader) {
+    let .Some(issuer) = loader.config.issuer.clone() else { return }
+    if !loader.config.sites.any({ site => !site.tls.ordered.is_empty() }) { return }
+    let other: Option<u16> = .None
+    for listener in loader.config.listeners {
+        if listener.tls { continue }
+        let .Ip(_, port) = listener.address else { continue }
+        if port == 80 { return }
+        if other.is_none() { other = .Some(port) }
+    }
+    if other is .Some(port) {
+        // Something in front of this server may lead from one port to the other.
+        let text = "certificates are ordered here. The issuer checks each name on port 80, so port 80 of its address has to lead to port $port here"
+        loader.notes.push(Problem { at: issuer.at, text, fix: .Nothing })
+        return
+    }
+    let text = "certificates are ordered here, but nobody listens on port 80, where the issuer checks each name"
+    loader.notes.push(Problem { at: issuer.at, text, fix: .Do("Add \"listen 80\" to one of the sites, or a port without TLS that port 80 of the address leads to.") })
 }
 
 /// A port whose sites have names that only this machine can mean is not opened for others.

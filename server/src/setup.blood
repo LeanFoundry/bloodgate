@@ -39,6 +39,8 @@ struct Setup {
     of_others: u64 = 0
     /// The sites with certificates, and until when these are valid, in seconds since 1970.
     certificates: Vec<(str, i64)> = []
+    /// What an issuer that checks a name of this server hears behind its own word. Empty if nothing is ordered here.
+    proof: str = ""
 }
 
 /// A header line whose value is known only when the answer is.

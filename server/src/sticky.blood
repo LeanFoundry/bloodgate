@@ -43,7 +43,7 @@ priv fn complain_of_key(is_json: bool, path: str, why: str) needs { std.sys.Cloc
 }
 
 /// What is in this file. If there is none yet, `new` is put there.
-priv fn kept_key(path: str, new: [u8]) -> Vec<u8> needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
+fn kept_key(path: str, new: [u8]) -> Vec<u8> needs { std.sys.Fs, sys.Linux } fails { std.sys.IoError } {
     let first: std.Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
     match first {
         .Ok(key) => { return key.clone() }

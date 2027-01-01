@@ -1,0 +1,191 @@
+/// Orders of certificates, with an issuer that lives in this file.
+namespace bloodgate
+
+/// What the issuer has been asked, and which names it does not like.
+priv struct Issuing {
+    asked: Vec<str> = []
+    bad: Vec<str> = []
+    is_gone: bool = false
+}
+
+priv service Issuer {
+    fn hears(asked: str) -> Issuing;
+    fn becomes(bad: Vec<str>, is_gone: bool);
+}
+
+priv layer IssuerInMemory: Issuer {
+    let state: std.sync.Shared<std.sync.Mutex<Issuing>> = std.sync.Shared.new_mutex<Issuing>(Issuing {})
+    fn hears(asked: str) -> Issuing {
+        std.sync.Shared.with_mutex<Issuing, Issuing>(state, |mut s: Issuing| {
+            if asked != "" { s.asked.push(asked.clone()) }
+            s.clone()
+        })
+    }
+    fn becomes(bad: Vec<str>, is_gone: bool) {
+        std.sync.Shared.with_mutex<Issuing, ()>(state, |mut s: Issuing| {
+            s.asked.clear()
+            s.bad = bad.clone()
+            s.is_gone = is_gone
+        })
+    }
+}
+
+priv fn says_so(status: u16, place: str, body: str) -> acme.Answer { acme.Answer { status, nonce: "n", location: place.clone(), body: std.bytes.of_str(body) } }
+
+/// It gives everybody the same certificate.
+priv layer AtIssuer: acme.Wire needs { Issuer, std.sys.Fs } {
+    fn rest(_time: u64) { () }
+    fn ask(method: str, url: str, body: str, _trusted: str) -> acme.Answer fails { acme.Problem } {
+        let sent = std.json.Value.parse(body) ?? .Null
+        let payload = if sent.get_view("payload") is .Some(text) { text.as_str() ?? "" } else { "" }
+        let plain = std.text.from_utf8_lossy(std.enc.base64_decode_vec(std.bytes.of_str(payload), .UrlNoPad) ?? [])
+        let known = Issuer.hears(if url.ends_with("/order") || url.contains("/info/") { "$url $plain" } else { "" })
+        if known.is_gone { fail acme.Problem { why: "nobody is there" } }
+        let base = if url.starts_with("https://real.test") { "https://real.test" } else { "https://tests.test" }
+        if url.ends_with("/dir") { return says_so(200, "", "{\"newAccount\":\"$base/account\",\"newNonce\":\"$base/nonce\",\"newOrder\":\"$base/order\",\"renewalInfo\":\"$base/info\"}") }
+        if url.contains("/info/") { return says_so(200, "", "{\"suggestedWindow\":{\"start\":\"2090-01-01T00:00:00Z\",\"end\":\"2090-01-02T00:00:00Z\"}}") }
+        if url.ends_with("/certificate") { return acme.Answer { status: 200, nonce: "n", body: std.sys.Fs.read("tls/tests/site.pem") ?? [] } }
+        if !url.ends_with("/order") || method != "POST" { return says_so(200, "$base/me", "{\"status\":\"valid\",\"certificate\":\"$base/certificate\"}") }
+        let wrong: Vec<str> = []
+        for name in known.bad { if plain.contains("\"$name\"") { wrong.push("{\"type\":\"x:rejectedIdentifier\",\"detail\":\"no\",\"identifier\":{\"value\":\"$name\"}}") } }
+        if wrong.is_empty() { says_so(201, "$base/order/1", "{\"status\":\"ready\"}") } else { says_so(400, "", "{\"detail\":\"no\",\"subproblems\":[${std.text.join(wrong, ",")}]}") }
+    }
+}
+
+priv fn of_test() -> acme.Issuer { acme.Issuer { directory: "https://real.test/dir", staging: .Some("https://tests.test/dir") } }
+
+/// An empty folder with a key.
+priv fn empty_store(name: str) -> str needs { std.sys.Fs, tls.Engine } fails { std.sys.IoError, acme.Problem } {
+    let store = "/proc/self/cwd/local/orders-test-$name"
+    std.sys.Fs.remove_tree(store) ?? ()
+    std.sys.Fs.make_dir_all(store)?
+    std.sys.Fs.write("$store/account.key", acme.new_key()?)?
+    store
+}
+
+/// What the issuer has been asked since the last time.
+priv fn asked_there(bad: Vec<str>) -> str needs { Issuer } {
+    let all = std.text.join(Issuer.hears("").asked, "\n")
+    Issuer.becomes(bad, false)
+    all
+}
+
+test "an order is done once, and again when the issuer wants it" {
+    provide { IssuerInMemory, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, sys.Linux, tls.Engine, AtIssuer } {
+        let store = empty_store("once")?
+        let order = Order { names: ["site.test"] }
+        assert order.next(store) == (.Certificate, 0)
+        assert do_orders(store, of_test(), [order.clone()], true)
+        assert asked_there([]).starts_with("https://real.test/order {\"identifiers\":[{\"type\":\"dns\",\"value\":\"site.test\"}]}\nhttps://real.test/info/")
+        assert std.sys.Fs.stat(kept_for(store, order.names))?.mode & 0o777 == 0o600
+        let tries = order.tries(store)
+        // Somewhere in the time that the issuer has named, and it is asked again before.
+        assert tries.failures == 0 && tries.renew >= 3_786_912_000 && tries.renew <= 3_786_998_400
+        let (need, due) = order.next(store)
+        assert need == .Advice && due > seconds_now() + 20_000 && due < seconds_now() + 22_000
+        assert !do_orders(store, of_test(), [order.clone()], true) && asked_there([]) == ""
+        // A file without a word about it: the issuer is asked only when to renew.
+        std.sys.Fs.remove("$store/site.test.tries")?
+        assert !do_orders(store, of_test(), [order.clone()], true) && asked_there([]).starts_with("https://real.test/info/")
+        // The time has come, and the new one takes the place of the old one.
+        put_file(store, "site.test.tries", std.bytes.of_str(Tries { renew: 1, ask: 2 }.write()), 0o600)?
+        assert order.next(store) == (.Certificate, 1) && do_orders(store, of_test(), [order.clone()], true)
+        assert asked_there([]).contains("\"replaces\":\"")
+        // One more name takes a new certificate.
+        assert Order { names: ["site.test", "new.test"] }.next(store).0 == .Certificate
+        std.sys.Fs.remove_tree(store)?
+    }
+}
+
+test "an order that fails waits, and goes to the test server first" {
+    provide { IssuerInMemory, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, sys.Linux, tls.Engine, AtIssuer } {
+        let store = empty_store("fails")?
+        let order = Order { names: ["site.test"] }
+        Issuer.becomes(["site.test"], false)
+        assert !do_orders(store, of_test(), [order.clone()], true)
+        assert asked_there(["site.test"]).starts_with("https://real.test/order")
+        let tries = order.tries(store)
+        assert tries.failures == 1 && tries.next >= seconds_now() + 55 && tries.next <= seconds_now() + 60
+        assert trouble_with(store, order, tries, tries.next - 60) == "there is no certificate for site.test yet: real.test gives no certificate for site.test: no. It is tried again in 1 minute"
+        assert !do_orders(store, of_test(), [order.clone()], true) && asked_there(["site.test"]) == ""
+        // Now it is time. The real one is not asked as long as the test server does not find the name.
+        put_file(store, "site.test.tries", std.bytes.of_str(Tries { failures: 1, next: 5 }.write()), 0o600)?
+        assert !do_orders(store, of_test(), [order.clone()], true)
+        let asked = asked_there([])
+        assert asked.starts_with("https://tests.test/order") && !asked.contains("real.test/order")
+        let tries = order.tries(store)
+        assert tries.failures == 2 && tries.next >= seconds_now() + 290
+        put_file(store, "site.test.tries", std.bytes.of_str(Tries { failures: 9, next: 5 }.write()), 0o600)?
+        assert do_orders(store, of_test(), [order.clone()], true) && order.tries(store).failures == 0
+        let asked = asked_there([])
+        assert asked.contains("https://tests.test/order") && asked.contains("https://real.test/order")
+        std.sys.Fs.remove_tree(store)?
+    }
+}
+
+test "one wrong name does not cost the others their certificate" {
+    provide { IssuerInMemory, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, sys.Linux, tls.Engine, AtIssuer } {
+        let store = empty_store("part")?
+        let order = Order { names: ["site.test", "bad.test"] }
+        Issuer.becomes(["bad.test"], false)
+        assert do_orders(store, of_test(), [order.clone()], true)
+        let tries = order.tries(store)
+        assert tries.failures == 1 && trouble_with(store, order, tries, 0).starts_with("there is no certificate for bad.test yet: ")
+        assert order.next(store) == (.Certificate, tries.next)
+        // The others have theirs now, so only the whole order is tried again.
+        let _ = asked_there(["bad.test"])
+        put_file(store, "site.test.tries", std.bytes.of_str(Tries { failures: 1, next: 5 }.write()), 0o600)?
+        assert !do_orders(store, of_test(), [order.clone()], true)
+        assert asked_there([]).split("real.test/order").len() == 2
+        std.sys.Fs.remove_tree(store)?
+    }
+}
+
+test "an issuer that is not there leaves everything as it was" {
+    provide { IssuerInMemory, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, sys.Linux, tls.Engine, AtIssuer } {
+        let store = empty_store("gone")?
+        let order = Order { names: ["site.test"] }
+        put_file(store, "site.test.pem", std.sys.Fs.read("tls/tests/site.pem")?, 0o600)?
+        Issuer.becomes([], true)
+        assert !do_orders(store, of_test(), [order.clone(), Order { names: ["b.test"] }], true)
+        let tries = order.tries(store)
+        assert tries.failures == 1 && trouble_with(store, order, tries, tries.next).ends_with(": nobody is there. It is tried again now")
+        assert trouble_with(store, order, tries, 0).starts_with("the certificate for site.test cannot be renewed, and is good until ")
+        assert order.next(store).1 == tries.next && Order { names: ["b.test"] }.tries(store).failures == 1
+        std.sys.Fs.remove_tree(store)?
+    }
+}
+
+test "what is known about an order comes back as it was written" {
+    let tries = Tries { failures: 3, next: 1_798_848_000, why: "a \"word\"\n", renew: 5, ask: NEVER }
+    assert Tries.read(tries.write()) == tries && Tries.read("") == Tries {} && Tries.read("[1]") == Tries {}
+}
+
+test "the issuer gets its answer, and only on a plain connection for a name that is ordered" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.SystemEnv, sys.Linux, tls.Engine } {
+        let text = "certificates letsencrypt\na.example.com, b.example.com redirect https://elsewhere.test\na.example.com { listen 8443 tls; files /a }\nhttp://own.example.com files /b"
+        let checked = config.check_text("a.conf", text, config.Options {})
+        let .Some(model) = checked.config.clone() else { fail std.NotFound {} }
+        let orders = orders_of(model)
+        assert orders.len() == 1 && orders[0].names == ["a.example.com", "b.example.com"]
+        let setup = Setup.new(model, "here")?
+        let ask = "GET /.well-known/acme-challenge/a-Token_1"
+        setup.proof = "proof"
+        for (request, is_tls, wanted) in [
+            ("$ask HTTP/1.1\r\nHost: B.example.com\r\n\r\n", false, "a-Token_1.proof"),
+            ("$ask HTTP/1.1\r\nHost: b.example.com\r\n\r\n", true, ""),
+            ("$ask HTTP/1.1\r\nHost: own.example.com\r\n\r\n", false, ""),
+            ("$ask/x HTTP/1.1\r\nHost: b.example.com\r\n\r\n", false, ""),
+            ("GET /.well-known/acme-challenge/ HTTP/1.1\r\nHost: b.example.com\r\n\r\n", false, ""),
+            ("GET / HTTP/1.1\r\nHost: b.example.com\r\n\r\n", false, ""),
+        ] {
+            let visit = Visit {}
+            visit.start(Came { to_port: 80, is_tls }, Moment { steady: 1000, wall: 1_798_286_399_000 })
+            let bytes = std.bytes.of_str(request)
+            visit.head.read_request(bytes)
+            assert visit.take_head(bytes)
+            let found = if proof_for(setup, visit) is .Some(text) { std.text.from_utf8_lossy(text.view_of().to_vec()) } else { "" }
+            assert found == wanted
+        }
+    }
+}

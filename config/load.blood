@@ -205,6 +205,7 @@ fn Loader.load(mut loader: Loader, lines: Vec<Line>) {
         loader.wrong(at, "there is no site here, so nobody would get an answer", .Add("below", "example.com {\n    files /var/www\n}"))
     }
     loader.stay_inside()
+    loader.note_closed_door()
     loader.config.listeners.sort_by({ a, b => order_of(a.address).cmp(order_of(b.address)) })
 }
 
@@ -734,6 +735,7 @@ priv fn Loader.of_server(mut loader: Loader, line: Line) {
                 }
             }
         }
+        "certificates" => loader.certificates(line)
         "group" => loader.group(line, first)
         "map" => loader.map(line)
         "log-format" => {

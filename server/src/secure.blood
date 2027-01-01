@@ -45,12 +45,18 @@ priv fn Setup.secure_for(setup: Setup, is_call: bool, mut ways: Vec<Way>) -> Vec
 }
 
 /// Reads the certificates that visitors get. `sources` tells where they were named.
-fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.Fs, tls.Engine } fails { Unfit } {
+fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.Env, std.sys.Fs, tls.Engine } fails { Unfit } {
     if !setup.config.listeners.any({ listener => listener.tls }) { return }
     setup.front = tls.Engine.side(1, tls.ANY, b"", b"", b"")
     let kinds: Vec<config.Tls> = []
     for site in setup.config.sites {
-        if site.tls.certificates.is_empty() {
+        let own = site.tls.clone()
+        if !own.ordered.is_empty() && setup.config.issuer is .Some(issuer) {
+            // Until there is one, nobody gets in there with TLS.
+            let file = kept_for(store_for(issuer), own.ordered)
+            if !acme.names_of(std.sys.Fs.read(file) ?? []).is_empty() { own.certificates.push((file.clone(), file)) }
+        }
+        if own.certificates.is_empty() {
             setup.doors.push(-1)
             setup.rules.push(NONE)
             continue
@@ -59,12 +65,13 @@ fn Setup.open_to_tls(mut setup: Setup, sources: config.Sources) needs { std.sys.
         let kind = site.tls.clone()
         kind.at = config.At {}
         kind.certificates.clear()
+        kind.ordered.clear()
         let number: u64 = 0
         while number < kinds.len() && kinds[number] != kind { number += 1 }
         if number == kinds.len() { kinds.push(kind) }
         setup.rules.push(number)
         let ends: Option<i64> = .None
-        let side = door_for(site.tls, mut ends) catch { Unfit { why } => {
+        let side = door_for(own, mut ends) catch { Unfit { why } => {
             setup.forget_sides()
             fail Unfit { why: "${sources.place(site.tls.at)}: $why", at: site.tls.at }
         } }

@@ -6,6 +6,7 @@ Package {
     // Only for descriptors that come as numbers, in `held`.
     ffi: Ffi {}
     deps: [
+        Dep { name: "acme", caps: [.Fs, .Net, .Clock], allow_ffi: true }
         Dep { name: "compress" }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "controller", caps: [.Fs] }

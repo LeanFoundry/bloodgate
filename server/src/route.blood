@@ -71,6 +71,7 @@ fn begin(setup: Setup, mut desk: Desk, mut visit: Visit, https: Option<u16>) -> 
             if visit.fits(setup, pattern, host.view_of(), false) { break }
         }
     }
+    if proof_for(setup, visit) is .Some(text) { return .Say(200, "text/plain", text) }
     if https is .Some(port) {
         let to = std.bytes.Bytes.new()
         to.push_str("https://")

@@ -3,7 +3,7 @@ namespace config
 
 /// Every line that the language knows: its name, where it may stand, lines that are right with the usual one first, and what it does.
 /// Messages and the manual are made from this.
-pub const LINES: [Known; 69] = [
+pub const LINES: [Known; 70] = [
     Known { name: "files", place: .Anywhere, example: "files /var/www", about: "Answers with the files of a folder." },
     Known { name: "file", place: .Anywhere, example: "file /var/www/{1}.png", about: "Answers with one file." },
     Known { name: "app", place: .Anywhere, example: "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp grpc://127.0.0.1:50051", about: "Passes requests on to an application. Several addresses share the work." },
@@ -69,6 +69,7 @@ pub const LINES: [Known; 69] = [
     Known { name: "messages", place: .Top, example: "messages json", about: "Writes each message of the server as one line of JSON, with its time, its level and what it is about." },
     Known { name: "temporary-files", place: .Top, example: "temporary-files /var/tmp", about: "The folder for what is too large for memory. The files have no names there." },
     Known { name: "include", place: .Top, example: "include sites/*.conf", about: "Reads other files here." },
+    Known { name: "certificates", place: .Top, example: "certificates letsencrypt\ncertificates letsencrypt me@example.com\ncertificates zerossl me@example.com account KEY-ID KEY\ncertificates https://ca.example.com/acme/directory trust /etc/ssl/our-ca.pem", about: "Orders certificates for all sites with HTTPS that name none, and renews them in time. Port 80 has to be open for that. Behind the issuer there may be an e-mail address, an account that was made on its website, and the file of the authority that it is trusted by." },
     Known { name: "dns", place: .Top, example: "dns 1.1.1.1", about: "Where names are looked up." },
     Known { name: "group", place: .Top, example: "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }\ngroup shop { 10.0.0.5:8080 limit 100; 10.0.0.6:8080 limit 100; queue 50 10s }\ngroup shop { 10.0.0.5:8080; 10.0.0.6:8080; sticky shop-server 1h }", about: "Gives a name to the addresses of an application. In its block, pick says who gets a request: least-busy, the one with the fewest under way, unless it says turns, fastest, random, or by with a value. keep says how many connections stay open, and check how to find out who is well. weight 2 behind an address gives it twice as many as the others. limit is how many requests one of them gets at a time, and queue how many wait when all are at their limit, and how long. sticky names a cookie, with which a visitor stays with the one that answered first. slow-start 30s behind an address gives it few requests at first when it is back." },
     Known { name: "map", place: .Top, example: "map {mobile} from {header.user-agent} { ~*phone 1 }", about: "Gives a value for a value." },
@@ -124,7 +125,7 @@ pub const ELSEWHERE: [(str, str); 44] = [
 ]
 
 /// Lines of jetgate and of others for what this server does not do, and what that is.
-pub const LEFT_OUT: [(str, str); 27] = [
+pub const LEFT_OUT: [(str, str); 26] = [
     ("php", "FastCGI"),
     ("fastcgi", "FastCGI"),
     ("purge", "a cache"),
@@ -133,7 +134,6 @@ pub const LEFT_OUT: [(str, str); 27] = [
     ("compress-learn", "learning of dictionaries"),
     ("http3", "HTTP/3"),
     ("cluster", "clusters"),
-    ("certificates", "ACME, which orders certificates"),
     ("app-proxy", "raw TCP"),
     ("idle", "raw TCP"),
     ("cache", "a cache"),

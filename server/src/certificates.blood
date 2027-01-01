@@ -1,0 +1,334 @@
+/// Certificates that the server orders by itself: when one is due, and how it comes. A process of its own orders them, so nobody waits
+/// for an issuer. All that it has to tell the keeper lies in files.
+namespace bloodgate
+
+/// How many orders one process does, and how long it may take until it begins with no other one.
+priv const MOST_ORDERS: u64 = 10
+priv const ENOUGH: u64 = 30_000
+/// What the process leaves behind if there is something new.
+const HAS_NEW: i32 = 10
+/// Seconds until somebody looks again if nothing new has come.
+priv const A_WHILE: u64 = 60
+/// Seconds after which an order is tried again: the first time, the second time, and so on.
+priv const PAUSES_BETWEEN: [u64; 6] = [60, 300, 1800, 7200, 21_600, 86_400]
+/// Seconds until the issuer is asked again when to renew, if it has not answered.
+priv const ASK_LATER: u64 = 21_600
+
+/// One certificate that is wanted.
+struct Order {
+    names: Vec<str>
+}
+
+/// What is known about an order besides its certificate. Times are in seconds since 1970.
+@derive(Eq)
+struct Tries {
+    failures: u64 = 0
+    /// Not before this.
+    next: u64 = 0
+    why: str = ""
+    /// When the issuer wants the certificate to be renewed, or 0, and when to ask it again.
+    renew: u64 = 0
+    ask: u64 = 0
+}
+
+/// What an order needs now.
+@derive(Eq)
+enum Need { Nothing, Advice, Certificate }
+
+priv fn seconds_in(value: std.json.Value, name: str) -> u64 { if value.get_view(name) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
+
+fn Tries.read(text: str) -> Tries {
+    let .Ok(value) = (try std.json.Value.parse(text)) else { return Tries {} }
+    Tries { failures: seconds_in(value, "failures"), next: seconds_in(value, "next"), why: if value.get_view("why") is .Some(why) { why.as_str() ?? "" } else { "" }, renew: seconds_in(value, "renew"), ask: seconds_in(value, "ask") }
+}
+
+fn Tries.write(tries: Tries) -> str {
+    "{\"failures\":${tries.failures},\"next\":${tries.next},\"why\":${config.quoted(tries.why)},\"renew\":${tries.renew},\"ask\":${tries.ask}}\n"
+}
+
+/// The folder for all that one issuer gives.
+fn store_for(issuer: config.Issuer) -> str needs { std.sys.Env } {
+    let name = ""
+    for c in std.bytes.of_str(issuer.directory.replace("https://", "")) { name.push(if std.text.is_ascii_alnum(c) || c == '.' { std.text.from_utf8_lossy([c]) } else { "-" }) }
+    "${state_folder()}/certificates/$name"
+}
+
+/// Every site gets one certificate for all its names. Sites that begin with the same name share it.
+fn orders_of(model: config.Config) -> Vec<Order> {
+    let all: Vec<Order> = []
+    let places: Map<str, u64> = Map.new()
+    for site in model.sites {
+        if site.tls.ordered.is_empty() { continue }
+        let first = site.tls.ordered[0].clone()
+        let .Some(at) = places.lookup(first) else {
+            places.insert(first, all.len())
+            all.push(Order { names: site.tls.ordered.clone() })
+            continue
+        }
+        for name in site.tls.ordered { if !all[at].names.contains(name) { all[at].names.push(name.clone()) } }
+    }
+    all
+}
+
+/// The file with the certificate of these names and its key.
+fn kept_for(store: str, names: Vec<str>) -> str { "$store/${names[0].replace("/", "_")}.pem" }
+
+priv fn Order.tries_file(order: Order, store: str) -> str { "$store/${order.names[0].replace("/", "_")}.tries" }
+
+fn Order.tries(order: Order, store: str) -> Tries needs { std.sys.Fs } { Tries.read(std.sys.Fs.read_text(order.tries_file(store)) ?? "") }
+
+/// Whether a certificate is for all these names.
+priv fn covers(chain: Vec<u8>, names: Vec<str>) -> bool needs { tls.Engine } {
+    let known = acme.names_of(chain)
+    names.all({ name => known.contains(name) })
+}
+
+/// When a certificate has to be renewed. Two thirds of its time are over then, unless the issuer wants another moment.
+priv fn renewal_of(chain: Vec<u8>, tries: Tries) -> u64 needs { tls.Engine } {
+    if tries.renew > 0 { return tries.renew }
+    let (from, until) = (tls.Engine.starts(chain), tls.Engine.expires(chain))
+    if from < 0 || until <= from { 0 } else { (from + (until - from) / 3 * 2).to_u64() }
+}
+
+/// What an order needs next, and when.
+fn Order.next(order: Order, store: str) -> (Need, u64) needs { std.sys.Fs, tls.Engine } {
+    let tries = order.tries(store)
+    let chain = std.sys.Fs.read(kept_for(store, order.names)) ?? []
+    if !covers(chain, order.names) { return (.Certificate, tries.next) }
+    let renew = renewal_of(chain, tries)
+    if tries.ask < renew { (.Advice, std.num.max(tries.ask, tries.next)) } else { (.Certificate, std.num.max(renew, tries.next)) }
+}
+
+fn for_acme(issuer: config.Issuer) -> acme.Issuer {
+    acme.Issuer { directory: issuer.directory.clone(), staging: issuer.staging.clone(), email: issuer.email.clone(), binding: issuer.account.clone(), trusted: issuer.trust.clone() }
+}
+
+/// What does the orders, while it does them.
+priv struct Clerk {
+    store: str
+    issuer: acme.Issuer
+    key: Vec<u8>
+    is_json: bool
+    /// The account, and the one at the issuer's test server, as soon as they are there.
+    accounts: Vec<acme.Account> = []
+    rehearsals: Vec<acme.Account> = []
+    has_new: bool = false
+}
+
+/// Does what is due now. Returns whether there is a new certificate.
+fn do_orders(store: str, issuer: acme.Issuer, orders: Vec<Order>, is_json: bool) -> bool needs { acme.Wire, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } {
+    let c = Clerk { store: store.clone(), issuer: issuer.clone(), key: std.sys.Fs.read("$store/account.key") ?? [], is_json }
+    let until = steady() + ENOUGH
+    let done: u64 = 0
+    for order in orders {
+        let now = seconds_now()
+        let (need, due) = order.next(store)
+        if due > now { continue }
+        if done == MOST_ORDERS || steady() > until { break }
+        done += 1
+        let tries = order.tries(store)
+        let result: std.Result<(), acme.Problem> = try c.serve(order, need, mut tries)
+        if result is .Err(problem) { c.note_failure(order, problem, mut tries) }
+        // Without this, the next process would do the same again at once.
+        put_file(store, "${order.names[0].replace("/", "_")}.tries", std.bytes.of_str(tries.write()), 0o600) catch { std.sys.IoError { kind, .. } => {
+            report(is_json, .Error, "$store cannot be written, so no certificates are ordered: ${kind.message()}")
+            break
+        } }
+    }
+    c.has_new
+}
+
+priv fn Clerk.serve(mut c: Clerk, order: Order, need: Need, mut tries: Tries) needs { acme.Wire, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine } fails { acme.Problem } {
+    let chain = std.sys.Fs.read(kept_for(c.store, order.names)) ?? []
+    if c.accounts.is_empty() { c.accounts.push(acme.open(c.issuer, c.key)?) }
+    if need == .Advice {
+        c.take_advice(chain, mut tries)
+        if renewal_of(chain, tries) > seconds_now() { return }
+    }
+    if tries.failures > 0 { c.rehearse(order.names)? }
+    let number = acme.number_of(chain)
+    let result: std.Result<acme.Issued, acme.Problem> = try c.accounts[0].order(order.names, number)
+    match result {
+        .Ok(issued) => {
+            c.keep(order, order.names, issued)?
+            tries = Tries {}
+            c.take_advice(issued.chain, mut tries)
+        }
+        .Err(problem) => {
+            let rest: Vec<str> = []
+            for name in order.names { if !problem.names.contains(name) { rest.push(name.clone()) } }
+            // One wrong name must not cost the others their certificate.
+            if !problem.names.is_empty() && !rest.is_empty() && (!covers(chain, rest) || renewal_of(chain, tries) <= seconds_now()) {
+                if (try c.accounts[0].order(rest, "")) is .Ok(issued) {
+                    c.keep(order, rest, issued)?
+                    tries.renew = 0
+                    tries.ask = 0
+                }
+            }
+            fail acme.Problem { why: problem.why.clone(), names: problem.names.clone(), wait: problem.wait }
+        }
+    }
+}
+
+/// Goes to the test server first, so that names which still do not lead here use up nothing of what the real one allows.
+priv fn Clerk.rehearse(mut c: Clerk, names: Vec<str>) needs { acme.Wire, tls.Engine } fails { acme.Problem } {
+    let .Some(directory) = c.issuer.staging.clone() else { return }
+    if c.rehearsals.is_empty() {
+        let opened: Option<acme.Account> = try acme.open(acme.Issuer { directory, email: c.issuer.email.clone(), trusted: c.issuer.trusted.clone() }, c.key)
+        let .Some(account) = move opened else { return }
+        c.rehearsals.push(account)
+    }
+    let result: std.Result<acme.Issued, acme.Problem> = try c.rehearsals[0].order(names, "")
+    // Its own troubles say nothing about the real one. The names that still lead here get their certificate from that.
+    if result is .Err(problem) && problem.names.len() == names.len() { fail acme.Problem { why: problem.why.clone(), names: problem.names.clone(), wait: problem.wait } }
+}
+
+/// Asks the issuer when it wants to see this certificate again.
+priv fn Clerk.take_advice(c: Clerk, chain: Vec<u8>, mut tries: Tries) needs { acme.Wire, std.sys.Clock, std.sys.Random, tls.Engine } {
+    if !c.accounts[0].gives_advice() {
+        tries.ask = NEVER
+        return
+    }
+    let now = seconds_now()
+    let .Some((from, until, again)) = c.accounts[0].renewal(acme.number_of(chain)) else {
+        tries.ask = now + ASK_LATER
+        return
+    }
+    tries.ask = now + again
+    let (from, until) = (std.num.max(from, 1).to_u64(), std.num.max(until, 1).to_u64())
+    // A moment that was chosen before stays, so that it does not move on with every question.
+    if tries.renew >= from && tries.renew <= until { return }
+    let chance = std.sys.Random.bytes(4) ?? [0, 0, 0, 0]
+    let part = chance[0].to_u64() << 16 | chance[1].to_u64() << 8 | chance[2].to_u64()
+    tries.renew = from + (until - from) * part / 0x100_0000
+}
+
+/// Puts a certificate where the workers get it from.
+priv fn Clerk.keep(mut c: Clerk, order: Order, names: Vec<str>, issued: acme.Issued) needs { std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } fails { acme.Problem } {
+    let both = issued.key.clone()
+    both.append_move(issued.chain.clone())
+    let file = kept_for(c.store, order.names)
+    put_file(c.store, file[c.store.len() + 1..file.len()], both, 0o600) catch { std.sys.IoError { kind, .. } => { fail acme.Problem { why: "its new certificate cannot be written to $file: ${kind.message()}" } } }
+    c.has_new = true
+    report(c.is_json, .Info, "there is a new certificate for ${std.text.join(names, ", ")}, good until ${http.date(std.num.max(tls.Engine.expires(issued.chain), 0).to_u64())}")
+}
+
+priv fn Clerk.note_failure(c: Clerk, order: Order, problem: acme.Problem, mut tries: Tries) needs { std.sys.Fs, std.sys.Clock, sys.Linux, tls.Engine } {
+    let now = seconds_now()
+    let pause = std.num.max(PAUSES_BETWEEN[std.num.min(tries.failures, PAUSES_BETWEEN.len() - 1)], problem.wait)
+    tries.failures += 1
+    tries.next = now + pause
+    tries.why = problem.why.clone()
+    report(c.is_json, .Error, trouble_with(c.store, order, tries, now))
+}
+
+/// What is wrong with an order, or nothing.
+fn trouble_with(store: str, order: Order, tries: Tries, now: u64) -> str needs { std.sys.Fs, tls.Engine } {
+    if tries.failures == 0 { return "" }
+    let chain = std.sys.Fs.read(kept_for(store, order.names)) ?? []
+    let known = acme.names_of(chain)
+    let without: Vec<str> = []
+    for name in order.names { if !known.contains(name) { without.push(name.clone()) } }
+    let what = if without.is_empty() { "the certificate for ${order.names[0]} cannot be renewed, and is good until ${http.date(std.num.max(tls.Engine.expires(chain), 0).to_u64())}" } else { "there is no certificate for ${std.text.join(without, ", ")} yet" }
+    "$what: ${tries.why}. It is tried again ${if tries.next > now { "in ${how_long(tries.next - now)}" } else { "now" }}"
+}
+
+/// All orders that do not get on.
+fn troubles_of(model: config.Config) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, tls.Engine } {
+    let all: Vec<str> = []
+    let .Some(issuer) = model.issuer else { return all }
+    let store = store_for(issuer)
+    for order in orders_of(model) {
+        let line = trouble_with(store, order, order.tries(store), seconds_now())
+        if line != "" { all.push(line) }
+    }
+    all
+}
+
+/// Makes the key of the account, if there is none. What it returns is all that the workers need to answer the issuer.
+fn ready_to_prove(issuer: config.Issuer) -> str needs { std.sys.Env, std.sys.Fs, sys.Linux, tls.Engine } fails { Unfit } {
+    let path = "${store_for(issuer)}/account.key"
+    let new = acme.new_key() catch { acme.Problem { why, .. } => { fail Unfit { why } } }
+    let key = kept_key(path, new) catch { std.sys.IoError { kind, .. } => {
+        fail Unfit { why: "certificates are ordered here, but the key for that cannot be kept in $path: ${kind.message()}. Start bloodgate as root, or with BLOODGATE_STATE=FOLDER for a folder of its own", at: issuer.at }
+    } }
+    let proof = acme.thumbprint(key)
+    if proof == "" { fail Unfit { why: "there is no key in $path. Take the file away, and there will be a new one", at: issuer.at } }
+    proof
+}
+
+/// The answer to an issuer that asks whether a name leads here (RFC 8555, 8.3), if this request is that question.
+fn proof_for(setup: Setup, visit: Visit) -> Option<std.bytes.Bytes> {
+    if setup.proof == "" || visit.came.is_tls { return .None }
+    let path = visit.asked_path()
+    let start = b"/.well-known/acme-challenge/"
+    if path.len() <= start.len() || !path[0..start.len()].eq(start) { return .None }
+    let token = path[start.len()..]
+    for c in token { if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return .None } }
+    let host = std.bytes.Bytes.new()
+    visit.push_host(setup, mut host)
+    // Other names may have somebody behind them who orders their certificates.
+    let name = std.text.from_utf8_lossy(host.into_vec())
+    if !setup.config.sites.any({ site => site.tls.ordered.contains(name) }) { return .None }
+    let text = std.bytes.Bytes.from_vec(token.to_vec())
+    text.push_str(".${setup.proof}")
+    .Some(text)
+}
+
+/// Finds out when the next order is due.
+fn Keeper.plan_orders(mut k: Keeper, not_before: u64) needs { std.sys.Env, std.sys.Fs, tls.Engine } {
+    k.next_order = .None
+    let .Some(setup) = k.setup else { return }
+    let .Some(issuer) = setup.config.issuer else { return }
+    let store = store_for(issuer)
+    for order in orders_of(setup.config) {
+        let due = std.num.max(order.next(store).1, not_before)
+        if due < (k.next_order ?? NEVER) { k.next_order = .Some(due) }
+    }
+}
+
+/// Starts the process that does the orders, if one is due and it is not there yet.
+fn Keeper.send_clerk(mut k: Keeper) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.os.Libc } {
+    if k.is_ending || k.clerk > 0 { return }
+    let .Some(due) = k.next_order else { return }
+    if due > seconds_now() { return }
+    let .Some(setup) = k.setup else { return }
+    let .Some(issuer) = setup.config.issuer.clone() else { return }
+    let process = sys.Linux.fork() catch { std.os.Errno { code } => {
+        k.say(.Error, "the system has no room for the process that orders certificates: ${said_by_system(code)}")
+        k.next_order = .Some(seconds_now() + A_WHILE)
+        return
+    } }
+    if process > 0 {
+        k.clerk = process
+        return
+    }
+    let _ = sys.Linux.deaf() ?? 0
+    sys.Linux.call_it(b"bloodgate: orders")
+    // Nobody may wait at a door, or for a word, that only this process still holds open.
+    for door in k.doors { for socket in door.sockets { hang_up(socket) } }
+    for line in k.callers { let _ = sys.Linux.close(line) }
+    for mate in k.mates { let _ = sys.Linux.close(mate.line) }
+    for line in [k.signals, k.office, k.passage.0, k.passage.1] { if line >= 0 { let _ = sys.Linux.close(line) } }
+    let store = store_for(issuer)
+    let orders = orders_of(setup.config)
+    let is_json = setup.config.messages_json
+    provide { acme.Network } {
+        // Another server with the same folder may be at it.
+        let has_new = std.sys.Fs.with_lock("$store/lock", .ExclusiveNonBlocking, || do_orders(store, for_acme(issuer), orders, is_json)) ?? false
+        let _ = sys.Linux.leave(if has_new { HAS_NEW } else { 0 })
+    }
+}
+
+/// Takes over what the process for orders has left, once it has ended.
+fn Keeper.hear_clerk(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
+    let .Some(status) = k.of_clerk else { return }
+    k.of_clerk = .None
+    if k.is_ending { return }
+    let has_new = status == HAS_NEW << 8
+    if has_new {
+        if (try k.change(true)) is .Err(refused) { k.say(.Error, "the new certificates are not in use: ${refused.why}") }
+        let _ = std.mem.trim_heap()
+    }
+    k.plan_orders(if has_new { 0 } else { seconds_now() + A_WHILE })
+}

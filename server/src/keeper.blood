@@ -67,6 +67,12 @@ struct Keeper {
     round: u64 = 0
     /// Whether the configuration has changed since then, but something is wrong with it.
     is_refused: bool = false
+    /// Where the lines of the configuration in use come from.
+    sources: config.Sources = config.Sources {}
+    /// The process that orders certificates, or 0, what it has ended with, and when one is due next, in seconds since 1970.
+    clerk: i32 = 0
+    of_clerk: Option<i32> = .None
+    next_order: Option<u64> = .None
 }
 
 fn Keeper.new(path: str, folder: str, program: str) -> Keeper { Keeper { path: path.clone(), folder: folder.clone(), program: program.clone(), passage: (-1, -1) } }
@@ -86,6 +92,7 @@ struct Coming {
     /// What people should know about it.
     said: str
     open: Vec<str>
+    sources: config.Sources
 }
 
 /// Writes a line for the people who run the server, before it knows how they want it.
@@ -309,10 +316,12 @@ priv fn Keeper.about(k: Keeper) -> str {
 
 fn count(number: u64, one: str, more: str) -> str { if number == 1 { "1 $one" } else { "$number $more" } }
 
-/// Reads the configuration as it is now, and opens what it needs. Nothing changes for visitors.
-fn Keeper.prepare(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
-    let (model, sources) = read_configuration(k.path)?
+/// Reads the configuration as it is now, or takes the one in use again, and opens what it needs. Nothing changes for visitors.
+fn Keeper.prepare(mut k: Keeper, is_known: bool) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
+    let (model, sources) = if is_known && k.setup is .Some(setup) { (setup.config.clone(), k.sources.clone()) } else { read_configuration(k.path)? }
     let said = ""
+    let proof = ""
+    if model.issuer is .Some(issuer) && model.sites.any({ site => !site.tls.ordered.is_empty() }) { proof = ready_to_prove(issuer)? }
     if k.setup.is_none() {
         k.workers = std.num.max(model.workers ?? usual_workers(), 1)
         if sys.Linux.user() == 0 {
@@ -329,6 +338,7 @@ fn Keeper.prepare(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, st
         fail Unfit { why }
     } }
     let setup = Setup.new(move model, machine()) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
+    setup.proof = proof
     setup.secure()?
     setup.open_to_tls(sources)?
     let key: [u8; 16] = [0; 16]
@@ -337,23 +347,27 @@ fn Keeper.prepare(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, st
     setup.share_counters() catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for the limits: ${said_by_system(code)}" } } }
     setup.share_health(steady()) catch { std.os.Errno { code } => { fail Unfit { why: "there is no memory for so many applications: ${said_by_system(code)}" } } }
     setup.know_visitors(mut k.visitors) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    Coming { setup: move setup, doors, logs, said, open }
+    Coming { setup: move setup, doors, logs, said, open, sources }
 }
 
-/// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was.
-priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
-    let next = k.prepare()?
-    let Coming { setup, doors, logs, said, open } = move next
+/// Takes over the configuration as it is now, and says so. If something is wrong with it, all stays as it was. `is_known` leaves the
+/// configuration as it is, because only files that it names are new.
+fn Keeper.change(mut k: Keeper, is_known: bool) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
+    let next = k.prepare(is_known)?
+    let Coming { setup, doors, logs, said, open, sources } = move next
+    k.sources = move sources
     said.push(k.keep_paused(setup.config))
     setup.number(mut k.names)
-    let _ = sys.Linux.set_cell(OF_KEEPER, READ_AT, seconds())
+    if !is_known {
+        let _ = sys.Linux.set_cell(OF_KEEPER, READ_AT, seconds())
+        k.read = steady()
+    }
     let _ = sys.Linux.set_cell(OF_KEEPER, WORKERS, k.workers)
     for log in k.logs { let _ = sys.Linux.close(log.descriptor) }
     k.logs = move logs
     if k.setup is .Some(old) { old.forget_sides() }
     k.setup = .Some(move setup)
     k.round += 1
-    k.read = steady()
     let before = std.mem.replace(mut k.doors, move doors)
     // New workers must not get them.
     let closed: Vec<str> = []
@@ -380,7 +394,8 @@ priv fn Keeper.change(mut k: Keeper) -> str needs { std.sys.Net, std.sys.Unix, s
     for door in k.doors { if !has_door(before, door.wanted) { said = "${said}listening on ${door.name}\n" } }
     for name in closed { said = "${said}no longer listening on $name\n" }
     k.write_number() ?? ()
-    for line in open { k.say(.Warning, line) }
+    if !is_known { for line in open { k.say(.Warning, line) } }
+    k.plan_orders(0)
     std.text.trim_end(said)
 }
 
@@ -453,6 +468,10 @@ priv fn Keeper.bury(mut k: Keeper) needs { std.sys.Clock, sys.Linux } {
         let status: i32 = 0
         let ended = sys.Linux.ended(mut status) ?? 0
         if ended <= 0 { return }
+        if ended == k.clerk {
+            k.clerk = 0
+            k.of_clerk = .Some(status)
+        }
         for i in 0..k.mates.len() {
             if k.mates[i].process != ended { continue }
             let _ = sys.Linux.close(k.mates[i].line)
@@ -526,8 +545,9 @@ priv fn begin_keeper(path: str, program: str) -> Keeper needs { std.sys.Net, std
         fail Unfit { why: "the system does not hand over signals: ${said_by_system(code)}" }
     } }
     k.counting = std.sys.Random.bytes(16) catch { std.os.Errno { code } => { fail Unfit { why: said_by_system(code) } } }
-    let next = k.prepare()?
-    let Coming { setup, doors, logs, said: _, open } = move next
+    let next = k.prepare(false)?
+    let Coming { setup, doors, logs, said: _, open, sources } = move next
+    k.sources = move sources
     for line in open { report(setup.config.messages_json, .Warning, line) }
     k.office = open_office() catch { std.os.Errno { code } => {
         report(setup.config.messages_json, .Warning, "commands like \"bloodgate reload\" do not reach this server, only signals do: ${said_by_system(code)}")
@@ -542,6 +562,7 @@ priv fn begin_keeper(path: str, program: str) -> Keeper needs { std.sys.Net, std
     k.began = steady()
     k.read = k.began
     k.remember_paused()
+    k.plan_orders(0)
     k
 }
 
@@ -562,6 +583,12 @@ priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs
             let _ = tls.Engine.renew(std.sys.Clock.wall().ns / 1_000_000_000)
             if wait.is_none() { wait = .Some(HOUR) }
         }
+        k.send_clerk()
+        if k.clerk == 0 && !k.is_ending && k.next_order is .Some(due) {
+            // Somebody may set the clock in the meantime.
+            let time = std.num.min(due.saturating_sub(seconds_now()) * 1_000_000_000 + 1_000_000, HOUR)
+            if time < (wait ?? HOUR + 1) { wait = .Some(time) }
+        }
         events.clear()
         let _ = std.sys.Poll.wait(mut poll, mut events, wait)?
         while true {
@@ -569,6 +596,7 @@ priv fn Keeper.stay(mut k: Keeper) needs { std.sys.Net, std.sys.Unix, std.sys.Fs
             if signal <= 0 { break }
             k.obey(signal)
         }
+        k.hear_clerk()
         while k.office >= 0 {
             let .Some(asked) = next_order(k.office) else { break }
             k.follow(asked.0, asked.1)
@@ -626,7 +654,7 @@ priv fn Keeper.follow(mut k: Keeper, line: i32, word: str) needs { std.sys.Net, 
 /// Changes the configuration, and says how that went.
 fn Keeper.take_over(mut k: Keeper) -> (bool, str) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } {
     if k.is_ending { return (false, "The server ends right now, so nothing new is taken over.") }
-    let done: (bool, str) = match (try k.change()) {
+    let done: (bool, str) = match (try k.change(false)) {
         .Ok(said) => (true, said.clone())
         .Err(refused) => (false, "${refused.why}\nThe server goes on as before.")
     }

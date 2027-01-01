@@ -28,7 +28,7 @@ struct Row {
 /// The folder for what the server has to know after a restart.
 fn state_folder() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("BLOODGATE_STATE") ?? STATE_FOLDER.clone() }
 
-priv fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
 
 /// A time in words: `5 minutes`, `2 hours and 1 minute`.
 fn how_long(seconds: u64) -> str {

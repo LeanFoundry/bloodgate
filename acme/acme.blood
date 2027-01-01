@@ -305,6 +305,9 @@ priv fn Account.finish(mut a: Account, url: str, names: Vec<str>) -> Issued need
     Issued { chain, key }
 }
 
+/// Whether the issuer says when it wants certificates to be renewed.
+pub fn Account.gives_advice(a: Account) -> bool { said(a.directory, "renewalInfo") != "" }
+
 /// When the issuer wants a certificate to be renewed, from and until, and after how many seconds to ask again.
 pub fn Account.renewal(a: Account, number: str) -> Option<(i64, i64, u64)> needs { Wire } {
     let place = said(a.directory, "renewalInfo")

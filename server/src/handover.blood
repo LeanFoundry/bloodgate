@@ -285,5 +285,5 @@ priv fn go_on_with(state: str) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.
 
 priv fn Keeper.first_look(mut k: Keeper) -> Coming needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock, std.sys.Random, sys.Linux, tls.Engine, std.sys.Env, std.os.Libc } fails { Unfit } {
     k.arrive()?
-    k.prepare()?
+    k.prepare(false)?
 }

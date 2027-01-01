@@ -458,14 +458,58 @@ test "an application can speak gRPC" {
 
 test "a site with HTTPS needs a certificate of its own" {
     let said = refusal("example.com files /var/www")
-    assert said.contains("this site needs a certificate, and bloodgate orders none by itself")
+    assert said.contains("this site needs a certificate, and bloodgate orders none unless \"certificates letsencrypt\" stands above the sites")
     assert said.contains("certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key")
-    assert refusal("example.com, *.example.com { files /var/www }").contains("orders none by itself")
-    assert refusal("example.com { certificate off; files /var/www }").contains("orders none by itself")
+    assert refusal("example.com, *.example.com { files /var/www }").contains("orders none unless")
+    assert refusal("example.com { certificate off; files /var/www }").contains("orders none unless")
     assert refusal("example.com { certificate a.pem a.key; files /var/www }") == ""
     assert refusal("http://example.com files /var/www") == ""
     let said = refusal("example.com { certificate a.pem a.key renew; files /var/www }")
-    assert said.contains("bloodgate has no part for ACME") && said.contains("1 mistake ")
+    assert said.contains("bloodgate does not renew the certificates of others") && said.contains("1 mistake ")
+}
+
+/// The names that each site orders a certificate for.
+priv fn ordered(text: str) -> Vec<Vec<str>> {
+    let config = meant(text, Options {}) catch { Refused { .. } => { return [] } }
+    let all: Vec<Vec<str>> = []
+    for site in config.sites { all.push(site.tls.ordered.clone()) }
+    all
+}
+
+test "certificates are ordered only when somebody asks for them" {
+    let top = "certificates letsencrypt\n"
+    let config = meant("$top example.com, www.example.com files /var/www", Options {}) catch { Refused { why } => { assert why == ""; return } }
+    let .Some(issuer) = config.issuer else { fail std.NotFound {} }
+    assert issuer.directory == LETS_ENCRYPT && issuer.staging == .Some(ITS_TESTS) && issuer.email == "" && issuer.account.is_none()
+    // The line may also come last.
+    assert ordered("example.com, www.example.com files /var/www\n$top") == [["example.com", "www.example.com"]]
+    assert ordered("${top}example.com { certificate a.pem a.key; files /a }\nhttp://b.example.com files /b\nlocalhost files /c") == [[], [], []]
+    assert ordered("${top}example.com { listen 8443 tls; listen 80; files /a }") == [["example.com"]]
+    assert refusal("${top}*.example.com files /a").contains("cannot get a certificate for *.example.com by itself")
+    assert refusal("${top}https://8.8.8.8 files /a").contains("only for names")
+    assert refusal("${top}https://shop.internal files /a").contains("names that are not public")
+}
+
+test "an issuer may want to know more" {
+    let config = meant("certificates https://ca.example.com/dir me@example.com account id key trust /ca.pem\nexample.com files /a", Options {}) catch { Refused { why } => { assert why == ""; return } }
+    let .Some(issuer) = config.issuer else { fail std.NotFound {} }
+    assert issuer.directory == "https://ca.example.com/dir" && issuer.staging == .None && issuer.email == "me@example.com"
+    assert issuer.account == .Some(("id", "key")) && issuer.trust == "/ca.pem"
+    assert refusal("certificates zerossl me@example.com\nexample.com files /a").contains("have an account on its website")
+    assert refusal("certificates letsencript\nexample.com files /a").contains("letsencrypt")
+    assert refusal("certificates letsencrypt\ncertificates google account a b\nexample.com files /a").contains("another line says already")
+    assert refusal("certificates letsencrypt account a\nexample.com files /a") != ""
+}
+
+priv fn noted_in(text: str) -> str { check_text("a.conf", text, Options {}).json() }
+
+test "somebody who orders certificates hears that port 80 is closed" {
+    assert noted_in("certificates letsencrypt\nexample.com { listen 8443 tls; files /a }").contains("nobody listens on port 80")
+    assert !noted_in("certificates letsencrypt\nexample.com files /a").contains("nobody listens on port 80")
+    // Port 80 of a router or a container may lead to another port here, so that is no mistake.
+    let mapped = check_text("a.conf", "certificates letsencrypt\nexample.com { listen 8443 tls; listen 8080; files /a }", Options {})
+    assert mapped.is_fine() && mapped.report("a.conf", false).contains("port 80 of its address has to lead to port 8080 here")
+    assert !noted_in("certificates letsencrypt\nhttp://example.com:8080 files /a").contains("nobody listens on port 80")
 }
 
 test "advice for a line does not ask for a certificate" {

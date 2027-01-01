@@ -33,6 +33,22 @@ pub struct Config {
     /// Every pattern once.
     pub engines: Vec<Engine> = []
     pub dns: Vec<std.sys.IpAddr> = []
+    /// Who gives the certificates that sites need and do not name. None if nobody is asked for any.
+    pub issuer: Option<Issuer> = .None
+}
+
+/// Somebody who gives certificates to whoever can show that a name is theirs, with ACME (RFC 8555).
+@derive(Eq)
+pub struct Issuer {
+    pub at: At = At {}
+    /// The address of its directory, and that of its test server if one is known.
+    pub directory: str
+    pub staging: Option<str> = .None
+    pub email: str = ""
+    /// The number and the key of an account that was made on its website.
+    pub account: Option<(str, str)> = .None
+    /// The file with the authorities that its own certificate is checked with. Empty for those that the system knows.
+    pub trust: str = ""
 }
 
 /// An address where clients come in.
@@ -128,6 +144,8 @@ pub struct Tls {
     pub at: At = At {}
     /// Pairs of chain and key.
     pub certificates: Vec<(str, str)> = []
+    /// The names that a certificate is ordered for, because none is named here.
+    pub ordered: Vec<str> = []
     pub oldest: Version = .V12
     pub newest: Version = .V13
     pub ciphers: Vec<str> = []
